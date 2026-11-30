@@ -90,13 +90,15 @@ claudio/
 │  └─ hub-api.md             # 公用版需要的 hub 接口契约（hub 不在本仓库）
 ├─ server/
 │  ├─ index.js               # Express + WS 入口（:8080）· finalizeEpisode 组队列 · /proxy 音频代理
-│  ├─ episode-buffer.js      # 后台预备两期节目：领取 → 开声才算数 → 没放就退回；epoch 作废旧节目；没有网页连着或点了停止就不备；备出零首歌的不进缓冲，30 秒起退避重试
+│  ├─ episode-buffer.js      # 后台预备两期节目：领取 → 开声才算数 → 没放就退回；epoch 作废旧节目；没有人在听（网页没连着、最近 10 分钟也没来领节目 / 报进度）或点了停止就不备；备出零首歌的不进缓冲，30 秒起退避重试；缓冲里放了 40 分钟没人领的作废重备（免得白天念出隔夜写的稿）；每期口播的结果经 onVoice 记成 `[voice]` 日志
 │  ├─ episode-audio.js       # 节目里的歌解析成可播地址（点歌总预算 20 秒、后台 90 秒）；开播前刷新过期直链
 │  ├─ episode-coherence.js   # 口播提到不会播的歌或顺序不对时才改写
 │  ├─ drive.js               # 驾驶模式：口播只说一句（DRIVE_PROMPT + oneSentence）；个人版的开关状态 2 小时自动失效
 │  ├─ tone.js                # 口播语气档：清晨 / 上班 / 午休 / 白天 / 傍晚 / 夜晚 / 深夜 / 驾驶，钟点分界 TONE_*；每档的写法、导演提示、放行哪些标记；数据目录 user/tone-extension.md 可按档追加本地要求（设置里有开关）
 │  ├─ persona.js             # DJ 人格 Vera：核心 prompts/vera.md 两版共用；个人版可追加数据目录 user/persona.md（不进仓库）；按时段切老友 / 守夜人 / 策展人，睡前最后一段用结束语
 │  ├─ chat-mode.js          # 聊天模式（两版共用）：要不要马上换歌、最近几轮对话、聊天规则（放提示词末尾）
+│  ├─ say-variety.js         # 口播不千篇一律：自动节目每段换说法角度（最近两个不重复）、不是一轮头一段不问好不报时段、听众的话只给 2 小时内（自动节目不带已回过的）、最近口播给开头和结尾、结束语一晚一次
+│  ├─ prompt-log.js          # 调试：.env 设 CLAUDIO_PROMPT_LOG=1 才把提示词和回复记进数据目录 cache/prompt-log/（0600、留 3 天、不打控制台）；公用版不记。提示词里有听众的口味和记忆，别把这些文件发出去
 │  ├─ talk.js                # 口播频率：话多 / 适中 / 安静 / 几乎不说；听懂「少说点」「今天别打扰我」；按开头 / 道别 / 换主题 / 整点 / 换时段定这一段说不说。当面说话的回复永远开口
 │  ├─ audio-quality.js       # 实际音质 {format, bitrate, sampleRate, bits}：网易云 song_url 的 type/br/sr，FLAC 读 64 字节文件头补位深；拿不到的不带
 │  ├─ quality-levels.js      # 歌曲音质档位（标准 / 较高 / 极高 / 无损 / Hi-Res / 超清母带，两版共用）；按 /song/detail 的 privileges 算这首能要哪几档
@@ -121,7 +123,7 @@ claudio/
 │  ├─ tts/
 │  │  ├─ index.js            # synthesize() 工厂 + 缓存（可插拔）
 │  │  ├─ live.js             # 口播边合成边推给前端（/api/tts/stream），念完落盘缓存
-│  │  ├─ pc5090.js           # 自建 Drama 3（默认）：隧道 + gpuctl 拉起；网关能流式就整段边合成边念，否则首句先合成
+│  │  ├─ pc5090.js           # 自建 Drama 3（默认）：隧道 + gpuctl 拉起；网关能流式就整段边合成边念，否则首句先合成；健康检查带 `degraded` / engine 时报降级（S2-Pro）
 │  │  ├─ tags.js             # Drama 3 演出标记：白名单清洗、成对标记不跨句、去标记（页面 / 记录 / 不认标记的语音）
 │  │  ├─ fish.js             # Fish Audio 云端（手动备用）
 │  │  ├─ abort.js            # 合成可取消（换歌 / 作废节目时停掉在途请求）
@@ -169,6 +171,8 @@ claudio/
    ├─ lyrics.js              # 歌词解析和平滑滚动（rAF，提前 0.25 秒）
    ├─ subtitle.js            # 口播字幕按语音时长逐字出
    ├─ handoff.js             # 本机设备号（localStorage）和设备名（Mac Chrome / iPhone Safari…）
+   ├─ lane-status.js         # 语音状态点：ttsLane 的 state / message / degraded → 顶栏小点的字、点开的原因、常驻还是几秒后藏
+   ├─ interruption.js        # iPhone 被别的 App 打断：哪次 pause 算系统打断、回到页面时接着放 / 踢一下 / 等 / 不动（纯判断，app.js 执行）
    ├─ voice-stream.js        # 口播边收边播：/api/tts/stream 用 MediaSource（iPhone 用 ManagedMediaSource）喂块，打不开就直接放
    ├─ drive.js               # 驾驶模式（两版共用，只管界面）：大键转给原按钮、说话（个人版走「说话」，公用版浏览器听写→键盘听写）、Wake Lock、记住开关
    ├─ friends.js / friends.css # 好友互荐（两版共用）：好友面板（好友码、好友、收到的 / 发出的、昵称、接收开关）、推荐给谁、「来自 XX」；引擎换歌时发 claudio:now
@@ -226,13 +230,13 @@ claudio/
    → 音源可用插件扩展（接口见 `server/sources.js` 文件头、`docs/上手指南.md`）：网易云拿不到时问插件。仓库里不放任何具体音源的接入代码。
    → 必须有 fallback（换一首 / 试听片段 / 跳转）。
    → 搜得太密会被限流（405「操作频繁」）：`ncm.js` 按接口冷却，诊断记 `rate-limited`，别当成版权。搜索要带登录 cookie（服务器上匿名搜索一律 405）；后台备节目、发现池、垫场的搜索排队：相隔至少 1.5 秒、任意 60 秒内连点歌一起不超过 6 个（`NCM_SEARCH_GAP_MS` / `NCM_SEARCH_PER_MIN`；实测连着约 10 个就 405），点歌不排队。同一出口的几个实例合用这 6 个（`ncm-shared.js`：主实例 `NCM_SHARED_SERVE=127.0.0.1:8099`，别的实例 `NCM_SHARED_URL`；主实例优先、405 冷却互通）。`claudio.log` 每分钟一行 `[ncm-rate]` 记接口 × 来源 × 结果。测试别反复重装 / 重放，每次启动都是一串请求。
-2. **浏览器 autoplay**：首次必须用户手势触发，之后才能自动连播。
+2. **浏览器 autoplay**：首次必须用户手势触发，之后才能自动连播。iPhone Safari 按元素解锁，第一次点屏幕时三路 `<audio>` 各用静音放一下（`web/app.js` 的 `unlockMediaElements`）；被别的 App 打断后网页自己停住、回来从被打断处接着放，放不起来停在「点一下 ▶ 继续播放」（`web/interruption.js`）。主屏幕 PWA 后台连播有 WebKit 老毛病（bug 261858），推荐在 Safari 标签页里听。
 3. **大脑延迟**：一期生成几秒到一两分钟（本地模型超时 150 秒，失败退避重试）→ 后台预备两期；都没备好时先放垫场歌（收藏 + 最近放过），不冷场。慢几乎都慢在预填充：命中前缀缓存时首字约 1 秒；没命中的部分有时只有约 40 字/秒。所以提示词里不变的放前、常变的放后，改顺序前先想缓存。
 4. **Fish 计费**：按字符，口播稿控制长度。
 5. **版权**：网易云抓直链播放属灰色地带。个人版仅供自用。公用版仅邀请制、需运营者审批；绑定了的人用自己的网易云账号放歌；未绑定账号时，使用运营者配置的默认音源（`PUBLIC_BORROW_OWNER=0` 关掉）；都放不了时问音源插件（有的话）。版权与平台协议风险由部署的运营者承担，出问题要能一键停用。
 6. **本地推理依赖自己的机器**：大脑选本地服务时，服务或内网不通会明确报错，不会自动切到云端。语音默认走自建 GPU 机：WSL 节点在外只能走中继（几 KB/s、时断），所以经 Windows 节点开隧道、经跳板调 gpuctl（主机名在 `.env`）；GPU 被别的任务登记占用时明确报错，不抢卡。2026-11-01 起语音档开了 `--compile`：合成比实时快（RTF 约 0.64），3 句口播约 3 秒开口；代价是冷启动约 2 分钟、编译缓存被清后约 3 分钟，Claudio 拉起和首包都等到 240 秒。
 7. **音箱**：不接 RAAT，也不装 pyatv。已经出现在本机输出列表里的 AirPlay 只送 Claudio（`exclusive-play.js`，不改系统默认输出）。还没接上的音箱走控制中心，会把整台 Mac 的声音一起带过去。禁播可单条撤销；自动推荐只看禁播清单。说话按钮只转写，再走现有播放指令。单独出声时一次只能放一路：没有交叉淡入，口播和歌先后放。单独出声还没在真音箱上试过。这些只在服务跑在 Mac 上时可用；Linux 服务器上设备菜单关着。
-8. **语音不在只放歌**：5090 离线、被占或合成失败时这期跳过口播，不自动换 Fish（维护者定）。后台每分钟探测一次并重连隧道，5090 回来后 DJ 自己恢复；探测不调 gpuctl、不 `--force`。gpuctl 拒绝后冷却：被占 10 分钟、连不上 45 秒，期间口播直接跳过（点歌的回复当场带「口播跳过」，网页立刻起歌），不再每段干等约 60 秒；设置页「试听」可绕过一次。
+8. **语音不在只放歌**：5090 离线、被别的任务登记占用（冷却中）或合成失败时这期跳过口播，不自动换 Fish（维护者定）；只是在给别人合成（busy）就排队等，不跳过。网页顶栏的语音状态点在出问题时常驻，点开看原因。后台每分钟探测一次并重连隧道，5090 回来后 DJ 自己恢复；探测不调 gpuctl、不 `--force`。gpuctl 拒绝后冷却：被占 10 分钟、连不上 45 秒，期间口播直接跳过（点歌的回复当场带「口播跳过」，网页立刻起歌），不再每段干等约 60 秒；设置页「试听」可绕过一次。
 
 ---
 
@@ -281,7 +285,8 @@ MVP 4 条 → 全功能 6 条：
 | GET | `/api/fish-credit` | Fish 余额（key 只在后端） | ✅ |
 | POST | `/api/settings/test-pc5090-tts` | 5090 语音试听（设置页「试听」），冷启动要等约 2 分钟 | ✅ |
 | GET | `/api/mode` | 网页先问这个：`{mode:'personal', features, chat:{bed, idleMs}, version}`，决定露出哪些控件、加载哪个播放引擎（公用版回 `public`）；`version` 在设置 / 账号面板角落显示 | ✅ |
-| GET | `/api/status` | 健康检查 + 节目缓冲（`buffered` / `epoch` / `generating`）。`tts.model` 在 5090 时是音色名，在 Fish 时是模型名 | ✅ |
+| GET | `/api/status` | 健康检查 + 节目缓冲（`buffered` / `epoch` / `generating`）。`tts.model` 在 5090 时是音色名，在 Fish 时是模型名；`tts.lane` 是语音档现在的状态（state / message / degraded / cooldown） | ✅ |
+| POST | `/api/voice-diag` | 网页没念口播时报原因（`reason` / 设备名 / 语音元素 readyState·networkState / 页面在不在后台 / 状态点），服务端记一行 `[voice-skip]`；只收白名单字段 | ✅ |
 | GET | `/api/outputs` | 播放设备菜单 | ✅ |
 | POST | `/api/outputs` | 切换播放设备 | ✅ |
 | POST | `/api/outputs/alias` | 给设备起房间名；空名字表示恢复原名 | ✅ |

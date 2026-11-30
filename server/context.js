@@ -32,6 +32,10 @@ import { readToneExtension, toneFor, toneKey, tonePrompt } from './tone.js';
 import { loadPersona, personaMode, personaNow } from './persona.js';
 import { backgroundText, mentionableText, notebookIsSource, personalNotebook, pickMentionable } from './notebook.js';
 import { currentRelation, relationText } from './familiarity.js';
+import { angleText, closingDue, createAnglePicker, freshUserLines, greetingAllowed, NO_GREETING, recentSayShapes } from './say-variety.js';
+
+// 自动节目每段换一个说法角度（进程内记最近两个，重启后从头随机）
+const anglePicker = createAnglePicker();
 
 function readSafe(file) {
   try { return fs.readFileSync(file, 'utf8').trim(); } catch { return ''; }
@@ -178,6 +182,7 @@ export function buildPromptBundle({ userInput = '', mood = '', sleep = null, now
   const banned = banStore.ensureSeeded(readDislikedSongs());
   const profile = currentProfile();
   const messages = recentMessages(20);
+  const persona = loadPersona();
   const brief = buildRecommendationBrief({
     mode: settings.recommendation.mode,
     messages,
@@ -185,14 +190,14 @@ export function buildPromptBundle({ userInput = '', mood = '', sleep = null, now
     recentLanes: recentLanes(),
   });
   const lane = laneBrief(brief.discoveryLane);
+  // 睡前最后一段（定时剩 5 分钟内，或听众说要睡了之后的头一段）用每晚的结束语收尾；一晚只说一次
+  const lastOfNight = closingDue({ sleep, scene, messages, closing: persona.closing, chat: Boolean(userInput) });
+  const userLines = freshUserLines(messages, { now: now.getTime(), skipAnswered: !userInput });
   const recentArtists = [...new Set(recentSongs.map((song) => song.artist).filter(Boolean))].slice(0, 5);
   const isExplicitSongRequest = explicitSongRequest(userInput);
   const hasPositiveStyle = styleConstraints([userInput, mood].filter(Boolean).join(' ')).some(Array.isArray);
 
   const tone = toneFor(toneKey({ now, scene, drive }));
-  const persona = loadPersona();
-  // 睡前最后一段（定时剩 5 分钟内，或听众说要睡了）用每晚的结束语收尾
-  const lastOfNight = (sleep?.remainingMin != null && sleep.remainingMin <= 5) || scene.key === 'sleep';
   const weather = summaryLine();
   const sceneHistory = sceneMemory(readEvents(), scene);
   const environment = [
@@ -263,7 +268,8 @@ export function buildPromptBundle({ userInput = '', mood = '', sleep = null, now
 2. 3 个候选里必须有一首口味桥接：discoveryType=adjacent，bridgeFrom 写清它从哪条已知偏好接过来，而且不是收藏原曲。
 3. 再必须有一首本期发现位，lane=${lane.lane}，discoveryType=explore。popular 用热歌榜里他没听过的；fresh 用明显不同的语种或曲风；classic 用 2016 年前的老歌或经典原唱，不要新歌。
 4. 最近听过和今天已经播过的不重复；最近 5 位歌手尽量不重复。禁播清单里的歌不要再选，除非听众这次明确点名。
-5. 口播不要念「冷门」「算法」「比例」「发现位」，像朋友自然带出即可。最近听过如果写了年份或曲风，可以自然提一句；没有就不要编。`) + sceneFirst;
+5. 口播不要念「冷门」「算法」「比例」「发现位」「你没听过的」「从你喜欢的……接过来」「热榜里挑的」，像朋友自然带出即可。最近听过如果写了年份或曲风，可以自然提一句；没有就不要编。
+6. 口播不报菜单：不用「先放 / 先听一首……再一首……」把两首都念一遍，最多点名一首；另一首不提，也不预告「后面那首」「另一首」。`) + sceneFirst;
 
   const chatRules = `听众刚说了话。你既是能放歌的私人 DJ，也是可以日常交流的陪伴者。按以下优先级判断：
 1. 普通聊天、倾诉、问问题、评价当前歌：intent=chat，action=none，play=[]。认真回应内容，让当前歌继续，绝不强行转成推荐。他说好听、喜欢、记下，只是在记这首，不要因此换歌。
@@ -271,11 +277,15 @@ export function buildPromptBundle({ userInput = '', mood = '', sleep = null, now
 3. 要操作软件播放器：intent=control，play=[]，action 对应暂停、继续、下一首、上一首、停止、收藏、不喜欢或音量。可用功能只有 pause/resume/next/previous/stop/favorite/dislike/volume_up/volume_down/volume_set，不要编造其他按钮。
 不确定时优先 chat，不要擅自换歌。回应要像熟悉的朋友，直接自然，不复述规则。`;
 
-  const recentDjLines = [...messages
+  const recentDjLines = recentSayShapes([...messages
     .filter((item) => item?.role === 'claudio')
     .map((item) => item.content), ...recentSays]
-    .filter((text, index, list) => text && list.lastIndexOf(text) === index).slice(-3)
-    .map((text) => `- ${String(text).trim().split(/[，。！？!?；;、]/)[0]}`);
+    .filter((text, index, list) => text && list.lastIndexOf(text) === index));
+  // 自动节目：每段换一个说法角度；不是这一轮头一段就不问好、不报时段
+  const automatic = !userInput && !drive && !briefSay;
+  const angle = automatic ? anglePicker.next({ sceneKey: scene.key, single: singleSong }) : '';
+  // 当面说话不拦问好（他说「早」她也该回「早」）
+  const greet = Boolean(userInput) || greetingAllowed(messages, { now: now.getTime(), held: recentSays, currentTier: tone.key, tierOf: (at) => toneKey({ now: at, scene: currentScene(at), drive }) });
 
   // 不变的放前面、每次都变的放后面：本地盒子、DeepSeek、Claude 都按前缀复用缓存，首字更快。
   // 盒子按 2048 token 一块缓存（2026-11-22 实测：同前缀第二次 prefill 1.9 → 0.85 秒），点歌和自动节目共用前面这块，
@@ -302,8 +312,8 @@ export function buildPromptBundle({ userInput = '', mood = '', sleep = null, now
     pool.length && !userInput ? '## 候选池\n' + (hasPositiveStyle
       ? '仅作参考，轨位和起手方向让位于本次明确要求；不符要求的歌不用。\n'
       : `按轨标注。本期发现位是${lane.name}。选一首口味桥接，再选一首本期发现位；也可以提出池外更好的歌，但 lane 要标对。\n`) + formatPool(pool) : '',
-    recentDjLines.length ? '## 最近三次口播的首个分句（不得复用这些开头或意象）\n' + recentDjLines.join('\n') : '',
-    brief.recentUserMessages.length ? '## 最近听众自己说过的话\n' + brief.recentUserMessages.map((line) => `- ${line}`).join('\n') : '',
+    recentDjLines.length ? '## 最近几段口播（开头、结尾、句式和意象都不得复用）\n' + recentDjLines.join('\n') : '',
+    userLines.length ? '## 听众最近两小时说过的话（只作背景；标了「已经回过」的别再接，也别拿他的原话当开场）\n' + userLines.map((line) => `- ${line}`).join('\n') : '',
     '## 本次最高优先级任务\n' + (userInput ? chatRules : automaticRules),
     userInput && hasPositiveStyle ? styleRules : '',
     chat && !chatMode ? '本次是听众当面说话，要快：say 用 2 句、40 到 70 字（不算标记），别只回一句「好，放某某」；reason 15 字内；memoryCandidates 只在听众这次明确说了喜好时写，否则 []。' : '',
@@ -315,6 +325,8 @@ export function buildPromptBundle({ userInput = '', mood = '', sleep = null, now
     // 人格的哪一面、语气档按时段变，放在后面（不影响前面的缓存前缀）
     personaNow(personaMode({ toneKey: tone.key, now, text: [userInput, mood].join(' ') }), { closing: lastOfNight && !drive ? persona.closing : '' }),
     tonePrompt(tone, { extension: toneExtension && !drive ? readToneExtension() : null, now }),
+    angle ? angleText(angle) : '',
+    greet ? '' : NO_GREETING,
     sleep?.remainingMin != null ? `## 睡前模式\n约 ${sleep.remainingMin} 分钟后睡，歌曲能量逐步下降；剩 5 分钟内温柔收尾。` : '',
     '## 此刻场景（选歌和口播长度按这个来）\n' + sceneText(scene),
     sceneHistory,
@@ -346,6 +358,9 @@ export function buildPromptBundle({ userInput = '', mood = '', sleep = null, now
       mentionable,
       relation: { stage: relation.stage, label: relation.label },
     },
+    angle,
+    greet,
+    closing: lastOfNight && !drive,
   };
 }
 

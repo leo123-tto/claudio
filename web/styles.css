@@ -142,6 +142,13 @@ body::before {
 .lane-pill[data-state="ready"] .lane-dot { background: var(--fg); }
 .lane-pill[data-state="error"] { color: var(--red); border-color: rgba(215, 25, 33, 0.45); }
 .lane-pill[data-state="error"] .lane-dot { background: var(--red); }
+/* 语音状态点：不在线 / 降级常驻，点开看原因（文字可换行） */
+.lane-pill { cursor: pointer; -webkit-tap-highlight-color: transparent; }
+.lane-pill[data-state="offline"] { color: var(--fg-2); }
+.lane-pill[data-state="offline"] .lane-dot { background: var(--fg-3); box-shadow: 0 0 0 2px rgba(215, 25, 33, 0.35); }
+.lane-pill[data-state="degraded"] .lane-dot { background: #d9a400; }
+.lane-pill.open { white-space: normal; border-radius: 12px; line-height: 1.4; max-width: min(320px, 80vw); }
+.lane-pill.open span { overflow: visible; }
 /* 聊天模式：「在聊 · 歌在背景」+「就听歌」；45 秒没人说话、歌回到正常音量时标签变暗 */
 .chat-mode { display: flex; align-items: center; gap: 4px; flex: 0 1 auto; min-width: 0; }
 .chat-mode-tag {
@@ -164,6 +171,13 @@ body::before {
 }
 .icon-btn:hover { color: var(--fg); background: var(--fill); }
 .icon-btn:active { transform: scale(0.9); }
+/* 触屏：图标看着还是 36，能点的范围扩到 44（Apple 建议的最小点按尺寸），外观不变 */
+@media (pointer: coarse) {
+  .icon-btn::after, .chat-toggle::after, .btn-send::after { content: ''; position: absolute; inset: -4px; border-radius: 50%; }
+  .chat-toggle::after { inset: -8px; }
+  .btn-send { position: relative; }
+  .btn-send::after { inset: -3px; }
+}
 
 /* ── 曲目头：封面 + 曲名 + 小状态 ── */
 .now { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 12px; }

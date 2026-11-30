@@ -13,6 +13,8 @@ export function createEpisodeBuffer({
   // 安静 / 几乎不说档：多半不开口，备好时先不合成（不白占 5090），领取时定了要说再合成
   deferVoice = () => false,
   setTimer = setTimeout, clearTimer = clearTimeout,
+  // 口播每一期的结果（ready / failed / skipped + 原因），给日志用：以前失败是悄悄的
+  onVoice = () => {},
 } = {}) {
   capacity = Math.max(1, Number(capacity) || 2);
   const buffer = [];
@@ -20,6 +22,7 @@ export function createEpisodeBuffer({
   const episodes = new Map();
   const started = new Map();
   const voiceJobs = new Map();
+  const bufferedAt = new WeakMap();
   let epoch = 0;
   let current = null;
   let active = null;
@@ -31,10 +34,24 @@ export function createEpisodeBuffer({
   let disposed = false;
 
   function stale(ep) {
-    if (now() - ep.sayWrittenAt > SAY_TTL) skipVoice(ep);
+    if (now() - ep.sayWrittenAt > SAY_TTL && ep.voice?.status !== 'skipped') skipVoice(ep, 'stale');
     return ep;
   }
-  function skipVoice(ep) {
+  // 备好了却很久没人听（上次关网页时剩下的两期）：口播稿早过时了（白天说「晚安」），口播也会被跳过。
+  // 下次有人来听时直接扔掉重备，垫场歌先顶着；新备的那期顺带把 5090 语音档叫起来。
+  function purgeStale() {
+    for (let i = buffer.length - 1; i >= 0; i -= 1) {
+      const ep = buffer[i];
+      // 按进缓冲的时刻算（同一个时钟），刚备好的不会被当成旧的，免得扔了又备、备了又扔
+      if (!(now() - (bufferedAt.get(ep) ?? now()) > SAY_TTL)) continue;
+      buffer.splice(i, 1);
+      episodes.delete(ep.id);
+      voiceJobs.get(ep.id)?.abort();
+      onVoice({ id: ep.id, status: 'dropped', reason: 'stale-buffer' });
+    }
+  }
+  function skipVoice(ep, reason = '') {
+    if (reason && ep.voice?.status !== 'skipped' && ep.say) onVoice({ id: ep.id, status: 'skipped', reason });
     ep.voice = { status: 'skipped' };
     ep.queue = ep.queue.filter((item) => item.type !== 'tts');
     voiceJobs.get(ep.id)?.abort();
@@ -46,7 +63,7 @@ export function createEpisodeBuffer({
     stale(ep);
     if (ep.muted === undefined) ep.muted = Boolean(ep.say) && !speaks(ep);
     if (!ep.muted) { void voice(ep); return ep; }
-    skipVoice(ep);
+    skipVoice(ep, 'muted');
     return { ...ep, say: '', sayTts: '', voice: { status: 'skipped' }, queue: ep.queue.filter((item) => item.type !== 'tts') };
   }
   function expire() {
@@ -76,9 +93,10 @@ export function createEpisodeBuffer({
   async function voice(ep) {
     stale(ep);
     if (!synthesize || !valid(ep) || ep.voice.status !== 'pending' || voiceJobs.has(ep.id) || !wantVoice(ep)) return;
-    if (offline()) { skipVoice(ep); return; }
+    if (offline()) { skipVoice(ep, 'offline'); return; }
     const controller = new AbortController();
     voiceJobs.set(ep.id, controller);
+    const startedAt = now();
     try {
       // sayTts：带时段语气和演出标记、只给语音念的版本（server/tone.js）；页面和记录用 say
       const audio = await synthesize(ep.sayTts || ep.say, { signal: controller.signal });
@@ -86,12 +104,14 @@ export function createEpisodeBuffer({
       stale(ep);
       if (ep.voice.status !== 'pending') return;
       ep.voice = { status: 'ready' };
+      onVoice({ id: ep.id, status: 'ready', ms: now() - startedAt });
       ep.queue.unshift({ type: 'tts', url: audio.url, text: ep.say });
       emit({ kind: 'voiceReady', episodeId: ep.id, url: audio.url, text: ep.say });
     } catch (error) {
       if (controller.signal.aborted || !valid(ep)) return;
       ep.voiceFailures = (ep.voiceFailures || 0) + 1;
-      if (offline() || ep.voiceFailures >= 3 || /离线|offline|未连接|占用|busy/i.test(error.message)) skipVoice(ep);
+      onVoice({ id: ep.id, status: 'failed', ms: now() - startedAt, reason: String(error?.message || error).slice(0, 160) });
+      if (offline() || ep.voiceFailures >= 3 || /离线|offline|未连接|占用|busy/i.test(error.message)) skipVoice(ep, 'failed');
     } finally {
       if (voiceJobs.get(ep.id) === controller) voiceJobs.delete(ep.id);
     }
@@ -127,6 +147,7 @@ export function createEpisodeBuffer({
       return;
     }
     // 没人在听（没有网页连着）就不备节目；有网页连上时 ensure 会重新开始。
+    if (running && listening()) purgeStale();
     if (!running || !enabled() || !listening() || buffer.length >= capacity || retryTimer) return;
     const task = { controller: new AbortController(), epoch, kind: 'background' };
     active = task;
@@ -138,6 +159,7 @@ export function createEpisodeBuffer({
       stamp(ep);
       episodes.set(ep.id, ep);
       buffer.push(ep);
+      bufferedAt.set(ep, now());
       failures = 0;
       lastError = null;
       notifyChange();
@@ -230,6 +252,7 @@ export function createEpisodeBuffer({
       if (prior.episode.epoch !== epoch || now() - prior.at >= CLAIM_TTL) throw new Error('节目已失效，请重新领取');
       return deliver(prior.episode);
     }
+    purgeStale();
     const ep = buffer.shift();
     if (!ep) {
       const error = lastError;
@@ -267,7 +290,7 @@ export function createEpisodeBuffer({
     const entry = claims.get(claimId);
     if (!entry || entry.invalid || entry.episode.id !== id || entry.episode.epoch !== epoch) throw new Error('节目已失效，请重新领取');
     const ep = stale(entry.episode);
-    if (ep.voice.status === 'pending') skipVoice(ep);
+    if (ep.voice.status === 'pending') skipVoice(ep, 'late');
     if (current && current !== ep) episodes.delete(current.id);
     current = ep;
     claims.delete(claimId);

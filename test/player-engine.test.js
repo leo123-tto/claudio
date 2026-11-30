@@ -27,6 +27,8 @@ const visualSource = [
   visualModule('quality-menu', 'createQualityMenu'),
   visualModule('voice-stream', 'attachVoice'),
   visualModule('handoff', 'deviceIdentity'),
+  visualModule('lane-status', 'laneView, shortText'),
+  visualModule('interruption', 'isSystemPause, planOnReturn, rewindTarget'),
 ].join('\n');
 const hooks = `
 globalThis.__engine = {
@@ -203,7 +205,7 @@ function createClock() {
   };
 }
 
-function createHarness() {
+function createHarness({ ua = '' } = {}) {
   const clock = createClock();
   const audios = [], calls = [], routes = [], frames = [];
   const elements = new Map(), storage = new Map();
@@ -301,7 +303,7 @@ function createHarness() {
     Path2D: class { rect() {} moveTo() {} arc() {} },
     Image: class { set src(value) { this.onload?.(); } },
     Option: class extends FakeElement {},
-    navigator: {},
+    navigator: ua ? { userAgent: ua } : {},
     fetch: async (url, init = {}) => {
       const call = { url: String(url), ...init };
       calls.push(call);
@@ -1808,4 +1810,44 @@ test('多设备接力：被别的设备接走就停；再接回来从服务端�
   assert.ok(h.engine.snapshot().queue.every(item => item.type === 'song'));
   const after = listeningEvents(h).slice(before);
   assert.deepEqual(after.filter(event => ['skip', 'replay', 'play_started'].includes(event.type)), []);
+});
+
+const IPHONE_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 27_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.1 Mobile/15E148 Safari/604.1';
+
+test('iPhone：备好的口播没预载上（readyState 0），歌放完照念，不再扔掉', async () => {
+  const h = createHarness({ ua: IPHONE_UA }), music = await playSong(h);
+  const ep = withVoice(episode('口播后的歌'), 'ready');
+  h.route('/api/next', response({ ok: true, episode: ep }));
+  await h.engine.requestNext(); await flush();
+  assert.equal(h.engine.voice.readyState, 0);
+  music.currentTime = music.duration - 0.5;
+  music.emit('timeupdate'); await flush();
+  assert.equal(h.engine.voice.playCalls, 0);
+  music.currentTime = music.duration; music.ended = true; music.paused = true;
+  music.emit('ended'); await flush();
+  assert.equal(h.engine.voice.src, `/tts/${ep.id}.mp3`);
+  h.engine.voice.canplay(); await flush();
+  await h.clock.advance(100);
+  assert.equal(h.engine.voice.playCalls, 1);
+  assert.ok(h.calls.some(call => call.url === '/api/voice-diag' && /unbuffered-at-end/.test(call.body)));
+});
+
+test('iPhone：后台被别的 App 打断就真停住，回到页面接着放', async () => {
+  const h = createHarness({ ua: IPHONE_UA }), music = await playSong(h);
+  assert.equal(h.document.visibilityState, 'hidden');
+  const before = music.playCalls;
+  music.currentTime = 42;
+  music.paused = true; music.emit('pause'); await flush();
+  assert.equal(h.element('nowState').textContent, '被别的声音打断，已暂停');
+  assert.equal(h.document.body.classList.contains('playing'), false);
+  music.currentTime = 72; // 系统让它「假在放」走了 30 秒
+  h.visible(); await flush();
+  assert.equal(music.currentTime, 42);
+  assert.ok(music.playCalls > before);
+});
+
+test('不是 iPhone：后台的 pause 不当成打断', async () => {
+  const h = createHarness(), music = await playSong(h);
+  music.paused = true; music.emit('pause'); await flush();
+  assert.notEqual(h.element('nowState').textContent, '被别的声音打断，已暂停');
 });

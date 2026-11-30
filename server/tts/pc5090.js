@@ -39,7 +39,9 @@ function checkCooldown(bypassCooldown) {
   if (cooldown && !bypassCooldown) throw cooldown.error;
 }
 
-export function getLaneStatus() { return { ...lastLaneStatus }; }
+// degraded：5090 桌面占显存多时 tts 档自动降级 S2-Pro（健康检查 engine=s2pro-fallback）：有声，但没有演出效果、不流式。
+let gatewayDegraded = false;
+export function getLaneStatus() { return { ...lastLaneStatus, ...(gatewayDegraded ? { degraded: true } : {}) }; }
 // 被占 / 连不上的冷却期内返回那次的错误：调用方可以当场跳过口播，不用等异步失败。
 export function cooldownError() { return activeCooldown()?.error || null; }
 
@@ -104,6 +106,11 @@ export async function laneState(baseUrl, { fetchFn = fetch, probe = probePort, t
     if (res.ok) {
       const info = await withAbort(Promise.resolve(res.json?.()).catch(() => null), requestSignal);
       gatewayStreams = info?.stream_audio === true;
+      const degraded = info?.degraded === true || /fallback|s2pro/i.test(String(info?.engine || ''));
+      if (degraded !== gatewayDegraded) {
+        gatewayDegraded = degraded;
+        laneEvents.emit('status', getLaneStatus());
+      }
     }
     return res.ok ? 'up' : 'down';
   } catch (error) {

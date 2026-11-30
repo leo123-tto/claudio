@@ -43,6 +43,7 @@ import {
   testConnection as testPc5090Connection,
   warm as warmPc5090,
   getLaneStatus,
+  cooldownError as pc5090CooldownError,
   probeLane as probeTtsLane,
   synthesizeIfIdle as synthesizeGuestLine,
 } from './tts/pc5090.js';
@@ -95,9 +96,17 @@ import { decodeVoiceAudio, transcribeAudio, transcribeFast } from './voice.js';
 import { createDriveState, oneSentence } from './drive.js';
 import { createFriendsLink, buildFriendEpisode, driveAsk, FriendsLinkError } from './friends-link.js';
 import { appVersion } from './version.js';
+import { createPromptLog } from './prompt-log.js';
 import { stripTags } from './tts/tags.js';
 import { readToneExtension, toneFor, toneKey, ttsText } from './tone.js';
 import { applyTalk, createTalkTracker, createTodayFile, effectiveTalk, hourKeyOf, speakReasons, talkAck, talkFromText } from './talk.js';
+
+// CLAUDIO_PROMPT_LOG=1 才记提示词和回复（只在数据目录、0600、留 3 天），见 server/prompt-log.js
+const promptLog = createPromptLog();
+// 每段口播用了哪个说法角度、问没问好、带没带结束语（不记内容），对照口播是否还千篇一律
+function logSayPlan(kind, bundle, ms) {
+  console.log(`[say-plan] ${new Date().toTimeString().slice(0, 5)} kind=${kind} tone=${bundle.tone?.key || '-'} angle=${bundle.angle || '-'} greet=${bundle.greet ? 1 : 0} closing=${bundle.closing ? 1 : 0}${ms.first != null ? ` first=${ms.first}ms` : ''} total=${ms.total}ms`);
+}
 
 export const services = { plan: llmPlan, stream: callLlmStream, ncm, synthesize, prepareLiveTts,
   listOutputs, selectOutput, openBluetoothSettings, playExclusive, stopExclusive,
@@ -243,7 +252,20 @@ function talkStamp(at = Date.now()) {
   const scene = currentScene(now);
   return { at, tier: toneKey({ now, scene }), mood: recommendationMood, hourKey: hourKeyOf(at), closing: scene.key === 'sleep' };
 }
+// 有没有人在听：网页连着 WS，或者最近 10 分钟还在领节目 / 报进度（iPhone 锁屏后 WS 可能断，但歌还在放、还会来领下一期；
+// 以前只看 WS，锁屏久了后台就不备节目，下一期领不到，歌放完就断了）
+let lastPlayerContact = 0;
+const PLAYER_GRACE_MS = 10 * 60 * 1000;
+const notePlayer = () => { lastPlayerContact = Date.now(); };
+function someoneListening() { return clients.size > 0 || Date.now() - lastPlayerContact < PLAYER_GRACE_MS; }
+// 口播每期的结果记一行（带时刻）：查「好久没听到口播」时以前什么都看不到
+const hhmm = () => new Date().toTimeString().slice(0, 5);
+function logVoice({ id, status, reason = '', ms }) {
+  const lane = getLaneStatus();
+  console.log(`[voice] ${hhmm()} ep=${String(id).slice(0, 8)} ${status}${reason ? ` reason=${reason}` : ''}${ms != null ? ` ms=${ms}` : ''} lane=${lane.state}${lane.degraded ? '/degraded' : ''}`);
+}
 const episodeBuffer = createEpisodeBuffer({
+  onVoice: logVoice,
   // 领取时定这一期说不说：当面说话的回复不走领取，永远开口
   speaks: (ep) => {
     ep.speakStamp = talkStamp();
@@ -253,8 +275,8 @@ const episodeBuffer = createEpisodeBuffer({
   deferVoice: (ep) => !ep.friendRec && ['quiet', 'minimal'].includes(talkLevel()), // 朋友推荐那期永远开口，先合成
   capacity: config.episodeBuffer,
   enabled: () => process.env.CLAUDIO_SKIP_PREFETCH !== '1',
-  hasClients: () => clients.size > 0,
-  listening: () => clients.size > 0,
+  hasClients: someoneListening,
+  listening: someoneListening,
   // 后台备出来一首歌都没有（多半是网易云限流、搜索超时）就不进缓冲，按失败退避重试；免得两格都是「没找到能放的」、后台停住。
   build: (options) => ncm.withNcmSource('background', async () => {
     // 朋友推荐给老板的歌先排一期（只这一首）；没有、连不上、放不了都照常备节目
@@ -285,7 +307,8 @@ const episodeBuffer = createEpisodeBuffer({
     if (!audio.cached) voiceRecovered();
     return audio;
   },
-  offline: () => getSettings().tts.provider === 'pc5090' && ['busy', 'error', 'offline'].includes(getLaneStatus()?.state),
+  // 只有确实用不了（连不上 / 被占的冷却期）才直接跳过；「在忙」只是排队，照样去合成（以前 busy 也跳过，5090 给别人合成时备好的节目全没口播）
+  offline: () => getSettings().tts.provider === 'pc5090' && (getLaneStatus()?.state === 'offline' || Boolean(pc5090CooldownError())),
   refresh: async (ep, { signal }) => {
     await ncm.withNcmSource('refresh', () => refreshEpisodeUrls(ep, { signal, cache: services.cache, songUrl: (...args) => services.ncm.songUrl(...args), level: audioQuality() }));
     signal.throwIfAborted();
@@ -541,8 +564,12 @@ async function buildEpisode({ userInput = '', mood = '', sleep = null, nowPlayin
   // 话多档：自动节目一段只放一首，每首歌前都有口播（点歌不受影响）
   const single = !userInput && talkLevel() === 'chatty';
   const bundle = buildPromptBundle({ userInput, mood, sleep, nowPlaying, briefSay, excludeSongs, recentSays, drive: driveState.on(), toneExtension: toneExtensionOn(), singleSong: single });
+  const llmAt = Date.now();
   const result = await services.plan(bundle.prompt, { signal });
   signal?.throwIfAborted();
+  const ms = { total: Date.now() - llmAt };
+  logSayPlan(userInput ? 'remote' : 'auto', bundle, ms);
+  promptLog.record({ kind: userInput ? 'remote' : 'auto', prompt: bundle.prompt, raw: result, ms });
   return finalizeEpisode(result, { recommendation: bundle.recommendation, resolveLimit, resolveTimeout, signal, epoch, nowPlaying, tone: bundle.tone, single });
 }
 
@@ -635,8 +662,11 @@ async function buildEpisodeStream({ userInput = '', mood = '', sleep = null, now
   }
   mark('llmStart');
   let draftSent = false;
+  const llmAt = Date.now();
+  let firstAt = null;
   const raw = await services.stream(bundle.prompt, { signal, maxTokens: CHAT_MAX_TOKENS, onText: (text) => {
     mark('llmFirst');
+    firstAt ??= Date.now();
     if (isValid()) for (const song of extractClosedPlayItems(text).slice(0, 3)) startEarlyResolve(song, signal);
     if (!draftSent && isValid()) {
       // 口播稿一写完就先推文字、先合成，前端不用等选歌
@@ -653,6 +683,9 @@ async function buildEpisodeStream({ userInput = '', mood = '', sleep = null, now
   } });
   signal.throwIfAborted();
   mark('llmDone');
+  const llmMs = { first: firstAt == null ? null : firstAt - llmAt, total: Date.now() - llmAt };
+  logSayPlan('chat', bundle, llmMs);
+  promptLog.record({ kind: 'chat', prompt: bundle.prompt, raw, ms: llmMs });
   const obj = extractJson(raw);
   if (!obj || typeof obj.say !== 'string') throw new Error('大脑返回的节目格式不完整');
   const result = normalizeResult(obj);
@@ -895,6 +928,15 @@ app.post('/api/timing', (req, res) => {
   res.json({ ok: true });
 });
 
+// 网页这头口播没念出来的原因：只记字段白名单（原因、设备名、缓冲状态），不记地址和文字。
+app.post('/api/voice-diag', (req, res) => {
+  const b = req.body ?? {};
+  const word = (v, n = 32) => String(v ?? '').replace(/[^\w\-\u4e00-\u9fff /]/g, '').slice(0, n);
+  const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : '-');
+  console.log(`[voice-skip] ${hhmm()} reason=${word(b.reason)}${b.soft ? ' (still trying)' : ''} device=${word(b.device, 40)} ready=${num(b.ready)} network=${num(b.network)} hidden=${b.hidden === true} lane=${word(b.lane, 12)}`);
+  res.json({ ok: true });
+});
+
 // 网页放歌失败的原因（「这首暂时放不了」）：只记字段白名单，不记地址。
 app.post('/api/play-diag', (req, res) => {
   const body = req.body ?? {};
@@ -914,6 +956,7 @@ app.get('/api/tts/stream/:id.mp3', async (req, res) => {
 
 // 多设备接力（server/handoff.js）：设备上报放到哪；一台开始响，其他设备收到 WS handoff 自己停。
 app.post('/api/playback', (req, res) => {
+  if (req.body?.playing === true) notePlayer();
   const result = handoffStore.report(req.body ?? {});
   if (result.taken) broadcast({ kind: 'handoff', deviceId: result.state.deviceId, deviceName: result.state.deviceName });
   res.json({ ok: result.ok !== false });
@@ -1494,7 +1537,8 @@ app.get('/api/status', (_req, res) => res.json({
   })(),
   tts: (() => {
     const { tts } = getSettings();
-    return { provider: tts.provider, model: tts.provider === 'pc5090' ? tts.pc5090.voice : tts.fish.model };
+    return { provider: tts.provider, model: tts.provider === 'pc5090' ? tts.pc5090.voice : tts.fish.model,
+      ...(tts.provider === 'pc5090' ? { lane: { ...getLaneStatus(), ...(pc5090CooldownError() ? { cooldown: true } : {}) } } : {}) };
   })(),
   ncm: {
     base: config.ncm.base,
@@ -1525,6 +1569,7 @@ app.post('/api/fav', (req, res) => {
 });
 
 app.get('/api/next', async (req, res) => {
+  notePlayer();
   const claimId = String(req.query.claimId || '');
   if (!claimId) return res.status(400).json({ ok: false, error: '缺少领取编号' });
   try {
@@ -1547,6 +1592,7 @@ app.post('/api/drive', (req, res) => {
 });
 app.post('/api/episode/release', (req, res) => res.json({ ok: true, released: episodeBuffer.release(String(req.body?.claimId || '')) }));
 app.post('/api/episode/started', (req, res) => {
+  notePlayer();
   try {
     const ep = episodeBuffer.start(req.body?.id, req.body?.claimId);
     // 旧网页（还没刷新、不会问「要听吗」也不会报 played）：照旧开口就算已播，免得同一首半小时后又来
@@ -1591,6 +1637,7 @@ const clients = new Set();
 
 wss.on('connection', (ws) => {
   clients.add(ws);
+  if (getSettings().tts.provider === 'pc5090') ws.send(JSON.stringify({ kind: 'ttsLane', ...getLaneStatus() }));
   ws.send(JSON.stringify({ kind: 'hello', epoch: episodeBuffer.snapshot().epoch, buffered: episodeBuffer.snapshot().buffered, episode: currentEpisode, nextReady: Boolean(episodeBuffer.snapshot().buffered) }));
   ensureNext();
   episodeBuffer.retryVoices();
@@ -1612,12 +1659,12 @@ pc5090LaneEvents.on('status', (status) => {
 });
 const voiceRetryController = new AbortController();
 const voiceRetryTimer = setInterval(async () => {
-  if (!clients.size) return;
+  if (!someoneListening()) return;
   // 重连隧道并探测健康，不为定时检查切换 GPU 档位。
   if (getSettings().tts.provider === 'pc5090' && ttsLaneState !== 'ready') {
     await services.probeTtsLane({ signal: voiceRetryController.signal }).catch(() => {});
   }
-  if (voiceRetryController.signal.aborted || !clients.size) return;
+  if (voiceRetryController.signal.aborted || !someoneListening()) return;
   episodeBuffer.retryVoices(); ensureNext(); void filler.fill();
 }, 60000);
 voiceRetryTimer.unref();

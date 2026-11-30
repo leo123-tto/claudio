@@ -147,7 +147,8 @@ export function currentScene(now = new Date(), store = sceneStore) {
 export function sceneText(scene) {
   const head = `${scene.dayType}（${scene.weekday}）${scene.daypart} · ${scene.label}`;
   const why = scene.declared
-    ? `听众 ${hhmm(new Date(scene.declared.at))} 说「${scene.declared.said}」，${hhmm(new Date(scene.declared.until))} 前按这个来；和默认规则冲突时听他的`
+    // 不引他的原话：原话跟着场景进了每一段，实测口播连着 5 段照抄他那句问候
+    ? `听众 ${hhmm(new Date(scene.declared.at))} 自己说了此刻是「${scene.label}」，${hhmm(new Date(scene.declared.until))} 前按这个来；和默认规则冲突时听他的`
     : scene.note || '按时间默认';
   return `${head}（${why}）\n${scene.rule}`;
 }

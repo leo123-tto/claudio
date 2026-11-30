@@ -22,9 +22,9 @@ write('user/memory.md', '- 虚构听众喜欢乐器之间的呼应。');
 write('cache/taste-digest.md', '虚构听众喜欢松弛而有变化的节奏。');
 write('cache/bans.json', JSON.stringify({ seeded: true, songs: [{ title: '禁播虚构曲', artist: '禁播虚构歌手' }] }));
 write('cache/state.json', JSON.stringify({ messages: [
-  { role: 'user', content: '工作了一上午，想慢下来。' },
-  { role: 'claudio', content: '窗边的光落下来，先听一段轻轻的旋律。' },
-  { role: 'user', content: '有变化的编曲会让我更专注。' },
+  { role: 'user', content: '工作了一上午，想慢下来。', at: new Date(2026, 10, 2, 8, 50).getTime() },
+  { role: 'claudio', content: '窗边的光落下来，先听一段轻轻的旋律。', at: new Date(2026, 10, 2, 9, 0).getTime() },
+  { role: 'user', content: '有变化的编曲会让我更专注。', at: new Date(2026, 10, 2, 9, 5).getTime() },
 ] }));
 
 const favorites = Array.from({ length: 64 }, (_, i) => ({ title: `收藏虚构曲${i}`, artist: `收藏虚构歌手${i}` }));
@@ -63,6 +63,7 @@ function lcp(a, b) {
   while (index < a.length && index < b.length && a[index] === b[index]) index += 1;
   return index;
 }
+const userHeading = '听众最近两小时说过的话（只作背景；标了「已经回过」的别再接，也别拿他的原话当开场）';
 function freezeTime(t, date = new Date(2026, 10, 2, 9, 15, 10)) {
   t.mock.timers.enable({ apis: ['Date'], now: date.getTime() });
 }
@@ -207,7 +208,7 @@ test('段落由稳定到易变排列，任务附加规则相邻，听众原话�
     '人工可编辑的长期记忆（保留旧系统，只作稳定背景）', '你们的关系（决定怎么说话，不要说出来）',
     '禁播（自动推荐不要再选，听众可以要求恢复）',
     favoriteHeading, '结构化行为画像（分数越高越偏爱，负数表示避开）', recentHeading,
-    '最近三次口播的首个分句（不得复用这些开头或意象）', '最近听众自己说过的话', '本次最高优先级任务',
+    '最近几段口播（开头、结尾、句式和意象都不得复用）', userHeading, '本次最高优先级任务',
     '此刻的 Vera', `口播语气（此刻：${tone.label}）`, '睡前模式', '此刻场景（选歌和口播长度按这个来）', '环境', '正在播放', '听众刚说',
   ]);
   const task = section(prompt, '本次最高优先级任务');
@@ -229,8 +230,9 @@ test('相隔数秒的固定状态提示词共享至听众历史，自动转聊�
     const first = buildPromptBundle({ ...chat, mood }).prompt;
     t.mock.timers.tick(5000);
     const second = buildPromptBundle({ ...chat, mood }).prompt;
-    const endOfHistory = first.indexOf('## 最近听众自己说过的话\n')
-      + `## 最近听众自己说过的话\n${section(first, '最近听众自己说过的话')}`.length;
+    const endOfHistory = first.indexOf(`## ${userHeading}\n`)
+      + `## ${userHeading}\n${section(first, userHeading)}`.length;
+    assert.ok(first.indexOf(`## ${userHeading}\n`) > 0);
     t.diagnostic(`style=${Boolean(mood)} auto→chat LCP=${lcp(automatic, first)} chars; chat→chat LCP=${lcp(first, second)} chars; history end=${endOfHistory}`);
     assert.ok(lcp(first, second) >= endOfHistory);
     // 点歌不带候选池，与自动节目共享到候选池之前；盒子按 2048 token 一块缓存，候选池已在第一块之后，不损失命中。

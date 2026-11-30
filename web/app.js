@@ -3,6 +3,8 @@ import { executePlayerAction } from './player-actions.js';
 import { classifyPlaybackFault } from './playback-fault.js';
 import { SAY_LEAD_S } from './say-sync.js';
 import { attachVoice } from './voice-stream.js';
+import { laneView, shortText } from './lane-status.js';
+import { isSystemPause, planOnReturn, rewindTarget } from './interruption.js';
 import { deviceIdentity } from './handoff.js';
 import { listenForAnswer, withoutAsk, REC_ASK_TAIL, REC_STASHED_LINE } from './rec-ask.js';
 import { envelopeValue, equalPower, crossfadeDuration, mediaDeadline, waitForPlaying, waitForCanPlay } from './transitions.js';
@@ -82,6 +84,17 @@ function reportEar(kind, phase, { action = '', clear = false } = {}) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ kind: reportedKind, phase, earMs, action }),
   }).catch(() => {});
+}
+
+// 口播在网页这头没念出来的原因（哪条分支、设备、缓冲到哪了）：只记这几个字段，不记地址和文字
+function reportVoiceSkip(reason, { soft = false } = {}) {
+  try {
+    fetch('/api/voice-diag', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason, soft, device: deviceIdentity().name, ready: voice.readyState, network: voice.networkState,
+        hidden: document.visibilityState === 'hidden', lane: laneShown }),
+    }).catch(() => {});
+  } catch { /* 记不下来不影响放歌 */ }
 }
 
 // ── 设置：大脑 / 语音 / 推荐 / 音质 / 曲库 / 记忆 ──
@@ -493,9 +506,11 @@ const setChatOpen = chatStrip.setOpen;
 // ── 语音通道提示：5090 冷启动约两分钟，顶栏据此显示 ──
 let laneTimer = null;
 let laneStarting = false;
-function showLane(state, message = '') {
-  const texts = { starting: '5090 语音启动中', busy: '5090 在忙', ready: '语音就绪' };
-  if (!(state in texts) && state !== 'error') return;
+let laneShown = 'ready'; // 上一次显示的状态：从不正常回到正常时才闪一下「语音就绪」
+let laneSticky = false;
+function showLane(state, message = '', degraded = false) {
+  const view = laneView({ state, message, degraded });
+  if (!view) return;
   clearTimeout(laneTimer);
   laneStarting = state === 'starting';
   // 聊天还在等口播开口：5090 冷启动要两分钟，这次不等了先放歌；起来了或出错，从现在起再给正常的等待
@@ -503,13 +518,30 @@ function showLane(state, message = '') {
     if (laneStarting && streamPending) skipChatVoice();
     else armWatchdog(CHAT_VOICE_WAIT_MS, true);
   }
-  el.lanePill.dataset.state = state;
-  el.laneText.textContent = texts[state] || String(message || '语音出错').slice(0, 40);
-  el.lanePill.title = state === 'error' ? String(message || '') : '';
-  el.lanePill.classList.remove('hidden');
-  const holdMs = { ready: 2500, busy: 8000, error: 8000 }[state] ?? 240000; // 忙碌短显；启动中最多保留 4 分钟
-  laneTimer = setTimeout(() => { laneStarting = false; el.lanePill.classList.add('hidden'); }, holdMs);
+  const wasReady = laneShown === 'ready';
+  laneShown = state === 'ready' && !degraded ? 'ready' : state;
+  laneSticky = view.sticky;
+  if (state === 'ready' && !degraded && wasReady) { el.lanePill.classList.add('hidden'); return; }
+  el.lanePill.dataset.state = degraded && state === 'ready' ? 'degraded' : state;
+  el.laneText.textContent = shortText(view.label);
+  el.lanePill.dataset.detail = view.detail || '';
+  el.lanePill.dataset.label = view.label;
+  el.lanePill.title = view.detail || '';
+  el.lanePill.classList.remove('hidden', 'open');
+  if (view.holdMs) laneTimer = setTimeout(() => { laneStarting = false; laneSticky = false; el.lanePill.classList.add('hidden'); }, view.holdMs);
 }
+// 口播真念出来了：临时的提示收起来；降级这类常驻的留着
+function laneHeard() {
+  if (laneSticky && laneShown !== 'starting') return;
+  el.lanePill.classList.add('hidden'); clearTimeout(laneTimer);
+}
+// 点开看原因（手机上没有悬停）
+el.lanePill.addEventListener('click', () => {
+  const detail = el.lanePill.dataset.detail;
+  if (!detail) return;
+  const open = el.lanePill.classList.toggle('open');
+  el.laneText.textContent = open ? detail : shortText(el.lanePill.dataset.label || '');
+});
 
 // （已去掉中/外切换：默认中文女声口播，选歌不限语言、看情况混搭）
 
@@ -549,6 +581,32 @@ function setVoiceSource(url, { preload = false } = {}) {
   voice.playbackRate = VOICE_RATE;
 }
 voice.preservesPitch = true;
+// iPhone 的 Safari 按「元素」解锁：每个 <audio> 第一次 play 都要在用户手势里，之后才能由程序换 src 接着放；
+// 没解锁的元素也不预载（备好的口播 readyState 停在 0–1）。我们有三个元素（两路音乐 + 口播），只有手势里直接放的那个被解锁，
+// 下一首换到另一路、口播开口都会被拒（日志里 11-24 08:36 那条 NotAllowedError）。所以第一次点屏幕时，
+// 把还没用过的元素各用一小段静音放一下再停掉。只动还没有 src 的元素，不碰正在放 / 已预载的。
+const SILENT_MP3 = 'data:audio/mpeg;base64,//sQxAADwAABpAAAACAAADSAAAAETEFNRTQuMFVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVUxBTUU0LjBVVVX/+xLEKYPAAAGkAAAAIAAANIAAAARVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVX/+xDEU4PAAAGkAAAAIAAANIAAAARVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVf/7EsR9A8AAAaQAAAAgAAA0gAAABFVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVf/7EMSnA8AAAaQAAAAgAAA0gAAABFVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV//sSxNCDwAABpAAAACAAADSAAAAEVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV//sQxNYDwAABpAAAACAAADSAAAAEVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVU=';
+const unlocked = new WeakSet();
+const priming = new WeakSet();
+function unlockMediaElements() {
+  for (const track of mediaTracks) {
+    if (unlocked.has(track) || track.getAttribute('src')) continue;
+    unlocked.add(track);
+    priming.add(track);
+    track.muted = true;
+    track.src = SILENT_MP3;
+    // 这期间程序可能已经给它换上了真歌（点开始后取到了节目）：那就只把静音关掉，不停它
+    const done = () => {
+      if (track.src === SILENT_MP3) { track.pause(); track.removeAttribute('src'); track.load(); }
+      track.muted = false;
+      setTimeout(() => priming.delete(track), 500);
+    };
+    try { Promise.resolve(track.play()).then(done, done); } catch { done(); }
+  }
+}
+if (IS_IOS) {
+  for (const type of ['touchend', 'click']) document.addEventListener(type, unlockMediaElements, { capture: true, passive: true });
+}
 mediaTracks.forEach((a) => (a.preload = 'auto'));
 let active = musicA, idle = musicB;
 const hasWebkitPicker = typeof musicA.webkitShowPlaybackTargetPicker === 'function';
@@ -681,6 +739,7 @@ const setState = (s) => { el.nowState.textContent = s; el.nowState.title = s; };
 // 播放 / 暂停图标由 CSS 按 body.playing 切换
 const setPlayIcon = (p) => {
   document.body.classList.toggle('playing', p);
+  try { if (navigator.mediaSession) navigator.mediaSession.playbackState = p ? 'playing' : 'paused'; } catch { /* 旧 WebKit */ }
   el.playBtn.title = p ? '暂停' : '播放';
 };
 // 歌曲与口播各自的目标音量；直连输出时人声最终夹到 1。
@@ -1175,6 +1234,7 @@ function showSong(item, i) {
     song: true,
   });
   setBackdrop(item.meta.cover);
+  updateMediaSession(item);
   setState('正在播放');
   el.favBtn.classList.toggle('fav-on', favs.has(songKey(item.meta)));
   el.dislikeBtn.classList.remove('dislike-on');
@@ -1452,12 +1512,13 @@ for (const track of mediaTracks) {
   for (const event of ['play', 'playing', 'canplay', 'loadedmetadata', 'loadeddata', 'durationchange',
     'timeupdate', 'ended', 'error', 'pause', 'waiting', 'stalled', 'seeking', 'seeked', 'progress', 'suspend', 'ratechange']) {
     track.addEventListener(event, () => {
+      if (priming.has(track) && (!track.getAttribute('src') || track.src === SILENT_MP3)) return; // 解锁用的那段静音，不算播放
       applyEnvelopes();
       if (['play', 'playing', 'pause', 'ended', 'seeking', 'seeked', 'loadedmetadata'].includes(event)) refreshLyrics();
       if (event === 'playing' && track === voice) {
-        el.lanePill.classList.add('hidden'); clearTimeout(laneTimer);
+        laneHeard();
       }
-      if (event === 'timeupdate' && track === active) onTimeUpdate();
+      if (event === 'timeupdate' && track === active) { onTimeUpdate(); updatePositionState(track); }
       if (['playing', 'pause', 'seeked'].includes(event) && (track === musicA || track === musicB)) reportPlaybackSoon();
       if (event === 'timeupdate' && track === active) reportPlaybackTick();
       if (track === voice || slots.get(track)?.loading) return;
@@ -1529,9 +1590,9 @@ async function startExclusiveSay(sayUrl, sayText, getEpisode) {
   watchExclusive(data.token, () => proceed());
 }
 
-async function startSayOverlay(sayUrl, sayText, getEpisode, holder = null) {
+async function startSayOverlay(sayUrl, sayText, getEpisode, holder = null, { waitMs = 0 } = {}) {
   if (holder?.released) return;
-  if (paused) { pausedWork.set('say', () => startSayOverlay(sayUrl, sayText, getEpisode, holder)); return; }
+  if (paused) { pausedWork.set('say', () => startSayOverlay(sayUrl, sayText, getEpisode, holder, { waitMs })); return; }
   if (stopped) return;
   if (exclusiveSink?.uid) { startExclusiveSay(sayUrl, sayText, getEpisode); return; }
   if (voiceContext?.url === sayUrl) return;
@@ -1564,7 +1625,7 @@ async function startSayOverlay(sayUrl, sayText, getEpisode, holder = null) {
   voice.addEventListener('error', () => { if (!ac.signal.aborted) failVoice(ctx); }, { once: true, signal: ac.signal });
   try {
     // 首包等待与播放启动分开计时；等冷语音时歌曲始终正常音量。
-    await waitForCanPlay(voice, { signal: ac.signal, timeoutMs: laneStarting ? LANE_WAIT_MS : WATCHDOG_MS });
+    await waitForCanPlay(voice, { signal: ac.signal, timeoutMs: waitMs || (laneStarting ? LANE_WAIT_MS : WATCHDOG_MS) });
     if (!alive(gen) || ctx !== voiceContext) return;
     const reveal = () => {
       if (!alive(gen) || ac.signal.aborted || ctx !== voiceContext) return;
@@ -1584,10 +1645,10 @@ async function startSayOverlay(sayUrl, sayText, getEpisode, holder = null) {
           if (pendingEpisode === holder) { pendingEpisode = null; claimId = null; }
           reportEar(earKind, 'voice');
           rampVolume(voice, sayVol(), 350);
-          el.lanePill.classList.add('hidden'); clearTimeout(laneTimer);
+          laneHeard();
           disarmWatchdog();
         } catch (error) { if (error.name !== 'AbortError' && alive(gen)) failVoice(ctx); }
-      }, SAY_LEAD_S * 1000, { key: 'voiceLead' });
+      }, document.visibilityState === 'hidden' ? 0 : SAY_LEAD_S * 1000, { key: 'voiceLead' }); // 锁屏时计时器会被推迟，不等这一小段空当
     };
     gated('say', reveal);
   } catch (error) {
@@ -1597,6 +1658,7 @@ async function startSayOverlay(sayUrl, sayText, getEpisode, holder = null) {
 
 function failVoice(ctx = voiceContext) {
   if (ctx && ctx !== voiceContext) return;
+  reportVoiceSkip(voice.error ? `media-error-${voice.error.code}` : 'play-failed');
   if (ctx?.failed) { finishFailedChatVoice(ctx); return; }
   cancelSubtitle();
   sayOnEnd?.abort(); voice.pause();
@@ -2156,14 +2218,22 @@ function maybeEnterPending(remain = 0) {
     startSayOverlay(tts.url, tts.text || ep.say, () => ep, holder);
     return;
   }
+  // 口播已经合成好、只是还没缓冲（iPhone 不预载没在放的 <audio>，readyState 一直到不了 3）：
+  // 以前等到歌放完就当「没赶上」扔掉——iPhone 上备好的口播一次都念不出来。现在歌放完就念，最多等 10 秒加载，加载不了才先放歌。
+  if (tts && ep.voice?.status !== 'skipped' && remain <= 0) {
+    reportVoiceSkip('unbuffered-at-end', { soft: true });
+    startSayOverlay(tts.url, tts.text || ep.say, () => ep, holder, { waitMs: 10000 });
+    return;
+  }
   // 语音没有赶上尾声就放歌，迟到的 voiceReady 不再插入。
   const first = ep.queue?.findIndex((q) => q.type === 'song') ?? -1;
   const span = volumeFixed() ? IOS_GAP_S : crossfadeDuration(slots.get(active)?.item?.meta, ep.queue?.[first]?.meta) / 1000;
   if (remain > span || (tts && ep.voice?.status !== 'skipped' && remain > 0)) return;
   pendingEpisode = null; claimId = null; clearTimeout(voicePoll);
+  if (ep.say && ep.voice?.status === 'pending') reportVoiceSkip('not-ready-at-end');
   ep.voice = { status: 'skipped' };
   ep.queue = ep.queue.filter((q) => q.type !== 'tts');
-  logChat('claudio', shownSay(ep)); if (ep.say) setState('语音离线，先放歌');
+  logChat('claudio', shownSay(ep)); if (ep.say) setState('语音没赶上，先放歌');
   if (first >= 0) startMusic(ep.queue[0], 0, { episode: ep, holder });
   else { releaseClaim(holder); continueRadio(); }
 }
@@ -2268,7 +2338,12 @@ function resumePlayback() {
       waitForPlaying(track, { signal: playbackController.signal, timeoutMs: mediaDeadline(track.src) }).then(() => {
         if (alive(gen) && !paused) rampVolume(track, target, 300);
         else track.pause();
-      }).catch(() => { if (alive(gen) && !paused && track === active) continueRadio(); });
+      }).catch((error) => {
+        if (!alive(gen) || paused) return;
+        // Safari 不让程序放（要点一下）：停在暂停、提示点一下，不跳到下一首
+        if (error?.cause?.name === 'NotAllowedError') { needTapToResume(track); return; }
+        if (track === active) continueRadio();
+      });
     }
     setPlayIcon(true);
   }
@@ -2507,6 +2582,103 @@ el.playBtn.addEventListener('click', () => {
   if (!started || !queue.length || isPlaybackPaused()) resumePlayback();
   else pausePlayback();
 });
+// ── iPhone：被别的 App 的声音打断（规则见 web/interruption.js）──
+// 打断时把我们自己的状态也停住（界面显示暂停、进度不走），回来时从被打断的位置接着放；
+// 放不起来（Safari 要求点一下）就停在暂停、提示点一下，绝不显示在播其实没声。
+const audioSessionApi = IS_IOS ? navigator.audioSession : null;
+try { if (audioSessionApi && 'type' in audioSessionApi) audioSessionApi.type = 'playback'; } catch { /* 旧 Safari 没有 */ }
+const sessionInterrupted = () => audioSessionApi?.state === 'interrupted';
+let systemPause = null; // { track, pos }：我们因为系统打断而停的
+let interruptEvidence = null; // { track, pos }：后台期间看到过打断（系统停过又自己放起来，或会话报过 interrupted）
+function playingTrack() {
+  if (voiceContext?.audible && !voice.paused) return voice;
+  return slots.get(active)?.item ? active : null;
+}
+function holdForSystem(track, pos) {
+  if (paused || stopped) return;
+  systemPause = { track, pos };
+  pausePlayback();
+  resumeTracks.add(track); resumeVolumes.set(track, track === voice ? sayVol() : musicTarget());
+  setState('被别的声音打断，已暂停');
+  reportPlayerDiag('interrupted');
+}
+function onTrackPause(track) {
+  const isActive = track === voice ? Boolean(voiceContext?.audible) : track === active && Boolean(slots.get(track)?.item);
+  if (!isSystemPause({ ios: IS_IOS, hidden: document.visibilityState === 'hidden', interrupted: sessionInterrupted(), isActive,
+    paused, stopped, switching, heldForVoice: heldForVoice.has(track), ended: track.ended, loading: Boolean(slots.get(track)?.loading) })) return;
+  interruptEvidence = { track, pos: track.currentTime };
+  holdForSystem(track, track.currentTime);
+}
+// 系统自己又把它放起来了（我们还停着）：多半是没声的「假在放」，先停住，等回到页面再好好放
+function onTrackPlay(track) {
+  if (!IS_IOS || !systemPause || !paused || stopped) return;
+  if (document.visibilityState === 'hidden' || sessionInterrupted()) track.pause();
+}
+function needTapToResume(track) {
+  if (!paused) pausePlayback();
+  if (track) { resumeTracks.add(track); resumeVolumes.set(track, track === voice ? sayVol() : musicTarget()); }
+  setState('点一下 ▶ 继续播放');
+  reportPlayerDiag('need-tap');
+}
+function onReturn(trigger) {
+  if (!IS_IOS || stopped || document.visibilityState === 'hidden') return;
+  const track = systemPause?.track || interruptEvidence?.track || playingTrack();
+  const plan = planOnReturn({ systemPause, evidence: interruptEvidence, playing: Boolean(track && !track.paused && !paused), interrupted: sessionInterrupted() });
+  if (plan === 'wait' || plan === 'none') { if (plan === 'none') interruptEvidence = null; return; }
+  const mark = systemPause || interruptEvidence;
+  systemPause = null; interruptEvidence = null;
+  const back = rewindTarget(mark?.pos, track?.currentTime);
+  if (back != null) try { track.currentTime = back; } catch { /* 还没法跳就算了 */ }
+  reportPlayerDiag(`return-${plan}-${trigger}`);
+  if (plan === 'kick') { track.pause(); Promise.resolve(track.play()).catch(() => needTapToResume(track)); return; }
+  resumePlayback();
+  // play() 被拒时 resumePlayback 里的 waitForPlaying 会失败；两秒后还停着就退回暂停、提示点一下
+  setTimeout(() => { if (!paused && track && track.paused && !track.ended && (track === active || track === voice)) needTapToResume(track); }, 2000);
+}
+if (IS_IOS) {
+  for (const track of mediaTracks) {
+    track.addEventListener('pause', () => { if (!priming.has(track)) onTrackPause(track); });
+    track.addEventListener('play', () => { if (!priming.has(track)) onTrackPlay(track); });
+  }
+  audioSessionApi?.addEventListener?.('statechange', () => {
+    const t = playingTrack();
+    if (sessionInterrupted()) {
+      if (t && !paused && !stopped) { interruptEvidence = { track: t, pos: t.currentTime }; holdForSystem(t, t.currentTime); }
+    } else onReturn('session');
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') onReturn('visible');
+  });
+  window.addEventListener('pageshow', () => onReturn('pageshow'));
+}
+function reportPlayerDiag(reason) {
+  try {
+    fetch('/api/voice-diag', { method: 'POST', headers: { 'Content-Type': 'application/json' }, keepalive: true,
+      body: JSON.stringify({ reason, device: device.name, ready: (playingTrack() || active).readyState, hidden: document.visibilityState === 'hidden',
+        lane: sessionInterrupted() ? 'interrupted' : (audioSessionApi?.state || 'none') }) }).catch(() => {});
+  } catch { /* 记不下来不影响放歌 */ }
+}
+
+// 锁屏 / 控制中心：显示歌名、封面、进度；上一首 / 下一首 / 播放暂停走和页面按钮同一套
+function updateMediaSession(item) {
+  if (!navigator.mediaSession || !globalThis.MediaMetadata) return;
+  try {
+    const meta = item?.meta;
+    navigator.mediaSession.metadata = meta
+      ? new MediaMetadata({ title: meta.title || 'Claudio', artist: meta.artist || '', album: 'Claudio',
+        artwork: meta.cover ? [{ src: meta.cover, sizes: '512x512' }] : [] })
+      : new MediaMetadata({ title: 'Claudio', artist: 'Vera 在说话' });
+  } catch { /* 封面地址不合法之类，不影响放歌 */ }
+}
+let positionAt = 0;
+function updatePositionState(track) {
+  if (!navigator.mediaSession?.setPositionState || Date.now() - positionAt < 4000) return;
+  const duration = Number(track.duration);
+  if (!Number.isFinite(duration) || duration <= 0) return;
+  positionAt = Date.now();
+  try { navigator.mediaSession.setPositionState({ duration, playbackRate: track.playbackRate || 1, position: Math.min(duration, Math.max(0, track.currentTime)) }); } catch { /* 进度不合法时跳过 */ }
+}
+
 if (navigator.mediaSession?.setActionHandler) {
   for (const [action, handler] of Object.entries({ play: resumePlayback, pause: pausePlayback,
     nexttrack: nextPlayback, previoustrack: previousPlayback, stop: stopPlayback })) {
@@ -3109,8 +3281,11 @@ function handleWS(e) {
     });
   }
   if (msg.kind === 'lyrics') applyLyrics(msg);
-  if (msg.kind === 'ttsLane') showLane(msg.state, msg.message);
-  if (msg.kind === 'ttsError') { setState('语音失败，音乐继续'); showLane('error', '语音暂时不可用'); }
+  if (msg.kind === 'ttsLane') showLane(msg.state, msg.message, msg.degraded);
+  if (msg.kind === 'ttsError') {
+    setState('语音失败，音乐继续'); showLane('error', '语音暂时不可用');
+    laneSticky = false; laneTimer = setTimeout(() => el.lanePill.classList.add('hidden'), 8000);
+  }
 }
 
 function connectWS() {

@@ -66,11 +66,15 @@ test('pending语音独立完成、失败重试、开始无声后不再插入',as
   voices.get(1).resolve({url:'/tts/one.mp3'});await settle();assert.equal(one.voice.status,'ready');assert.equal(one.queue[0].type,'tts');assert.equal(events.some(e=>e.kind==='voiceReady'&&e.episodeId===one.id),true);
   const two=await service.claim('two');service.start(two.id,'two');voices.get(2).resolve({url:'/tts/two.mp3'});await settle();assert.equal(two.voice.status,'skipped');assert.equal(two.queue[0].type,'song');
 });
-test('语音失败pending可重试成功，40分钟旧口播保留歌并跳过',async(t)=>{
-  let clock=1,attempt=0;const events=[];
-  const service=createEpisodeBuffer({capacity:1,now:()=>clock,build:async()=>ep('one'),emit:e=>events.push(e),synthesize:async()=>{if(++attempt===1)throw Error('暂时失败');return {url:'/tts/ok.mp3'};}});t.after(()=>service.dispose());
-  service.ensure();await settle();assert.equal(service.getVoice('one').status,'pending');service.retryVoices();await settle();assert.equal(service.getVoice('one').status,'ready');
-  clock+=41*60*1000;const one=await service.claim('one');assert.equal(one.voice.status,'skipped');assert.equal(one.say,'歇一会儿');assert.equal(one.queue[0].type,'song');
+test('语音失败pending可重试成功；备好40分钟没人领的扔掉重备（带口播）',async(t)=>{
+  let clock=1,attempt=0,built=0;const events=[],logs=[];
+  const service=createEpisodeBuffer({capacity:1,now:()=>clock,build:async()=>ep(`one${++built}`),emit:e=>events.push(e),onVoice:e=>logs.push(e),synthesize:async()=>{if(++attempt===1)throw Error('暂时失败');return {url:'/tts/ok.mp3'};}});t.after(()=>service.dispose());
+  service.ensure();await settle();assert.equal(service.getVoice('one1').status,'pending');service.retryVoices();await settle();assert.equal(service.getVoice('one1').status,'ready');
+  assert.deepEqual(logs.map(e=>e.status),['failed','ready']);
+  clock+=41*60*1000;
+  assert.equal(await service.claim('first'),null);await settle();
+  assert.equal(logs.some(e=>e.status==='dropped'&&e.id==='one1'&&e.reason==='stale-buffer'),true);
+  const fresh=await service.claim('first');assert.equal(fresh.id,'one2');assert.equal(fresh.voice.status,'ready');assert.equal(fresh.queue[0].type,'tts');
 });
 test('离线或反复失败跳过口播；重试退避30/60/120秒且成功复位',async(t)=>{
   let count=0;const delays=[],callbacks=[];

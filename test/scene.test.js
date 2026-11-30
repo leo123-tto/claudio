@@ -51,7 +51,8 @@ test('听众说的场景压过默认规则，到点失效', () => {
   store.noteFromText('我在上班', sat(10));
   const scene = currentScene(sat(11), store);
   assert.equal(scene.key, 'work');
-  assert.match(sceneText(scene), /听众 10:00 说「我在上班」，19:00 前按这个来/);
+  assert.match(sceneText(scene), /听众 10:00 自己说了此刻是「.+」，19:00 前按这个来/);
+  assert.doesNotMatch(sceneText(scene), /我在上班/);
   assert.equal(currentScene(sat(19, 5), store).key, 'weekend');
   store.noteFromText('我在上班', mon(10));
   assert.equal(currentScene(mon(12, 30), store).key, 'lunch');

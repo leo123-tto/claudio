@@ -248,17 +248,21 @@ test('连接客户端时定期探测非ready语音通道',async()=>{
   const oldProbe=services.probeTtsLane;
   let calls=0;
   services.probeTtsLane=async()=>{calls++;laneEvents.emit('status',{state:'ready'});return 'up';};
+  const realNow=Date.now;
   try {
     ws.emit('close');
+    // 网页断开、而且 10 分钟没来领节目 / 报进度：才算没人在听（锁屏的 iPhone 可能断了 WS 还在放）
+    Date.now=()=>realNow()+11*60*1000;
     for(const retry of retryCallbacks)await retry();
     assert.equal(calls,0);
+    Date.now=realNow;
     runtime.wss.emit('connection',ws);
     await settle();
     for(const retry of retryCallbacks)await retry();
     assert.equal(calls,1);
     for(const retry of retryCallbacks)await retry();
     assert.equal(calls,1);
-  } finally { services.probeTtsLane=oldProbe; }
+  } finally { Date.now=realNow;services.probeTtsLane=oldProbe; }
 });
 
 test('重启后重建隧道发现语音档未加载，新准备的节目自动恢复完整口播',async()=>{
