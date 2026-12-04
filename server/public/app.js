@@ -258,12 +258,14 @@ export function createPublicApp({
       log('claim', out.member.id);
       res.json({ status: 'entered', name: out.member.name });
     } catch (error) {
-      if (error instanceof HubError && error.status === 403) {
+      if (error instanceof HubError && ['invalid', 'claim_used', 'claim_expired'].includes(error.reason)) {
         // 凭据用过（另一个标签页已经进了）/ 过期 / 无效：只清凭据，设备 cookie 不动
         clearClaimCookie(res);
         if (error.reason === 'invalid') failLimiter.fail(ip);
         return res.json({ status: error.reason === 'claim_expired' ? 'expired' : 'none', message: error.reason === 'claim_expired' ? REASONS.claim_expired : '' });
       }
+      // 停用 / 到期 / 设备满这类：凭据留着（站长处理好再刷新还能进），把原因说出来
+      if (error instanceof HubError && error.status === 403) return res.json({ status: 'blocked', message: REASONS[error.reason] || '暂时进不去' });
       sendError(res, error);
     }
   });

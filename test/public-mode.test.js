@@ -168,6 +168,7 @@ function fakeHub() {
       if (c.status !== 'approved') return { status: c.status };
       if (c.used) throw new HubError(403, 'claim_used');
       if (c.expired) throw new HubError(403, 'claim_expired');
+      if (members.get(c.mid).status !== 'active') throw new HubError(403, members.get(c.mid).status);
       c.used = true;
       const dt = `dev-token-${++seq}`;
       devices.set(dt, { id: `dev_${seq}`, member: c.mid, label });
@@ -470,6 +471,13 @@ test('app：申请后同一浏览器凭 httpOnly 凭据等审核；批准后刷�
     const late = await t.req('/api/claim', { method: 'POST', cookie: 'dj_claim=claim-3' });
     assert.equal(late.data.status, 'expired');
     assert.match(late.data.message, /7 天/);
+    // 批准了但账号停用：凭据留着，说原因
+    await t.req('/api/apply', { method: 'POST', body: { name: '小赵', note: '同事' } });
+    t.hub.addMember('mem_00000002', { status: 'disabled' });
+    Object.assign(t.hub.claims.get('claim-4'), { status: 'approved', mid: 'mem_00000002' });
+    const blocked = await t.req('/api/claim', { method: 'POST', cookie: 'dj_claim=claim-4' });
+    assert.deepEqual(blocked.data, { status: 'blocked', message: '这个账号已停用。' });
+    assert.equal(cookieOf(blocked.setCookie, 'dj_claim'), '');
     // 伪造凭据：什么也看不到，连错算进试错限流
     for (let i = 0; i < 10; i += 1) assert.equal((await t.req('/api/claim', { method: 'POST', cookie: `dj_claim=fake-${i}` })).data.status, 'none');
     assert.equal((await t.req('/api/claim', { method: 'POST', cookie: 'dj_claim=fake-x' })).status, 429);

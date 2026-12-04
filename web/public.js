@@ -87,7 +87,7 @@ function renderMe() {
 async function checkClaim() {
   const claim = await api('/api/claim', { method: 'POST' }).catch(() => ({ status: 'none' }));
   if (claim.status === 'entered') return true;
-  const text = { pending: '已提交，等待审核', rejected: '未通过', expired: claim.message }[claim.status];
+  const text = { pending: '已提交，等待审核', rejected: '未通过', expired: claim.message, blocked: claim.message }[claim.status];
   if (text) $('gateMsg').textContent = text;
   $('gateApply').classList.toggle('hidden', claim.status === 'pending' || claim.status === 'rejected');
   return false;
