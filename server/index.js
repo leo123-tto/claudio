@@ -101,7 +101,8 @@ import { looksLikeRoomCommand, matchRoomCommand } from './rooms.js';
 import { roomStore } from './room-store.js';
 import { decodeVoiceAudio, transcribeAudio, transcribeFast } from './voice.js';
 import { createDriveState, oneSentence } from './drive.js';
-import { createFriendsLink, buildFriendEpisode, driveAsk, FriendsLinkError } from './friends-link.js';
+import { createFriendsLink, buildFriendEpisode, buildTakenEpisode, FriendsLinkError } from './friends-link.js';
+import { PLAZA_ASK } from './public/voice.js';
 import { appVersion } from './version.js';
 import { createPromptLog } from './prompt-log.js';
 import { stripTags } from './tts/tags.js';
@@ -185,7 +186,7 @@ function clientError(error) {
 }
 
 // 备好的几期说过的话（避免重复）；朋友推荐那期是朋友的名字和附言，不进老板的提示词
-const ownSays = () => episodeBuffer.held().filter((ep) => !ep.friendRec).map((ep) => ep.say);
+const ownSays = () => episodeBuffer.held().filter((ep) => !ep.friendRec && !ep.plazaPost).map((ep) => ep.say);
 
 function commitEpisode(ep, userInput = '') {
   if (userInput) state.addMessage('user', userInput);
@@ -193,7 +194,7 @@ function commitEpisode(ep, userInput = '') {
   if (ep.say && !ep.muted) talkTracker.markSpoken(ep.speakStamp || talkStamp());
   else talkTracker.markPlayed();
   // 朋友推荐那期的报幕带着朋友的名字和附言：不记进对话（对话会进老板的提示词）
-  if (!ep.muted && !ep.friendRec && ep.say) state.addMessage('claudio', ep.say);
+  if (!ep.muted && !ep.friendRec && !ep.plazaPost && ep.say) state.addMessage('claudio', ep.say);
   const recommendation = historyDetails.get(ep) || {};
   if (recommendation.fingerprint && ep.queue.some((item) => item.type === 'song')) {
     // 发现位优先记邻近 / 意外（桥接那首也带 main，不能让它盖掉）
@@ -289,23 +290,6 @@ const episodeBuffer = createEpisodeBuffer({
   listening: someoneListening,
   // 后台备出来一首歌都没有（多半是网易云限流、搜索超时）就不进缓冲，按失败退避重试；免得两格都是「没找到能放的」、后台停住。
   build: (options) => ncm.withNcmSource('background', async () => {
-    // 朋友推荐给老板的歌先排一期（只这一首）；没有、连不上、放不了都照常备节目
-    const fromFriend = await buildFriendEpisode({
-      link: friendsLink, epoch: options.epoch, tone: currentTone(), drive: driveState.on(),
-      songUrl: (id) => services.ncm.songUrl(id, undefined, { signal: options.signal }),
-      resolve: (song) => services.ncm.resolve(song, { signal: options.signal }),
-      cacheHas: (id) => services.cache.has(id), log: (...args) => console.warn('[friends]', ...args),
-      banned: (song) => banStore.list().some((ban) => songIdentity(ban) === songIdentity(song)),
-    }).catch(() => null);
-    if (fromFriend) {
-      options.signal?.throwIfAborted();
-      const item = fromFriend.queue[0];
-      void services.ncm.lyric(item.meta.id).then((lyric) => {
-        item.meta.lyric = lyric;
-        if (lyric) broadcast({ kind: 'lyrics', id: fromFriend.id, tracks: [{ ...item.meta }] });
-      }).catch(() => {});
-      return fromFriend;
-    }
     // 后台节目没人等，解析预算放宽到 90 秒：网易云搜索每分钟有上限，排队的候选来得及轮到。
     const ep = await buildEpisode({ ...options, recentSays: ownSays(), mood: recommendationMood, resolveTimeout: BACKGROUND_RESOLVE_BUDGET_MS });
     if (ep.intent === 'recommend' && !ep.queue.length) throw new Error('后台节目没有能放的歌');
@@ -329,7 +313,7 @@ const episodeBuffer = createEpisodeBuffer({
     currentEpisode = ep;
     lastEpisodeAt = Date.now();
     commitEpisode(ep);
-    // 朋友推荐那期开口时还没定放不放（要先问「要听吗」）：歌真响了由网页报 /api/friends/played
+    // 朋友推荐那期：歌真响了由网页报 /api/friends/played（算每天 3 次插队用）
   },
   emit: (message) => {
     if (message.kind === 'episodesInvalidated') {
@@ -345,10 +329,48 @@ const episodeBuffer = createEpisodeBuffer({
   // 时段档跨了、或前面插了一期：歌不动，只按此刻重写口播
   resay: (ep, { signal, prev }) => writeEpisodeSay(ep, { prev, recentSays: ownSays(), signal }),
 });
+// 好友推荐自动插队：有人在听时每分钟问一次公用版内部口，有该插队的就做成一期排到最前（下一期就放，当前这期剩下的歌不动）。
+// 每天 3 次、两次隔 10 分钟、他关没关「好友插队」都由公用版那边管（friends.next）。
+const songLyric = (ep) => {
+  const item = ep.queue[0];
+  void services.ncm.lyric(item.meta.id).then((lyric) => {
+    item.meta.lyric = lyric;
+    if (lyric) broadcast({ kind: 'lyrics', id: ep.id, tracks: [{ ...item.meta }] });
+  }).catch(() => {});
+};
+let friendPolling = false;
+async function pollFriendInsert() {
+  if (!friendsLink || friendPolling || !someoneListening()) return;
+  if (episodeBuffer.held().some((ep) => ep.friendRec && ep !== currentEpisode)) return; // 排着的推荐还没放
+  friendPolling = true;
+  try {
+    const { epoch } = episodeBuffer.snapshot();
+    const ep = await ncm.withNcmSource('background', () => buildFriendEpisode({
+      link: friendsLink, epoch, tone: currentTone(), drive: driveState.on(),
+      songUrl: (id) => services.ncm.songUrl(id),
+      resolve: (song) => services.ncm.resolve(song),
+      cacheHas: (id) => services.cache.has(id), log: (...args) => console.warn('[friends]', ...args),
+      banned: (song) => banStore.list().some((ban) => songIdentity(ban) === songIdentity(song)),
+    }));
+    if (!ep || ep.epoch !== episodeBuffer.snapshot().epoch) return;
+    songLyric(ep);
+    episodeBuffer.enqueueNext(ep);
+    episodeBuffer.retryVoices();
+    // 网页手上多半已经领好了下一期：让它退回去改领这首，免得排在那期后面
+    broadcast({ kind: 'friendQueued', epoch: ep.epoch });
+    console.log(`[friends] ${hhmm()} insert rec=${ep.friendRec.id}`);
+  } catch (error) {
+    console.warn('[friends] insert failed', error?.message || error);
+  } finally {
+    friendPolling = false;
+  }
+}
+if (friendsLink) setInterval(() => void pollFriendInsert(), 60_000).unref();
+
 const filler = createFillerService({
   candidates: (exclude) => fillerCandidates({
     // 朋友推荐的歌不当垫场歌（不算老板的口味）
-    favorites: favoritesStore.list(), recent: [...readEvents(200).filter((e) => ['play_started', 'play_completed'].includes(e.type) && e.discoveryType !== 'friend').map((e) => e.song).filter(Boolean), ...successfulSongs.values()],
+    favorites: favoritesStore.list(), recent: [...readEvents(200).filter((e) => ['play_started', 'play_completed'].includes(e.type) && !['friend', 'plaza'].includes(e.discoveryType)).map((e) => e.song).filter(Boolean), ...successfulSongs.values()],
     played: readEvents(400).filter((e) => ['play_started', 'play_completed'].includes(e.type)).map((e) => e.song).filter(Boolean),
     banned: banStore.list(), held: episodeBuffer.exclusions(), exclude,
     cached: (id) => services.cache.has(id),
@@ -1277,6 +1299,7 @@ app.delete('/api/notebook/:id', (req, res) => {
 
 // 好友互荐：网页和公用版一样走 /api/friends/*，这里转给公用版容器的内部口（老板的 id 固定是 owner）。
 // 推荐时歌的信息由这里填（正在放的 / 网页给的这一首），只送歌名、歌手、id、封面、时长，不送别的。
+const pickSong = (song = {}) => ({ id: song.id, title: String(song.title || ''), artist: String(song.artist || ''), cover: String(song.cover || ''), duration: Number(song.duration) || 0 });
 function sendFriends(res, promise) {
   promise.then((data) => res.json(data ?? { ok: true })).catch((error) => {
     const status = error instanceof FriendsLinkError ? error.status : 500;
@@ -1291,16 +1314,53 @@ app.post('/api/friends/:action', (req, res) => {
   if (!friendsLink) return res.status(404).json({ error: 'not_found' });
   const action = String(req.params.action);
   const body = req.body || {};
-  if (action === 'recommend') {
-    const song = body.song || {};
-    const pick = { id: song.id, title: String(song.title || ''), artist: String(song.artist || ''), cover: String(song.cover || ''), duration: Number(song.duration) || 0 };
-    return sendFriends(res, friendsLink.post('recommend', { to: String(body.to || ''), song: pick, note: String(body.note || '') }));
-  }
-  // 推荐问「要听吗」之后（web/app.js 的 askFriendRec）：真放了才标已播；不听 / 没听清先存着；好友面板里点「听」找回
-  if (['played', 'drop', 'recover'].includes(action)) return sendFriends(res, friendsLink.post(action, { rec: String(body.rec || '') }));
+  if (action === 'recommend') return sendFriends(res, friendsLink.post('recommend', { to: String(body.to || ''), song: pickSong(body.song), note: String(body.note || '') }));
+  // 朋友推荐的歌真响了才标已播（算每天 3 次插队）
+  if (action === 'played') return sendFriends(res, friendsLink.post(action, { rec: String(body.rec || '') }));
   // 网页只能做这几样；领下一首这些由后台自己调
   if (!['code', 'add', 'remove', 'block', 'unblock', 'profile', 'like'].includes(action)) return res.status(404).json({ error: 'not_found' });
   sendFriends(res, friendsLink.post(action, body));
+});
+// 广场：看、推荐到广场（歌的信息由这里填）、撤回
+app.get('/api/plaza', (_req, res) => {
+  if (!friendsLink) return res.status(404).json({ error: 'not_found' });
+  sendFriends(res, friendsLink.plaza());
+});
+app.post('/api/plaza/:action', (req, res) => {
+  if (!friendsLink) return res.status(404).json({ error: 'not_found' });
+  const body = req.body || {};
+  if (req.params.action === 'post') return sendFriends(res, friendsLink.post('plaza/post', { song: pickSong(body.song), note: String(body.note || '') }));
+  if (req.params.action === 'remove') return sendFriends(res, friendsLink.post('plaza/remove', { id: String(body.id || '') }));
+  res.status(404).json({ error: 'not_found' });
+});
+// 广场提示那句（「广场上有人推荐了首歌，要听吗？」）：固定一句，TTS 有缓存，只合成一次；语音不在回 204，网页只弹字
+app.get('/api/plaza/ask', async (_req, res) => {
+  if (!friendsLink) return res.status(404).end();
+  if (getSettings().tts.provider === 'pc5090' && (getLaneStatus()?.state !== 'ready' || pc5090CooldownError())) return res.status(204).end();
+  try {
+    const audio = await services.synthesize(ttsText(PLAZA_ASK, currentTone()));
+    res.json({ url: audio.url });
+  } catch { res.status(204).end(); }
+});
+// 点一下插队（广场、好友推荐列表里的「听」）：取歌做成一期回给网页，网页交叉淡入放，放完接回原来那首。
+app.post('/api/insert', async (req, res) => {
+  if (!friendsLink) return res.status(404).json({ error: 'not_found' });
+  const kind = req.body?.kind === 'plaza' ? 'plaza' : 'friend';
+  try {
+    const ep = await ncm.withNcmSource('chat', () => buildTakenEpisode({
+      link: friendsLink, kind, id: String(req.body?.id || ''), epoch: episodeBuffer.snapshot().epoch,
+      songUrl: (id) => services.ncm.songUrl(id), resolve: (song) => services.ncm.resolve(song),
+      cacheHas: (id) => services.cache.has(id),
+    }));
+    songLyric(ep);
+    currentEpisode = ep;
+    episodeBuffer.setCurrent(ep);
+    commitEpisode(ep);
+    res.json({ ok: true, episode: ep });
+  } catch (error) {
+    const status = error instanceof FriendsLinkError ? error.status : 500;
+    res.status(status).json(error.body || { error: 'server_error', message: '出了点问题' });
+  }
 });
 
 // 包 2 / 包 3：标签偏好读写（GET / POST /api/taste/tags），手动调整后旧节目作废重备
@@ -1667,7 +1727,7 @@ app.post('/api/outputs', async (req, res) => {
 // 网页（web/，两版同一份）先问这个，决定露出哪些控件、加载哪个播放引擎（web/boot.js）
 app.get('/api/mode', (_req, res) => res.json({
   mode: 'personal',
-  features: { settings: true, dislike: true, prev: true, stop: true, outputs: true, sleep: true, voice: true, meter: true, webFonts: true, drive: true, driveSync: true, notebook: true, ...(friendsLink ? { friends: true } : {}), ...(config.chat.enabled ? { chatMode: true } : {}) },
+  features: { settings: true, dislike: true, prev: true, stop: true, outputs: true, sleep: true, voice: true, meter: true, webFonts: true, drive: true, driveSync: true, notebook: true, ...(friendsLink ? { friends: true, plaza: true } : {}), ...(config.chat.enabled ? { chatMode: true } : {}) },
   chat: { bed: config.chat.bed, idleMs: config.chat.idleMs },
   version: appVersion(),
 }));
@@ -1736,7 +1796,7 @@ app.post('/api/sleep', (_req, res) => { episodeBuffer.idle(); res.json({ ok: tru
 // 之后新备的节目按驾驶模式写。关掉时已改短的就短着放，后面的照常。
 app.post('/api/drive', (req, res) => {
   if (driveState.set(req.body?.on === true) && driveState.on()) {
-    episodeBuffer.reviseSays((say, ep) => (ep.friendRec ? driveAsk(say) : oneSentence(say)), (say) => ttsText(say, toneFor('drive')));
+    episodeBuffer.reviseSays((say) => oneSentence(say), (say) => ttsText(say, toneFor('drive')));
   }
   res.json({ ok: true, on: driveState.on() });
 });
@@ -1745,8 +1805,6 @@ app.post('/api/episode/started', (req, res) => {
   notePlayer();
   try {
     const ep = episodeBuffer.start(req.body?.id, req.body?.claimId);
-    // 旧网页（还没刷新、不会问「要听吗」也不会报 played）：照旧开口就算已播，免得同一首半小时后又来
-    if (ep.friendRec && req.body?.recAsk !== true) friendsLink?.post('played', { rec: ep.friendRec.id }).catch(() => {});
     res.json({ ok: true, id: ep.id });
   } catch (error) { res.status(409).json({ ok: false, error: clientError(error) }); }
 });

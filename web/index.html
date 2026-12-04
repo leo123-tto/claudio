@@ -12,8 +12,8 @@
     <meta name="apple-mobile-web-app-title" content="Claudio" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <script src="/theme.js"></script>
-    <link rel="stylesheet" href="/styles.css?v=25" />
-    <link rel="stylesheet" href="/friends.css?v=1" />
+    <link rel="stylesheet" href="/styles.css?v=26" />
+    <link rel="stylesheet" href="/friends.css?v=2" />
     <link rel="stylesheet" href="/notebook.css?v=2" />
   </head>
   <body>
@@ -99,7 +99,7 @@
             <div class="lane-note hidden" id="laneNote"></div>
           </div>
           <div class="now-actions">
-            <button class="icon-btn hidden" id="recBtn" data-cap="friends" type="button" aria-label="推荐给好友" title="推荐给好友"><svg class="ico"><use href="#i-share"/></svg></button>
+            <button class="icon-btn hidden" id="recBtn" data-cap="friends" type="button" aria-label="推荐" title="推荐"><svg class="ico"><use href="#i-share"/></svg></button>
           </div>
         </section>
 
@@ -367,6 +367,21 @@
       <section class="sheet" role="dialog" aria-modal="true" aria-label="好友">
         <header class="sheet-head"><h2>好友</h2><button class="icon-btn" data-close type="button" aria-label="关闭"><svg class="ico"><use href="#i-close"/></svg></button></header>
         <div class="sheet-body">
+          <div class="seg friends-tabs hidden" id="friendsTabs" role="radiogroup" aria-label="好友 / 广场">
+            <button type="button" role="radio" data-value="friends" aria-checked="true">好友</button>
+            <button type="button" role="radio" data-value="plaza" aria-checked="false">广场</button>
+          </div>
+          <div id="plazaPane" class="hidden">
+            <section class="group">
+              <ol class="rec-list" id="plazaList"></ol>
+              <p class="dim" id="plazaEmpty">广场上还没有推荐</p>
+            </section>
+            <section class="group hidden" id="plazaMineGroup">
+              <h3>我推荐的</h3>
+              <ol class="rec-list" id="plazaMine"></ol>
+            </section>
+          </div>
+          <div id="friendsPane">
           <section class="group">
             <div class="inline-form"><input id="friendCode" inputmode="numeric" maxlength="6" placeholder="对方的好友码" autocomplete="off" aria-label="好友码" /><button class="btn-line" id="friendAdd" type="button">加好友</button></div>
             <div class="row friend-code-row"><span class="dim">让对方输入你的好友码</span><button class="btn-line" id="myCodeBtn" type="button">我的好友码</button></div>
@@ -394,11 +409,17 @@
               <button type="button" role="radio" data-value="on" aria-checked="true">接收</button>
               <button type="button" role="radio" data-value="off" aria-checked="false">暂不接收</button>
             </div>
+            <h4>好友插队</h4>
+            <div class="seg" id="friendInsert" role="radiogroup" aria-label="好友推荐自动插队">
+              <button type="button" role="radio" data-value="on" aria-checked="true">自动插队</button>
+              <button type="button" role="radio" data-value="off" aria-checked="false">放进列表</button>
+            </div>
           </section>
           <section class="group hidden" id="blockedGroup">
             <h3>已屏蔽</h3>
             <ul class="friend-list" id="blockedList"></ul>
           </section>
+          </div>
         </div>
       </section>
     </div>
@@ -424,6 +445,6 @@
       </section>
     </div>
 
-    <script src="/boot.js?v=18" type="module"></script>
+    <script src="/boot.js?v=19" type="module"></script>
   </body>
 </html>

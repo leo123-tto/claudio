@@ -6,7 +6,6 @@ import { attachVoice } from './voice-stream.js';
 import { laneView, shortText } from './lane-status.js';
 import { isSystemPause, planOnReturn, rewindTarget } from './interruption.js';
 import { deviceIdentity } from './handoff.js';
-import { listenForAnswer, withoutAsk, REC_ASK_TAIL, REC_STASHED_LINE } from './rec-ask.js';
 import { envelopeValue, equalPower, crossfadeDuration, mediaDeadline, waitForPlaying, waitForCanPlay } from './transitions.js';
 import { parseLrc, createLyricView, startLyricClock, LYRIC_LEAD } from './lyrics.js';
 import { typewriter, renderStatic } from './subtitle.js';
@@ -686,6 +685,7 @@ let started = false, busy = false, crossing = false;
 let masterVol = 1;
 let sleepEnd = null, sleepAfterTrack = false, sleepTimer = null, sleepBadgeTimer = null;
 let ducked = false; // 只有语音可播后才压低音乐
+let stopPlazaAsk = () => {}; // 广场提示正念着时，收掉它（见 claudio:plaza-prompt）
 let overlaying = false; // 口播独占 voice，active 始终是当前显示的音乐
 let streamingActive = false; // 本次交互是否走流式（WS sayReady/episode 驱动）
 let streamPending = null; // 流式中后到的完整 episode（歌）
@@ -1051,7 +1051,7 @@ function markStarted(holder) {
         method: 'POST', signal: playbackController.signal,
         headers: { 'Content-Type': 'application/json' },
         // recAsk：朋友推荐那期由网页问「要听吗」、歌真响了再报 played（旧网页不带，服务端照旧开口就算已播）
-        body: JSON.stringify({ id: holder.episode.id, claimId: holder.claimId, ...(holder.episode.friendRec ? { recAsk: true } : {}) }),
+        body: JSON.stringify({ id: holder.episode.id, claimId: holder.claimId }),
       });
       if (!res.ok) throw new Error('确认播放失败');
     } catch {
@@ -1303,13 +1303,14 @@ function showSong(item, i) {
   // 好友互荐（friends.js）：正在放的这首，朋友推荐来的带上是谁
   try {
     window.dispatchEvent(new CustomEvent('claudio:now', { detail: { id: item.meta.id, title: item.meta.title, artist: item.meta.artist, cover: item.meta.cover || '',
-      ...(item.meta.friendRec ? { rec: { id: item.meta.friendRec, from: item.meta.friendFrom } } : {}) } }));
+      ...(item.meta.friendRec ? { rec: { id: item.meta.friendRec, from: item.meta.friendFrom } } : {}),
+      ...(item.meta.plazaPost ? { plaza: { id: item.meta.plazaPost, from: item.meta.friendFrom } } : {}) } }));
   } catch { /* 好友界面出错也不影响放歌 */ }
 }
 
 function onItemStart(item, i) {
   if (item.type === 'song') {
-    // 朋友推荐的歌真响了才算已播（报幕时还不知道放不放：要先问「要听吗」）
+    // 朋友推荐的歌真响了才算已播（自动插队的算今天 3 次里的一次）
     if (item.meta?.friendRec && !item.friendPlayed) { item.friendPlayed = true; friendAction('played', item.meta.friendRec); }
     startSongSession(item);
     showSong(item, i);
@@ -1389,6 +1390,7 @@ function setEpisodeStage(ep) {
 
 async function startMusic(item, i, { episode = activeEpisode, holder = null, bed = false, reason = 'completed', duration, startAt = 0 } = {}) {
   if (holder?.released || exclusiveSink?.uid || paused || stopped || !item?.url) return;
+  if (!startAt && item.resumeAt) startAt = item.resumeAt; // 插队放完接回被打断的那首：从打断处接着放
   const gen = playbackGen;
   const old = active, next = idle;
   if (slots.get(next)?.loading) return;
@@ -1496,7 +1498,6 @@ function startBlend(songItem, songIdx) {
   if (voiceContext?.bed || slots.get(idle)?.loading) return;
   const ctx = voiceContext;
   if (!ctx || ctx.bedLoading) return;
-  if (ctx.getEpisode()?.friendRec) return; // 朋友推荐那期要先问「要听吗」：答了再起歌，不垫在口播下面
   ctx.bedLoading = true;
   startMusic(songItem, songIdx, { episode: ctx.getEpisode() || activeEpisode,
     holder: ctx.holder, bed: true, reason: ctx.origin === 'chat' ? 'skip' : 'completed' })
@@ -1652,6 +1653,7 @@ async function startExclusiveSay(sayUrl, sayText, getEpisode) {
 
 async function startSayOverlay(sayUrl, sayText, getEpisode, holder = null, { waitMs = 0 } = {}) {
   if (holder?.released) return;
+  stopPlazaAsk(); // 广场提示正念着：让给口播
   if (paused) { pausedWork.set('say', () => startSayOverlay(sayUrl, sayText, getEpisode, holder, { waitMs })); return; }
   if (stopped) return;
   if (exclusiveSink?.uid) { startExclusiveSay(sayUrl, sayText, getEpisode); return; }
@@ -1726,7 +1728,7 @@ function failVoice(ctx = voiceContext) {
   if (ctx?.holder?.episode) ctx.holder.episode.voice = { status: 'skipped' };
   if (ep) {
     ep.voice = { status: 'skipped' };
-    logChat('claudio', shownSay(ep) || ctx?.text);
+    logChat('claudio', ep?.say || ctx?.text);
   } else showControlReply(ctx?.text || '语音暂时离线，先听音乐');
   voiceContext = null; overlaying = false; ducked = false;
   if (!ep) { releaseHeldMusic(); restoreAfterOverlay(); }
@@ -1796,31 +1798,8 @@ function failChat(message) {
   if (voiceContext?.audible && !sayEnded && !voice.ended) voiceContext.failed = true;
   else if (!(exclusiveSink?.uid && overlaying && responseHeard && !sayEnded)) finishFailedChatVoice();
 }
-// 没念出来的朋友推荐不问，显示的字去掉「要听吗？」
-const shownSay = (ep) => (ep?.friendRec ? withoutAsk(ep.say) : ep?.say);
 function friendAction(action, rec) {
   fetch(`/api/friends/${action}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ rec }) }).catch(() => {});
-}
-// 朋友推荐那期：报幕最后问了「要听吗」，念完开麦听 5 秒（录音交给 /api/voice 的短句识别）。上一首在底下小声接着放。
-// 说了听、或者根本听不了（没麦克风、不给权限、识别不通）→ 照常放；不听 / 没听清 → 这首不放、先存着（好友里点「听」找回），电台接着往下走。
-// 等的时候换歌、停止、换设备（playbackGen 变了）→ 也算没听，先存着。
-async function askFriendRec(ep, ctx) {
-  ep.recAnswered = 'asking';
-  const gen = playbackGen;
-  const signal = playbackController.signal;
-  setState('在听你回答…');
-  const reply = await listenForAnswer({ engine: 'record', signal });
-  if (!alive(gen) || ctx !== voiceContext || stopped) { friendAction('drop', ep.friendRec.id); return; }
-  if (reply.answer === 'yes' || reply.answer === 'unavailable') {
-    ep.recAnswered = 'yes';
-    finishAfterSay(ep, ctx);
-    return;
-  }
-  ep.recAnswered = 'no';
-  friendAction('drop', ep.friendRec.id);
-  logChat('claudio', REC_STASHED_LINE);
-  // 当成一期不带歌的节目收尾：口播舞台收起、上一首音量回来，放完接着领下一期
-  finishAfterSay({ ...ep, queue: ep.queue.filter((q) => q.type !== 'song'), intent: 'chat' }, ctx);
 }
 function finishAfterSay(ep, endedContext = voiceContext) {
   if (endedContext?.holder?.released) return;
@@ -1828,11 +1807,6 @@ function finishAfterSay(ep, endedContext = voiceContext) {
   if (streamDone || stopped) return;
   if (endedContext?.bedLoading) {
     later(() => finishAfterSay(ep, endedContext), 100, { key: 'finishSay' });
-    return;
-  }
-  if (ep?.friendRec && !ep.recAnswered && endedContext?.audible && ep.voice?.status !== 'skipped' && !exclusiveSink?.uid
-    && String(ep.say || '').endsWith(REC_ASK_TAIL)) {
-    void askFriendRec(ep, endedContext);
     return;
   }
   streamDone = true;
@@ -1872,7 +1846,7 @@ function enterEpisodeSmooth(ep, holder = null) {
   if (say && ep.voice?.status !== 'skipped') {
     startSayOverlay(say.url, say.text || ep.say, () => ep, holder);
   } else {
-    logChat('claudio', shownSay(ep));
+    logChat('claudio', ep?.say);
     if (ep.say) setState('语音离线，先放歌');
     const first = ep?.queue?.findIndex((q) => q.type === 'song') ?? -1;
     if (first >= 0) startMusic(ep.queue[first], first, { episode: ep, holder, reason: holder ? 'completed' : 'skip' });
@@ -2293,7 +2267,7 @@ function maybeEnterPending(remain = 0) {
   if (ep.say && ep.voice?.status === 'pending') reportVoiceSkip(laneStarting ? 'lane-starting' : 'not-ready-at-end');
   ep.voice = { status: 'skipped' };
   ep.queue = ep.queue.filter((q) => q.type !== 'tts');
-  logChat('claudio', shownSay(ep)); if (ep.say) setState(laneStarting ? '语音在启动，先放歌' : '语音没赶上，先放歌');
+  logChat('claudio', ep?.say); if (ep.say) setState(laneStarting ? '语音在启动，先放歌' : '语音没赶上，先放歌');
   if (first >= 0) startMusic(ep.queue[0], 0, { episode: ep, holder });
   else { releaseClaim(holder); continueRadio(); }
 }
@@ -3338,6 +3312,12 @@ function handleWS(e) {
   }
   observeEpoch(msg.epoch ?? msg.episode?.epoch);
   if (msg.kind === 'remotePlay' || msg.kind === 'remoteControl') { handleRemote(msg); return; }
+  // 好友推荐插到最前了：手上领好还没开播的那期退回去（正在念它的段间口播就不动，推荐排在它后面），改领推荐这期
+  if (msg.kind === 'friendQueued' && started && !stopped && pendingEpisode && !pendingEpisode.started && voiceContext?.holder !== pendingEpisode) {
+    abandonPending();
+    requestNext();
+    return;
+  }
   if (msg.kind === 'nextReady' && started && !stopped) {
     el.connMsg.textContent = '下一期已就绪';
     if (!pendingEpisode && (!exclusiveSink?.uid || exclusiveClock.paused)) { clearTimeout(claimPoll); claimPoll = null; gated('claimReady', requestNext); }
@@ -3505,6 +3485,69 @@ async function replaySong(song) {
     setState('这首现在放不了');
   }
 }
+// ── 插队（广场、好友推荐列表里的「听」）──
+// 服务端取歌做成一期；这首和插队那首交叉渐变 3 秒，被打断的那首记下进度排在后面，放完从打断处接回，再接这期剩下的歌。
+// 被打断的那首不记成跳过（reason 'insert' 只结时长），接回时不算重听。iPhone 改不了音量，只能直接切（接回照样有）。
+const INSERT_FADE_MS = 3000;
+window.addEventListener('claudio:insert', async (event) => {
+  const { kind, id } = event.detail || {};
+  initAudio();
+  stopPlazaAsk();
+  // 和点歌一样先收掉在念的口播、在等的请求（领好的下一期留着），音乐不停
+  const gen = started && !stopped ? newGeneration({ preserveMusic: true, preservePending: true }) : playbackGen;
+  let data;
+  try {
+    ({ data } = await requestJson('insert', '/api/insert', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ kind, id }),
+    }, 30000));
+  } catch { if (alive(gen)) setState('这会儿取不到这首，稍后再试'); return; }
+  if (!alive(gen)) return;
+  const ep = data?.episode;
+  const first = ep?.queue?.[0];
+  if (!data?.ok || !first?.url) { setState(data?.message || '这首放不了'); return; }
+  const sounding = !stopped && !paused && soundingMusic() && !exclusiveSink?.uid;
+  if (!sounding) { resumeFromHandoff({ song: first, queue: [] }); return; }
+  observeEpoch(ep.epoch, true);
+  const cur = currentSongItem();
+  const pos = active.currentTime || 0;
+  const left = (active.duration || 0) - pos;
+  if (cur?.type === 'song' && pos > 3 && (!active.duration || left > 15)) {
+    ep.queue.push({ ...cur, resumeAt: pos, handoff: true });
+  }
+  ep.queue.push(...queue.slice(idx + 1).filter((q) => q.type === 'song'));
+  startMusic(first, 0, { episode: ep, reason: 'insert', duration: INSERT_FADE_MS });
+});
+// 广场有新推荐：念一句「要听吗」，歌压低，念完回来。iPhone 念就得停歌（违背「不打断这首」）、口播正在念、暂停、驾驶模式时只弹字。
+let plazaAskUrl = '';
+let plazaAsk = null; // 用到才建（平常只有两路音乐 + 一路口播）
+window.addEventListener('claudio:plaza-prompt', async () => {
+  if (volumeFixed() || stopped || paused || voiceContext || ducked || exclusiveSink?.uid || !soundingMusic() || document.body.classList.contains('drive-on')) return;
+  try {
+    if (!plazaAskUrl) {
+      const res = await fetch('/api/plaza/ask');
+      if (res.status !== 200) return;
+      plazaAskUrl = (await res.json()).url || '';
+    }
+  } catch { return; }
+  if (!plazaAskUrl || voiceContext || ducked) return;
+  plazaAsk ||= new Audio();
+  ducked = true;
+  rampVolume(active, musicTarget(), 600);
+  let timer = null;
+  const done = () => {
+    clearTimeout(timer);
+    plazaAsk.onended = null; plazaAsk.onerror = null; stopPlazaAsk = () => {};
+    if (voiceContext) return; // 正好轮到口播：音量交给口播那边管
+    ducked = false;
+    if (!paused && !stopped) rampVolume(active, musicTarget(), 1500);
+  };
+  plazaAsk.onended = done; plazaAsk.onerror = done;
+  stopPlazaAsk = () => { plazaAsk.pause(); done(); };
+  timer = setTimeout(stopPlazaAsk, 8000); // 卡住了（ended / error 都不来）也别让歌一直压着
+  plazaAsk.volume = Math.min(1, masterVol);
+  plazaAsk.src = plazaAskUrl;
+  plazaAsk.play().catch(done);
+});
 const side = initSide({
   upcoming: upcomingSongs,
   replay: replaySong,

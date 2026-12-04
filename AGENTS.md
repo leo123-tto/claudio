@@ -132,7 +132,7 @@ claudio/
 │  │  ├─ fish.js             # Fish Audio 云端（手动备用）
 │  │  ├─ abort.js            # 合成可取消（换歌 / 作废节目时停掉在途请求）
 │  │  └─ say.js              # macOS say 手工开发选项（不参与自动兜底）
-│  ├─ friends-link.js        # 好友互荐（个人版这头）：经同一台机器上的内部口（FRIENDS_URL）找公用版要朋友推荐的歌、做成单独一期；推荐出去 / 好听 / 已播也走这里。不设 FRIENDS_URL 就关
+│  ├─ friends-link.js        # 好友互荐和广场（个人版这头）：经同一台机器上的内部口（FRIENDS_URL）找公用版要朋友推荐的歌、做成单独一期插到最前；点一下插队（广场 / 列表里的「听」）也在这里取歌；推荐出去 / 好听 / 已播也走这里。不设 FRIENDS_URL 就关
 │  ├─ handoff.js             # 多设备接力：当前歌 / 进度 / 后面几首 / 哪台在响，存 cache/playback.json；一台开始响就推 WS handoff
 │  ├─ scene.js               # 此刻场景：工作日 / 周末 + 时段 → 工作模式 / 午休 / 周末…；听众说「我在上班」记进 cache/scene.json，当天或 2 小时内有效（午休 12:00–13:30 自动放开，午休时再说才算）；不用定位
 │  ├─ weather.js             # wttr.in 天气（注入选歌 prompt）
@@ -147,7 +147,7 @@ claudio/
 │  ├─ scheduler.js           # 节律调度（默认关；.env SCHEDULER_ENABLED=1 才开）
 │  ├─ state.js               # messages / plays / favs 持久化（cache/state.json）
 │  └─ public/                # 公用版（CLAUDIO_MODE=public，单独容器）：设备核验走 hub（docs/hub-api.md）、每人加密存网易云 cookie 和临时记忆
-│                            #   好友互荐：friends.js（好友码、推荐、上限、屏蔽、过期、问过没听的先存着，一份加密文件 friends.enc）、friends-routes.js（/api/friends/* 和个人版用的只听本机的内部口 /owner/*）
+│                            #   好友互荐和广场：friends.js（好友码、推荐、上限、屏蔽、过期、每天 3 次插队、广场，一份加密文件 friends.enc）、friends-routes.js（/api/friends/*、/api/plaza/* 和个人版用的只听本机的内部口 /owner/*）
 ├─ user/                     # 让 Claudio 属于你的几个文件
 │  ├─ taste.md               # 听歌口味 ✅ 注入 prompt
 │  ├─ favorites.md           # 喜欢的歌曲库（gen-favorites 生成）✅ 注入
@@ -185,8 +185,7 @@ claudio/
    ├─ interruption.js        # iPhone 被别的 App 打断：哪次 pause 算系统打断、回到页面时接着放 / 踢一下 / 等 / 不动（纯判断，app.js 执行）
    ├─ voice-stream.js        # 口播边收边播：/api/tts/stream 用 MediaSource（iPhone 用 ManagedMediaSource）喂块，打不开就直接放
    ├─ drive.js               # 驾驶模式（两版共用，只管界面）：大键转给原按钮、说话（个人版走「说话」，公用版浏览器听写→键盘听写）、Wake Lock、记住开关
-   ├─ friends.js / friends.css # 好友互荐（两版共用）：好友面板（好友码、好友、收到的 / 发出的、昵称、接收开关）、推荐给谁、「来自 XX」；引擎换歌时发 claudio:now
-   ├─ rec-ask.js             # 朋友推荐问「要听吗」之后开麦听 5 秒、判断听 / 不听（公用版浏览器听写，个人版录音走 /api/voice 短句识别）
+   ├─ friends.js / friends.css # 好友互荐和广场（两版共用）：好友 / 广场两页（好友码、好友、收到的 / 发出的、昵称、接收开关、好友插队开关；广场列表、我推荐的）、推荐给谁（第一个是广场）、「来自 XX」、广场新推荐提示条；引擎换歌时发 claudio:now，要插队时这里发 claudio:insert、要念提示时发 claudio:plaza-prompt，引擎（app.js / public.js）去做
    ├─ notebook.html/.js/.css # 「Vera 的笔记本」页面（两版共用，/notebook）：四栏卡片，能看、能改、能删、能标别再提；她引用的那条点开看原话
    ├─ notebook-drawer.js     # 笔记本页内抽屉（两版共用）：点「笔记本」入口不跳页、歌不停；抽屉里是 /notebook 的主体，逻辑还是 notebook.js
    ├─ listen-meter.js        # 实听秒表（个人版）：按进度条位置增量记账，暂停 / 卡顿 / 往前拖 / 往回拖都不白赚；锁屏回来按墙钟核对；每满 30 秒一次心跳，切歌 / 停止 / 关页补交零头（sendBeacon）
@@ -217,16 +216,15 @@ claudio/
 - 「放到某个房间」由 `server/rooms.js` 在打模型前拦截。
 - 已删除的 `segue` 不要加回来。
 
-## 好友推荐：问一句再放
+## 好友推荐和广场：插队
 
-朋友推荐的歌报幕最后问一句「要听吗？」（`server/public/voice.js` 的 `recAsk`，附言在前、问句收尾；驾驶模式用带问句的短版），口播念完网页开麦听 5 秒（`web/rec-ask.js`）：
+数据都在公用版的 `friends.enc`，个人版经内部口取，账号服务不管这事。
 
-- 公用版用浏览器自带听写（和驾驶模式的「说话」同一套，不经家里的机器）；个人版录音交给 `/api/voice`，带 `fast:true` 只走短句识别，不去拉起 5090 的识别档。
-- 说「听 / 要 / 放 / 好」这类短句 → 放；说了不听、没听清、说了别的 → 不放，`friends.drop()` 挪到 `dropped` 先存着。存着的最多 5 条、7 天，和别的推荐一样只在 `friends.enc` 里；好友面板「收到的」里显示「先存着」，点「听」`recover()` 重新排队。发的人那边照样只看到「已送达」。
-- 根本听不了（没有听写 / 麦克风、不给权限、授权框 8 秒没点、识别服务不通）→ 照旧直接放，不吞推荐。等的时候换歌、停止 → 算没听，先存着。
-- 没念出来（没语音）就不问，直接放，显示的字去掉问句（`withoutAsk`）。
-- 判断（`readAnswer`）：先判拒绝 / 推迟（「不要」里有「要」）；带否定字、超过 8 个字、不全是答应的词，一律不算答应——误放收不回来，存着的还能找回。
-- 个人版：报幕开口时不再标已播，歌真响了网页报 `/api/friends/played`；问的时候上一首在底下小声接着放（录音开回声消除）。AirPlay 单独出声时不问，直接放。
+- **好友码**：10 分钟内谁输入都能加（被码主屏蔽的人除外），重新生成作废旧码；只能推给互加了的好友。
+- **好友推荐自动插队**：公用版网页每分钟问 `/api/friends/incoming`，个人版服务端每分钟问 `/owner/next` 后 `enqueueNext`，再推 WS `friendQueued` 让网页退回已领好的下一期。报幕只说谁推荐的和附言（`recIntro`），不问、不开麦。每人每天最多被自动插队 3 次（北京时间切日，按真开播算，交出去还没开播的也占名额）；超了或关了「好友插队」，标 `held` 进「好友推荐」列表，点「听」马上插队，不占次数。
+- **广场**：所有成员都看得到，只显示称呼；每人每天 3 条，同一首自己 7 天一次；附言和好友推荐同一套检查，判完之前（最多 3 分钟）整条不露出。有新的（20 分钟内）顶上弹提示条「XX 推荐了《Y》 · 听」，配一句固定口播「广场上有人推荐了首歌，要听吗？」（只合成一次）。不点就算了，不打断当前这首；iPhone、驾驶模式、口播正在念、暂停时只弹字不念。广场不占好友插队的 3 次。
+- **点一下插队的过渡**：个人版两路音乐交叉渐变 3 秒；公用版一路音乐先 1.2 秒淡出、再 2 秒淡入；iPhone 改不了音量只能直接切。被打断的那首（放了 3 秒以上、离结尾 15 秒以上）记下进度排在后面，插队这首放完从打断处接回（`resumeAt`），不记成跳过、不算重听。
+- **口味**：推荐来的歌（`discoveryType` 为 `friend` / `plaza`）的被动信号（听完、跳过、重听）按三成算（`profile.js` 的 `sharedRate`）；自己点的红心 / 不喜欢全算。不当垫场歌、不进 Vera 的对话记录。
 
 ---
 
@@ -318,8 +316,11 @@ MVP 4 条 → 全功能 6 条：
 | POST | `/api/remote/control` | 同上来源。`pause` / `resume` / `next` / `previous` / `stop` / `volume_set` | ✅ |
 | GET | `/api/playback` | 多设备接力：服务端记的当前歌、进度（在响时按时间往前推）、后面几首、哪台在响；直链先刷新 | ✅ |
 | POST | `/api/playback` | `{deviceId, deviceName, playing, song, position, queue}`：设备上报；开始响时 WS 推 `handoff`，别的设备自己停 | ✅ |
-| GET | `/api/friends` | 好友互荐：自己的好友、收到的、发出的（发出的不给看被跳过）、今天还能推几首。个人版转给公用版内部口（`FRIENDS_URL`），没配回 404 | ✅ |
-| POST | `/api/friends/:action` | `code` 生成好友码（15 分钟、用一次）· `add {code}` · `remove / block / unblock {id}` · `profile {nick, accept}` · `recommend {to, song, note}`（附言 ≤30 字，本地规则不过整条不发）· `like {rec}` · `drop / recover {rec}`（推荐问了没听先存着 / 找回；个人版另有 `played {rec}`，歌真响了才报）。公用版另有 `GET /api/friends/dropped` | ✅ |
+| GET | `/api/friends` | 好友互荐：自己的好友、收到的、发出的（发出的不给看被跳过）、今天还能推几首、今天还剩几次插队（`insertsLeft`）。个人版转给公用版内部口（`FRIENDS_URL`），没配回 404 | ✅ |
+| POST | `/api/friends/:action` | `code` 生成好友码（10 分钟内谁输入都行）· `add {code}` · `remove / block / unblock {id}` · `profile {nick, accept, insert}`（`insert` = 好友插队开关）· `recommend {to, song, note}`（附言 ≤30 字，本地规则不过整条不发）· `like {rec}`；个人版另有 `played {rec}`（歌真响了才报）。公用版另有 `incoming`（每分钟问有没有该插队的，回 `{song}` 带报幕）、`take {rec}`（列表里点「听」，回 `{song}`） | ✅ |
+| GET / POST | `/api/plaza`、`/api/plaza/post`、`/api/plaza/remove` | 广场：`{posts, mine, dayLeft}`；推荐到广场（公用版 `{songId, note}`，个人版 `{song, note}`）；撤回自己的。公用版另有 `/api/plaza/take {id}`（回 `{song}`） | ✅ |
+| GET | `/api/plaza/ask` | 广场提示那句口播：公用版直接回 mp3，个人版回 `{url}`；语音不在回 204 | ✅ |
+| POST | `/api/insert` | 个人版点一下插队：`{kind: 'plaza'\|'friend', id}`，服务端取歌做成一期回 `{episode}`，网页交叉渐变放、放完接回 | ✅ |
 | POST | `/api/events` | 网页上报行为。`play_heartbeat`（每 30 秒）和 `play_stopped`（点停止 / 点不喜欢）只进听歌账本、不进流水日志也不打分；`play_completed` / `skip` 带 `playId`、`deltaSec`、实听的 `listenedSec`；`undo_dislike` 解开禁播并撤掉那条不喜欢；`dislike` 回 `tags`（浮条报标签名用） | ✅ |
 | GET | `/api/stats` | 听歌统计：today / week（含 7 天柱）/ total / discoveries / likeRate / topArtists / busyHours | ✅ |
 | GET | `/api/taste` | 读用户口味档案（标签偏好见 `/api/taste/tags`） | 未实现 |

@@ -235,7 +235,8 @@ body.thinking .chip:not(.quality) { color: var(--red); border-color: rgba(215, 2
   -webkit-backdrop-filter: blur(16px); backdrop-filter: blur(16px); animation: sheet-in 0.25s var(--ease) both;
 }
 .toast button { min-height: 32px; padding: 0 12px; border-radius: 9px; background: var(--fg); color: var(--bg); font-size: 13px; font-weight: 600; }
-body.drive-on .toast { bottom: auto; top: calc(70px + env(safe-area-inset-top)); font-size: 15px; }
+body.drive-on .toast, .toast.toast-top { bottom: auto; top: calc(70px + env(safe-area-inset-top)); }
+body.drive-on .toast { font-size: 15px; }
 .fav-pulse { animation: heartbeat 0.5s ease; }
 
 /* ── 舞台：歌词 / 口播 ── */

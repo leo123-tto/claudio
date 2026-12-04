@@ -9,8 +9,9 @@ import { VERSION_RE } from '../ncm.js';
 import { HubError } from './hub-client.js';
 import { createMediaProxy } from './media.js';
 import { createMixer, shuffle, songKey } from './mix.js';
-import { createVoice, introLine, recAsk } from './voice.js';
+import { createVoice, introLine, recIntro, PLAZA_ASK } from './voice.js';
 import { createRecommender, matchFriend, mountFriendRoutes, parseRecText } from './friends-routes.js';
+import { FriendError } from './friends.js';
 import { oneSentence } from '../drive.js';
 import { readToneExtension } from '../tone.js';
 import { isLevel } from '../quality-levels.js';
@@ -158,6 +159,7 @@ export function createPublicApp({
   voiceOptions = {},
   friends = null, // 好友互荐的存储（friends.js）；不给就不开这个功能
   friendWords = () => [], // 附言 / 昵称的本地敏感词表（数据目录里，不进仓库）
+  plaza = true, // 广场（PUBLIC_PLAZA=0 关）；要先开好友
   ownerName = '站长',
   fetchFn = fetch,
   log = () => {},
@@ -398,9 +400,10 @@ export function createPublicApp({
 
   // 菜单里看设备数要准：先丢掉这台的核验缓存再核一次
   // 网页（web/，和个人版同一份）先问这个：公用版只露出配额、最近听过、账号这几样，播放引擎用 public.js
-  app.get('/api/mode', (req, res) => res.json({ mode: 'public', features: { quota: true, history: true, account: true, drive: true, notebook: true, ...(friends ? { friends: true } : {}), ...(config.chat.enabled ? { chatMode: true } : {}) },
+  app.get('/api/mode', (req, res) => res.json({ mode: 'public', features: { quota: true, history: true, account: true, drive: true, notebook: true, ...(friends ? { friends: true } : {}), ...(friends && plaza ? { plaza: true } : {}), ...(config.chat.enabled ? { chatMode: true } : {}) },
     chat: { bed: config.chat.bed, idleMs: config.chat.idleMs }, version: appVersion() }));
-  if (friends) mountFriendRoutes(app, { auth, friends, recommend: recommendFriend, members, failLimiter, clientIp, words: friendWords, ownerName });
+  if (friends) mountFriendRoutes(app, { auth, friends, recommend: recommendFriend, members, failLimiter, clientIp, words: friendWords, ownerName, plaza });
+  if (friends) mountSharedPlay();
 
   app.get('/api/me', (req, res, next) => {
     const token = parseCookies(req.headers.cookie)[COOKIE];
@@ -518,32 +521,26 @@ export function createPublicApp({
     return { songs, notice };
   }
 
-  // 好友推荐的歌：这批第一首插一首（隔 10 分钟以上，见 friends.next）。按这位朋友自己的登录态 / 档位取；
-  // 放不了就标出来不再给；网易云忙就当这次没给，过半小时再给。
-  async function friendSong(m, memory, cookie, asked) {
-    if (!friends) return null;
-    let rec;
-    try { rec = friends.next(m.id); } catch { return null; }
-    if (!rec) return null;
-    const level = qualityFor(memory, cookie, asked);
+  // 推荐来的歌（好友 / 广场）按这位朋友自己的登录态 / 档位取。放不了回 null（好友推荐标出来不再给）；
+  // 网易云忙抛错，好友推荐当这次没给，过半小时再给。
+  async function sharedSong(m, picked, asked) {
+    const cookie = members.getCookie(m.id);
+    const level = qualityFor(members.memory(m.id), cookie, asked);
+    const song = await ncm.playById({ id: picked.id, title: picked.title, artist: picked.artist, duration: picked.duration, cover: picked.cover },
+      { cookie, memberId: m.id, level });
+    if (!song?.playable) return null;
+    media.remember(m.id, level, song);
+    return { ...songView({ cover: picked.cover, ...song }), asked: level };
+  }
+  // 好友推荐：rec 是 friends.next / take 给的那条。rec 带给前端显示「来自 XX」、红心回给推荐人
+  async function friendSong(m, rec, asked) {
     try {
-      const song = await ncm.playById({ id: rec.song.id, title: rec.song.title, artist: rec.song.artist, duration: rec.song.duration, cover: rec.song.cover },
-        { cookie, memberId: m.id, level });
-      if (!song?.playable) {
-        friends.unplayable(m.id, rec.id);
-        return null;
-      }
-      media.remember(m.id, level, song);
-      // friendRec 是前端认「这首要问一句」的标记（和个人版 friends-link 的字段同名）；
-      // rec 保留给报幕和旧页面读。
-      return {
-        ...songView({ cover: rec.song.cover, ...song }),
-        rec: { id: rec.id, from: rec.from.name, note: rec.note },
-        friendRec: { id: rec.id, from: rec.from.name },
-      };
+      const song = await sharedSong(m, rec.song, asked);
+      if (!song) { friends.unplayable(m.id, rec.id); return null; }
+      return { ...song, rec: { id: rec.id, from: rec.from.name, note: rec.note } };
     } catch (error) {
       log('friend-rec-skip', m.id, error.code || error.name);
-      return null;
+      throw error;
     }
   }
 
@@ -560,10 +557,8 @@ export function createPublicApp({
     const talker = talkerOf(m.id);
     const stamp = { at, tier: publicTone({ at }).key, hourKey: hourKeyOf(at, BEIJING) };
     songs.forEach((song, i) => {
-      // 好友推荐的歌：模板报幕带上是谁推荐的和附言（附言原样接在后面念，不进大脑）；口播频率再低也报（talk.js 的 recommended）
-      // 报完幕要停下来问一句「要听吗」，网页那边开麦等回答（web/rec-ask.js）：说了听才放，没听清 / 不听就先存着。
-      // 推荐的报幕一律用模板（问句必须在最后，大脑写的不保证）；驾驶模式用带问句的短版。
-      const rec = song.rec ? recAsk({ from: song.rec.from, song, note: song.rec.note }, { short: drive }) : null;
+      // 好友推荐插队的歌：模板报幕带上是谁推荐的和附言（附言原样接在后面念，不进大脑）；口播频率再低也报（talk.js 的 recommended）
+      const rec = song.rec ? recIntro({ from: song.rec.from, song, note: song.rec.note }) : null;
       const fallback = rec ? rec.speak : introLine(song);
       if (drive && i > 0) return;
       const why = speakReasons(level, { ...talker.context(stamp), recommended: Boolean(rec) });
@@ -571,7 +566,7 @@ export function createPublicApp({
       talker.markSpoken(stamp);
       song.say = rec ? rec.say : fallback;
       if (rec || drive || (i === 0 && !ahead)) {
-        song.voice = voice.request(m.id, drive && !rec ? oneSentence(fallback) : fallback, { tone });
+        song.voice = voice.request(m.id, drive ? oneSentence(fallback) : fallback, { tone });
         return;
       }
       const produce = async () => {
@@ -586,6 +581,43 @@ export function createPublicApp({
         }
       };
       song.voice = voice.requestIntro(m.id, { produce, fallback, tone });
+    });
+  }
+
+  // 插队来听（好友推荐、广场）：歌都按这位朋友自己的登录态 / 档位取，网页拿到 { song } 排到下一首或马上插队
+  function mountSharedPlay() {
+    const send = (res, promise) => promise.then((out) => res.json(out)).catch((error) => {
+      if (error instanceof FriendError) return res.status(error.status).json({ error: error.code, message: error.message });
+      return res.status(503).json({ error: 'busy', message: '这会儿取不到这首，稍后再试' });
+    });
+    // 网页每分钟问一次：有该自动插队的好友推荐就给（带报幕），网页排到下一首
+    app.post('/api/friends/incoming', auth, (req, res) => send(res, (async () => {
+      const m = req.member;
+      const rec = friends.next(m.id);
+      if (!rec) return { song: null };
+      const song = await friendSong(m, rec, askedLevel(req.body || {}));
+      if (song) introduce(m, [song], { drive: req.body?.drive === true });
+      return { song };
+    })()));
+    // 列表里点「听」：马上插队，不报幕
+    app.post('/api/friends/take', auth, (req, res) => send(res, (async () => {
+      const rec = friends.take(req.member.id, String(req.body?.rec || ''));
+      const song = await friendSong(req.member, rec, askedLevel(req.body || {}));
+      if (!song) throw new FriendError('unplayable', '这首在你这边放不了', 410);
+      return { song };
+    })()));
+    if (!plaza) return;
+    app.post('/api/plaza/take', auth, (req, res) => send(res, (async () => {
+      const post = friends.takePlaza(req.member.id, String(req.body?.id || ''));
+      const song = await sharedSong(req.member, post.song, askedLevel(req.body || {}));
+      if (!song) throw new FriendError('unplayable', '这首在你这边放不了', 410);
+      return { song: { ...song, plaza: { id: post.id, from: post.from.name } } };
+    })()));
+    // 广场提示那句：整个容器只合成一次；老板那边语音不闲就 204，网页只弹字
+    app.get('/api/plaza/ask', auth, async (_req, res) => {
+      const audio = await voice.fixed(PLAZA_ASK).catch(() => null);
+      if (!audio) return res.status(204).end();
+      res.set({ 'Content-Type': 'audio/mpeg', 'Cache-Control': 'private, max-age=86400' }).send(audio);
     });
   }
 
@@ -635,12 +667,7 @@ export function createPublicApp({
       const quota = await hub.consume(m.id, auto ? 'song' : 'chat');
       const memory = members.memory(m.id);
       if (auto) {
-        const fromFriend = await friendSong(m, memory, cookie, asked);
         const picked = await autoSongs(m, memory, cookie, asked);
-        if (fromFriend) {
-          picked.songs = [fromFriend, ...picked.songs.filter((s) => s.id !== fromFriend.id)];
-          picked.notice = '';
-        }
         // 选歌要好几秒，期间「开始放」可能记了最近听过：只合并这里改过的字段，别拿旧快照整份覆盖
         const { taste, deck, rec, simi, fresh, freshTried } = memory;
         members.saveMemory(m.id, { ...members.memory(m.id), taste, deck, rec, simi, fresh, freshTried });

@@ -1,7 +1,6 @@
 // 公用版播放引擎：一个 <audio> 顺序放（口播和歌共用），队列空了就让 DJ 接着排。
 // 界面和个人版同一份（index.html / styles.css / ui.js）；这里只管公用版的播放、门口、绑定、配额、最近听过。
 import { parseLrc, createLyricView, startLyricClock, LYRIC_LEAD } from './lyrics.js';
-import { listenForAnswer, withoutAsk, ANSWER_FALLBACK_MS, REC_STASHED_LINE } from './rec-ask.js';
 import { createCovers, createChatStrip, wireImmersive, MASCOT, fmtTime, paintProgress, seekFraction, paintHeart, onEnter, createSayCard } from './ui.js';
 import { createQualityMenu, isLevel, minLevel, rank, stepDown } from './quality-menu.js';
 
@@ -309,10 +308,13 @@ function startHeartbeat(takeover = false) {
   stopHeartbeat();
   beat(takeover);
   heartbeatTimer = setInterval(() => beat(false), 30_000);
+  if (MODE_CFG.features?.friends) { clearInterval(incomingTimer); incomingTimer = setInterval(pollIncoming, 60_000); }
 }
 
+let incomingTimer = null;
 function stopHeartbeat() {
   clearInterval(heartbeatTimer);
+  clearInterval(incomingTimer);
   heartbeatTimer = null;
 }
 
@@ -400,10 +402,11 @@ function loudnessVolume(gain) {
 }
 
 let loudness = 1;
+let fadeLevel = 1; // 插队时的淡出淡入（见 insertNow），iPhone 改不了音量就一直是 1
 const IOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
 document.body.classList.toggle('ios', IOS);
 function applyVolume() {
-  audio.volume = loudness * (IOS ? 1 : (Number($('vol').value) / 100) * bedLevel);
+  audio.volume = loudness * (IOS ? 1 : (Number($('vol').value) / 100) * bedLevel * fadeLevel);
   talk.volume = IOS ? 1 : Number($('vol').value) / 100;
 }
 function applyLoudness(gain) { loudness = loudnessVolume(gain); applyVolume(); }
@@ -477,6 +480,7 @@ function nod() {
 // 回话的语音：老板那边 5090 空着才念（204 就只出字），最多等 20 秒；等的时候又说了一句，旧的就不念了
 async function speakReply(out) {
   if (!out.voice) return;
+  stopPlazaAsk();
   const seq = ++replySeq;
   const holder = { voice: out.voice };
   await Promise.race([prefetchVoice(holder), new Promise((r) => setTimeout(r, 20_000))]);
@@ -521,8 +525,7 @@ $('moodInput').addEventListener('input', touchChat);
 // 后台现写的报幕，字在响应头 X-Say 里，取到就换掉模板句（没语音也有字）。口播和歌用同一个 <audio>（iOS 上第二个音频元素不一定让自动出声）。
 let mode = 'song';
 let voiceTimer = null;
-// 推荐问「要听吗」之后在听的那一条（换歌就作废）
-let asking = null;
+let stopPlazaAsk = () => {}; // 广场提示正念着时，收掉它（见 claudio:plaza-prompt）
 async function prefetchVoice(song) {
   if (!song?.voice || song.voiceUrl) return;
   try {
@@ -541,7 +544,7 @@ function resetProgress() {
 
 async function playNext() {
   clearTimeout(voiceTimer);
-  asking?.controller.abort();
+  stopPlazaAsk(); // 广场提示正念着：换歌 / 报幕前先收掉
   if (mode === 'chatvoice') { mode = 'song'; held = null; speaking = false; touchChat(); }
   if (current?.voiceUrl) URL.revokeObjectURL(current.voiceUrl);
   current = queue.shift() || null;
@@ -559,53 +562,17 @@ async function playNext() {
     showDj(current.say || '', 0, current.memoryRef || null);
     audio.src = current.voiceUrl;
     applyLoudness(null);
-    // 推荐的歌：报完幕要停下来问一句，等他回答；其它歌念不完就切（按了暂停就不切）
-    voiceTimer = setTimeout(() => { if (wantPlay) voiceEnded(); }, current.friendRec ? ANSWER_FALLBACK_MS : 15000);
+    // 念不完就切（按了暂停就不切）
+    voiceTimer = setTimeout(() => { if (wantPlay) voiceEnded(); }, 15000);
     try { await audio.play(); } catch (error) { startSong(error); }
   } else {
-    // 没念出来就不问，直接放（显示的字去掉「要听吗？」）
-    const say = current.friendRec ? withoutAsk(current.say) : current.say;
-    if (say) showDj(say, 6000, current.memoryRef || null); else showStage('lyric');
+    if (current.say) showDj(current.say, 6000, current.memoryRef || null); else showStage('lyric');
     await startSong();
   }
   if (queue.length === 0) ask('');
 }
 
-// 口播放完（或兜底超时）之后：普通歌直接切，朋友推荐的要先听回答（报幕最后问了「要听吗」）
-function voiceEnded() {
-  const rec = current?.friendRec;
-  if (!rec) return startSong();
-  clearTimeout(voiceTimer);
-  void answerForRec(rec);
-}
-
-// 开麦听 5 秒（浏览器听写，不经老板家里的机器）：说了听就放；说了不听或没听清就先存着（好友里能找回）；
-// 根本听不了（没听写、不给权限、授权框没点）就照旧放，别把推荐吞掉。
-function stashedNotice() {
-  setNotice(REC_STASHED_LINE);
-  setTimeout(() => { if ($('notice').textContent === REC_STASHED_LINE) setNotice(''); }, 8000);
-}
-async function answerForRec(rec) {
-  if (asking?.id === rec.id) return;
-  asking?.controller.abort();
-  const ask = { id: rec.id, controller: new AbortController() };
-  asking = ask;
-  setNotice('在听你回答…');
-  const reply = await listenForAnswer({ engine: 'speech', signal: ask.controller.signal });
-  if (asking === ask) asking = null;
-  const drop = () => api('/api/friends/drop', { method: 'POST', body: { rec: rec.id } }).catch(() => {});
-  // 等的时候按了下一首：算没听，先存着
-  if (ask.controller.signal.aborted) { setNotice(''); void drop(); return; }
-  // 已经手动放起来了：这次回答作废
-  if (current?.friendRec?.id !== rec.id || mode !== 'voice') { setNotice(''); return; }
-  if (reply.answer === 'yes' || reply.answer === 'unavailable') { setNotice(''); return startSong(); }
-  stashedNotice();
-  void drop();
-  if (current.voiceUrl) URL.revokeObjectURL(current.voiceUrl);
-  current = null;
-  if (wantPlay) await playNext();
-  else setNowPlaying(null, '');
-}
+function voiceEnded() { startSong(); }
 
 async function startSong(blocked) {
   clearTimeout(voiceTimer);
@@ -616,7 +583,8 @@ async function startSong(blocked) {
   // 早先按别的档取的（换过音质、卡顿降过档）：按现在的档重取再放
   if (song.asked !== wanted()) await refetch(song).catch(() => {});
   if (current !== song) return;
-  setSrc(srcOf(song));
+  // 插队放完接回被打断的那首：从打断处接着放
+  setSrc(srcOf(song), song.resumeAt || 0);
   applyLoudness(song.gain);
   song.ladder = null;
   try {
@@ -647,6 +615,84 @@ audio.addEventListener('playing', () => {
 });
 audio.addEventListener('pause', () => setPlaying(false));
 audio.addEventListener('ended', () => (mode === 'voice' ? voiceEnded() : mode === 'chatvoice' ? finishInline() : playNext()));
+audio.addEventListener('playing', () => { if (mode === 'song' && fadeIn) { const ms = fadeIn; fadeIn = 0; rampFade(1, ms); } });
+
+// ---- 插队（好友推荐、广场）----
+// 好友推荐自动插队：放着歌时每分钟问一次，有就排到下一首（这首放完照常接上，报幕说谁推荐的）。
+// 点一下插队（广场、好友推荐列表里的「听」）：这首 1.2 秒淡出、插队那首 2 秒淡入；放完从打断处接回这首，再接原来的队列。
+// iPhone 网页改不了音量，只能直接切（接回照样有）。
+let fadeRamp = null;
+let fadeIn = 0;
+function rampFade(target, ms, done) {
+  clearInterval(fadeRamp);
+  if (IOS) { fadeLevel = 1; applyVolume(); done?.(); return; }
+  const from = fadeLevel, start = performance.now();
+  fadeRamp = setInterval(() => {
+    const k = Math.min(1, (performance.now() - start) / ms);
+    fadeLevel = from + (target - from) * k;
+    applyVolume();
+    if (k >= 1) { clearInterval(fadeRamp); done?.(); }
+  }, 40);
+}
+async function insertNow(song) {
+  song.asked ??= wanted();
+  stopPlazaAsk();
+  // 被打断的那首记下进度，排在插队这首后面
+  const resume = current && mode === 'song' && audio.currentTime > 3 && (!audio.duration || audio.duration - audio.currentTime > 15)
+    ? { ...current, resumeAt: audio.currentTime, voice: '', voiceUrl: '', say: '' } : null;
+  queue = [song, ...(resume ? [resume] : []), ...queue.filter((s) => s.id !== song.id)];
+  const sounding = !audio.paused && mode === 'song';
+  wantPlay = true;
+  const go = () => { fadeIn = sounding && !IOS ? 2000 : 0; if (fadeIn) { fadeLevel = 0; applyVolume(); } playNext(); };
+  if (sounding) rampFade(0, 1200, go); else go();
+}
+const asked = () => ({ quality: wanted(), drive: document.body.classList.contains('drive-on') });
+async function pollIncoming() {
+  if (!wantPlay || !current || queue.some((s) => s.rec)) return;
+  try {
+    const out = await api('/api/friends/incoming', { method: 'POST', body: asked() });
+    if (!out.song || queue.some((s) => s.id === out.song.id)) return;
+    out.song.asked = wanted();
+    prefetchVoice(out.song);
+    queue = [out.song, ...queue];
+  } catch { /* 下一分钟再问 */ }
+}
+window.addEventListener('claudio:insert', async (event) => {
+  const { kind, id } = event.detail || {};
+  try {
+    const out = kind === 'plaza'
+      ? await api('/api/plaza/take', { method: 'POST', body: { id, ...asked() } })
+      : await api('/api/friends/take', { method: 'POST', body: { rec: id, ...asked() } });
+    await insertNow(out.song);
+  } catch (error) { setNotice(error.message); }
+});
+// 广场有新推荐：念一句「要听吗」，歌压低到三成，念完回来。iPhone 念就得停歌（违背「不打断这首」），只弹字。
+let askBlob = null;
+window.addEventListener('claudio:plaza-prompt', async () => {
+  if (IOS || mode !== 'song' || audio.paused || speaking || document.body.classList.contains('drive-on')) return;
+  try {
+    if (!askBlob) {
+      const res = await fetch('/api/plaza/ask', { credentials: 'same-origin' });
+      if (res.status !== 200) return;
+      askBlob = URL.createObjectURL(await res.blob());
+    }
+  } catch { return; }
+  talk.pause();
+  talk.src = askBlob;
+  speaking = true;
+  rampBed(0.3);
+  let timer = null;
+  const done = () => {
+    clearTimeout(timer);
+    if (talk.src !== askBlob) return;
+    speaking = false; talk.onended = null; talk.onerror = null; stopPlazaAsk = () => {};
+    rampBed(chatState.bed ? CHAT_BED : 1);
+  };
+  stopPlazaAsk = () => { talk.pause(); done(); };
+  timer = setTimeout(stopPlazaAsk, 8000); // 卡住了（ended / error 都不来）也别让歌一直压着
+  talk.onended = done; talk.onerror = done;
+  talk.play().catch(done);
+});
 audio.addEventListener('timeupdate', () => {
   if (mode !== 'song') return;
   paintProgress({ fill: $('barFill'), cur: $('curTime'), dur: $('durTime') }, audio.currentTime, audio.duration);

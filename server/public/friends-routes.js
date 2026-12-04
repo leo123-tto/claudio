@@ -1,5 +1,6 @@
-// 好友互荐（事项 26）的接口：公用版成员走 /api/friends/*（要已绑定的设备），老板个人版走只听本机的内部口 /owner/*。
-// 存储和规则在 friends.js；这里只管接口、附言检查、「把这首推荐给 XX」这句话。
+// 好友互荐（事项 26）和广场的接口：公用版成员走 /api/friends/*、/api/plaza/*（要已绑定的设备），
+// 老板个人版走只听本机的内部口 /owner/*。存储和规则在 friends.js；这里只管接口、附言检查、「把这首推荐给 XX」这句话。
+// 要取直链、合成报幕的（incoming / take / plaza/take）在 app.js。
 import express from 'express';
 import http from 'node:http';
 import { FriendError, OWNER_ID, cleanName, cleanNote, judgePrompt, noteProblem, LIMITS } from './friends.js';
@@ -19,24 +20,28 @@ export function sendFriendError(res, error) {
 
 // 推荐的统一入口（成员和老板共用）：附言先过本地规则（不过就整条不发，让人改），再交给 judge 异步判能不能念。
 // trusted（老板自己发的）不叫大脑，本地规则过了就算通过。
+// 广场（to 是 PLAZA）走同一套附言检查，判完才在广场上露出来。
+export const PLAZA = 'plaza';
 export function createRecommender({ friends, words = () => [], brain = null, log = () => {}, judgeWaitMs = LIMITS.noteWaitMs - 30_000 }) {
-  function judge(recId, note) {
+  function judge(id, note, verdict) {
     Promise.resolve()
       .then(() => (typeof brain?.judge === 'function' ? brain.judge(judgePrompt(note), { waitMs: judgeWaitMs }) : null))
       .catch(() => null)
       .then((ok) => {
-        if (ok !== true) log('friend-note-rejected', recId, ok === false ? 'judged' : 'unjudged');
-        friends.setNoteVerdict(recId, ok === true);
+        if (ok !== true) log('friend-note-rejected', id, ok === false ? 'judged' : 'unjudged');
+        verdict(id, ok === true);
       });
   }
   return function recommend(from, to, song, rawNote = '', { trusted = false } = {}) {
     const note = cleanNote(rawNote);
     const problem = noteProblem(note, words());
     if (problem) throw new FriendError(`note-${problem}`, NOTE_MESSAGES[problem]);
-    const rec = friends.recommend(from, to, song, note);
+    const plaza = to === PLAZA;
+    const rec = plaza ? friends.postPlaza(from, song, note) : friends.recommend(from, to, song, note);
+    const verdict = plaza ? friends.setPlazaVerdict : friends.setNoteVerdict;
     if (note) {
-      if (trusted) friends.setNoteVerdict(rec.id, true);
-      else judge(rec.id, note);
+      if (trusted) verdict(rec.id, true);
+      else judge(rec.id, note, verdict);
     }
     return { ...rec, noteState: note ? (trusted ? 'ok' : 'pending') : 'none' };
   };
@@ -71,12 +76,13 @@ export function matchFriend(list, name) {
 }
 
 // ---- 公用版成员的接口 ----
-export function mountFriendRoutes(app, { auth, friends, recommend, members, failLimiter, clientIp, words, ownerName }) {
+export function mountFriendRoutes(app, { auth, friends, recommend, members, failLimiter, clientIp, words, ownerName, plaza = true }) {
   const r = express.Router();
-  r.use(auth, (req, res, next) => {
+  const seen = (req, res, next) => {
     try { friends.seen(req.member.id, req.member.name); } catch { /* 名字记不上不影响 */ }
     next();
-  });
+  };
+  r.use(auth, seen);
   const wrap = (fn) => (req, res) => {
     try { res.json(fn(req) ?? { ok: true }); } catch (error) { sendFriendError(res, error); }
   };
@@ -100,28 +106,44 @@ export function mountFriendRoutes(app, { auth, friends, recommend, members, fail
   r.post('/profile', wrap((req) => {
     const body = req.body || {};
     const nick = body.nick === undefined ? undefined : checkNick(body.nick, { words, ownerName });
-    return friends.setProfile(req.member.id, { nick, accept: body.accept === undefined ? undefined : body.accept === true });
+    return friends.setProfile(req.member.id, profileFields(body, nick));
   }));
-  // 只能推荐自己「最近听过」里的歌：歌的信息从自己的记录里取，不信网页传来的
-  r.post('/recommend', wrap((req) => {
+  // 只能推荐自己「最近听过」里的歌：歌的信息从自己的记录里取，不信网页传来的。to 是 plaza 就推荐到广场
+  const ownSong = (req) => {
     const id = String(req.body?.songId ?? '');
     const song = (members.memory(req.member.id).history || []).find((s) => String(s.id) === id);
     if (!song) throw new FriendError('bad-song', '先放一下这首，再推荐');
-    return { rec: recommend(req.member.id, String(req.body?.to || ''), song, req.body?.note || '') };
-  }));
+    return song;
+  };
+  // 推荐到广场只走 /api/plaza/post（广场关了就没有）
+  r.post('/recommend', wrap((req) => ({ rec: recommend(req.member.id, friendTarget(req), ownSong(req), req.body?.note || '') })));
   r.post('/like', wrap((req) => ({ rec: friends.like(req.member.id, String(req.body?.rec || '')) })));
-  // 问了没听：网页在等待窗口关掉后调，把这条从「待播」挪到「暂存」。
-  // 不是彻底不要——用户之后问「刚才谁推荐了什么」还找得回来（dropped 列表）。
-  r.post('/drop', wrap((req) => ({ rec: friends.drop(req.member.id, String(req.body?.rec || '')) })));
-  r.post('/recover', wrap((req) => ({ rec: friends.recover(req.member.id, String(req.body?.rec || '')) })));
-  r.get('/dropped', wrap((req) => ({ dropped: friends.droppedList(req.member.id) })));
   app.use('/api/friends', r);
+
+  if (!plaza) return;
+  const p = express.Router();
+  p.use(auth, seen);
+  p.get('/', wrap((req) => friends.plaza(req.member.id)));
+  p.post('/post', wrap((req) => ({ post: recommend(req.member.id, PLAZA, ownSong(req), req.body?.note || '') })));
+  p.post('/remove', wrap((req) => { friends.removePlaza(req.member.id, String(req.body?.id || '')); }));
+  app.use('/api/plaza', p);
 }
+
+const friendTarget = (req) => {
+  const to = String(req.body?.to || '');
+  if (to === PLAZA) throw new FriendError('bad-id', '找不到这位朋友');
+  return to;
+};
+const profileFields = (body, nick) => ({
+  nick,
+  accept: body.accept === undefined ? undefined : body.accept === true,
+  insert: body.insert === undefined ? undefined : body.insert === true,
+});
 
 // ---- 老板个人版的内部口：只听本机，不挂在对外的 8091 上 ----
 const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 
-export function createOwnerApp({ friends, recommend, words }) {
+export function createOwnerApp({ friends, recommend, words, plaza = true }) {
   const app = express();
   app.disable('x-powered-by');
   app.use((req, res, next) => (LOOPBACK.has(req.socket.remoteAddress) ? next() : res.status(403).json({ error: 'forbidden' })));
@@ -142,18 +164,22 @@ export function createOwnerApp({ friends, recommend, words }) {
   app.post('/owner/profile', wrap((req) => {
     const body = req.body || {};
     const nick = body.nick === undefined ? undefined : checkNick(body.nick, { words });
-    return friends.setProfile(OWNER_ID, { nick, accept: body.accept === undefined ? undefined : body.accept === true });
+    return friends.setProfile(OWNER_ID, profileFields(body, nick));
   }));
   // 老板的歌信息由个人版给（它自己的正在放）；附言照样过本地规则，不叫大脑
-  app.post('/owner/recommend', wrap((req) => ({ rec: recommend(OWNER_ID, String(req.body?.to || ''), req.body?.song, req.body?.note || '', { trusted: true }) })));
+  app.post('/owner/recommend', wrap((req) => ({ rec: recommend(OWNER_ID, friendTarget(req), req.body?.song, req.body?.note || '', { trusted: true }) })));
   app.post('/owner/next', wrap(() => ({ rec: friends.next(OWNER_ID) })));
+  app.post('/owner/take', wrap((req) => ({ rec: friends.take(OWNER_ID, rec(req)) })));
   app.post('/owner/played', wrap((req) => ({ rec: friends.played(OWNER_ID, rec(req)) })));
   app.post('/owner/like', wrap((req) => ({ rec: friends.like(OWNER_ID, rec(req)) })));
   app.post('/owner/like-song', wrap((req) => ({ rec: friends.likeSong(OWNER_ID, String(req.body?.songId ?? '')) })));
   app.post('/owner/unplayable', wrap((req) => { friends.unplayable(OWNER_ID, rec(req)); }));
-  app.post('/owner/drop', wrap((req) => ({ rec: friends.drop(OWNER_ID, rec(req)) })));
-  app.post('/owner/recover', wrap((req) => ({ rec: friends.recover(OWNER_ID, rec(req)) })));
-  app.get('/owner/dropped', wrap(() => ({ dropped: friends.droppedList(OWNER_ID) })));
+  if (plaza) {
+    app.get('/owner/plaza', wrap(() => friends.plaza(OWNER_ID)));
+    app.post('/owner/plaza/post', wrap((req) => ({ post: recommend(OWNER_ID, PLAZA, req.body?.song, req.body?.note || '', { trusted: true }) })));
+    app.post('/owner/plaza/remove', wrap((req) => { friends.removePlaza(OWNER_ID, String(req.body?.id || '')); }));
+    app.post('/owner/plaza/take', wrap((req) => ({ post: friends.takePlaza(OWNER_ID, String(req.body?.id || '')) })));
+  }
   app.use((req, res) => res.status(404).json({ error: 'not_found' }));
   return app;
 }

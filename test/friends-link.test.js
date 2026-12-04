@@ -1,7 +1,7 @@
 // 老板个人版进好友圈：经本机内部口去要朋友推荐的歌，做成一期；出任何问题都照常备节目。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createFriendsLink, buildFriendEpisode, FriendsLinkError } from '../server/friends-link.js';
+import { createFriendsLink, buildFriendEpisode, buildTakenEpisode, FriendsLinkError } from '../server/friends-link.js';
 import { toneFor } from '../server/tone.js';
 
 const rec = { id: 'rec_1', from: { id: 'mem_0000000a', name: '小王' }, song: { id: 42, title: '晴天', artist: '周杰伦', cover: 'https://p1.music.126.net/a.jpg', duration: 200 }, note: '下雨天听这个' };
@@ -13,6 +13,8 @@ function fakeLink(next = rec) {
     async post(name, body) {
       posts.push([name, body]);
       if (name === 'next') return { rec: next };
+      if (name === 'take') return { rec: next };
+      if (name === 'plaza/take') return { post: { ...next, id: 'pz_1' } };
       return { ok: true };
     },
   };
@@ -48,8 +50,8 @@ test('一期只有这首：标 friend、带出处，报幕念推荐人和附言�
   assert.equal(ep.queue[0].meta.discoveryType, 'friend');
   assert.equal(ep.queue[0].meta.friendRec, 'rec_1');
   assert.equal(ep.friendRec.from, '小王');
-  assert.equal(ep.say, '小王给你推荐了周杰伦的《晴天》：「下雨天听这个」要听吗？');
-  assert.match(ep.sayTts, /小王给你推荐了《晴天》。.*小王留了句话：下雨天听这个。要听吗？/);
+  assert.equal(ep.say, '小王给你推荐了周杰伦的《晴天》：「下雨天听这个」');
+  assert.match(ep.sayTts, /小王给你推荐了《晴天》，.*小王留了句话：下雨天听这个。$/);
   assert.ok(ep.sayTts.startsWith(tone.style));
   assert.equal(ep.voice.status, 'pending');
 });
@@ -87,8 +89,23 @@ test('老板禁播过的歌，朋友推荐了也不放，告诉公用版放不�
   assert.deepEqual(link.posts.at(-1), ['unplayable', { rec: 'rec_1' }]);
 });
 
-test('驾驶模式打开时备好的推荐那期改短：留出处和歌名，问句不丢', async () => {
-  const { driveAsk } = await import('../server/friends-link.js');
-  assert.equal(driveAsk('小王给你推荐了周杰伦的《晴天》：「下雨天听这个。真的」要听吗？'), '小王给你推荐了周杰伦的《晴天》，要听吗？');
-  assert.equal(driveAsk('没有书名号的一句话。后面还有'), '没有书名号的一句话。');
+test('点一下插队：好友推荐走 take、广场走 plaza/take；不报幕；放不了回 410 并告诉公用版', async () => {
+  const songUrl = async () => ({ url: 'https://m.music.126.net/42.mp3' });
+  const friend = fakeLink();
+  const ep = await buildTakenEpisode({ link: friend, kind: 'friend', id: 'rec_1', epoch: 2, songUrl, resolve: async () => null });
+  assert.deepEqual(friend.posts[0], ['take', { rec: 'rec_1' }]);
+  assert.equal(ep.say, '');
+  assert.equal(ep.voice.status, 'skipped');
+  assert.equal(ep.queue[0].meta.discoveryType, 'friend');
+  const plaza = fakeLink();
+  const pz = await buildTakenEpisode({ link: plaza, kind: 'plaza', id: 'pz_1', songUrl, resolve: async () => null });
+  assert.deepEqual(plaza.posts[0], ['plaza/take', { id: 'pz_1' }]);
+  assert.equal(pz.queue[0].meta.discoveryType, 'plaza');
+  assert.equal(pz.queue[0].meta.plazaPost, 'pz_1');
+  assert.deepEqual(pz.plazaPost, { id: 'pz_1', from: '小王' });
+  const gone = fakeLink();
+  await assert.rejects(buildTakenEpisode({ link: gone, kind: 'friend', id: 'rec_1', songUrl: async () => null, resolve: async () => null }),
+    (e) => e instanceof FriendsLinkError && e.status === 410);
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(gone.posts.at(-1), ['unplayable', { rec: 'rec_1' }]);
 });

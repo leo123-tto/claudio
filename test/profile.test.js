@@ -74,7 +74,7 @@ test('等待时的垫歌行为不改变画像或稳定记忆', () => {
   assert.deepEqual(profile.memories, { stable: [], pending: [] });
 });
 
-test('朋友推荐的歌：放了、听完、跳过、重听都不进画像，只有自己点的红心 / 不喜欢算', async () => {
+test('朋友推荐的歌：放了、听完、跳过、重听只按三成算，自己点的红心 / 不喜欢全算', async () => {
   const fs = await import('node:fs');
   const os = await import('node:os');
   const path = await import('node:path');
@@ -89,8 +89,11 @@ test('朋友推荐的歌：放了、听完、跳过、重听都不进画像，�
   ]) store.append(event);
   const passive = store.read();
   assert.ok(passive.every((e) => e.discoveryType === 'friend'), '事件落盘时带着来源');
-  assert.deepEqual(deriveProfile(passive).songs, []);
-  assert.deepEqual(deriveProfile(passive).artists, []);
+  const own = deriveProfile(passive.map(({ discoveryType, ...e }) => e));
+  const light = deriveProfile(passive);
+  const score = (p) => p.songs.find((x) => x.title === '朋友的歌')?.score || 0;
+  assert.ok(score(light) > 0, '算进去了');
+  assert.ok(Math.abs(score(light) - score(own) * 0.3) < 0.5, `${score(light)} vs ${score(own)}`);
   store.append({ type: 'favorite', song, discoveryType: 'friend', source: 'button' });
-  assert.equal(deriveProfile(store.read()).songs[0].score, 80);
+  assert.ok(Math.abs(score(deriveProfile(store.read())) - (score(light) + 80)) < 0.5, '红心全算');
 });

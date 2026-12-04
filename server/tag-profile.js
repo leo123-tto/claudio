@@ -4,7 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { config } from './config.js';
-import { activeTasteEvents, isFillerEvent, isFriendEvent } from './profile.js';
+import { activeTasteEvents, isFillerEvent, sharedRate } from './profile.js';
 import { DIM_KEYS, TAG_DIMS, isValidTag, songKey, splitTag } from './song-tags.js';
 
 const DAY_MS = 24 * 3600_000;
@@ -31,11 +31,9 @@ const OVERRIDE_STATES = new Set(['more', 'less', 'block']);
 const SAME_PLAY_MS = 10 * 60_000;
 
 // 一条事件算哪种行为；不算的回空。play_progress 不算（和听完 / 跳过是同一次播放，算了就重复记账）；
-// 停止、心跳（包 1 加的 play_stopped / play_heartbeat）、垫场歌、朋友推荐没表态的一律 0。
+// 停止、心跳（包 1 加的 play_stopped / play_heartbeat）、垫场歌一律 0；别人推荐来的歌按 sharedRate 打折（算分时）。
 export function actionOf(event = {}) {
   if (!event?.song?.title || isFillerEvent(event)) return '';
-  const explicit = ['favorite', 'explicit_like', 'dislike', 'explicit_dislike'].includes(event.type);
-  if (isFriendEvent(event) && !explicit) return '';
   if (event.type === 'favorite' || event.type === 'explicit_like') return 'like';
   if (event.type === 'dislike' || event.type === 'explicit_dislike') return 'dislike';
   if (event.type === 'replay' || event.type === 'repeated_request') return 'replay';
@@ -121,7 +119,7 @@ export function deriveTagProfile(events = [], { favorites = [], tagsOf = () => [
     if (Math.abs(when - (lastSeen.get(dedupe) ?? -Infinity)) < SAME_PLAY_MS) continue;
     lastSeen.set(dedupe, when);
     const w = ACTION_WEIGHTS[action];
-    const factor = decayFactor(w.decay, (nowMs - when) / DAY_MS);
+    const factor = decayFactor(w.decay, (nowMs - when) / DAY_MS) * sharedRate(event);
     const scene = /^[a-z]{2,12}$/.test(event.scene || '') ? event.scene : '';
     bump(songs, songKey(event.song), w.song * factor, '');
     for (const name of artistsOf(event.song)) bump(artists, name, w.artist * factor, scene);

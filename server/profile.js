@@ -17,25 +17,32 @@ export function isFillerEvent(event = {}) {
     || event.song?.filler === true || event.song?.meta?.filler === true;
 }
 
-// 朋友推荐的歌（好友互荐）：放了、听完、跳过、重听都不算老板的口味；只有他自己点的红心 / 不喜欢算
+// 别人推荐来的歌（好友推荐、广场）：放了、听完、跳过、重听只按三成算（2026-12-04 老板定：算进口味但别带偏）；
+// 他自己点的红心 / 不喜欢是自己的表态，照旧全算
+const SHARED = new Set(['friend', 'plaza']);
+export const SHARED_RATE = 0.3;
 export function isFriendEvent(event = {}) {
-  return event.discoveryType === 'friend' || event.song?.discoveryType === 'friend' || event.song?.meta?.discoveryType === 'friend';
+  return SHARED.has(event.discoveryType) || SHARED.has(event.song?.discoveryType) || SHARED.has(event.song?.meta?.discoveryType);
 }
-const EXPLICIT_SIGNALS = new Set(['explicit_like', 'explicit_dislike', 'favorite', 'dislike']);
+export const EXPLICIT_SIGNALS = new Set(['explicit_like', 'explicit_dislike', 'favorite', 'dislike']);
+// 这条行为按几成算：推荐来的歌的被动信号三成，其余全算
+export function sharedRate(event = {}) {
+  return isFriendEvent(event) && !EXPLICIT_SIGNALS.has(event.type) ? SHARED_RATE : 1;
+}
 
 export function signalWeight(event = {}) {
   if (isFillerEvent(event)) return 0;
-  if (isFriendEvent(event) && !EXPLICIT_SIGNALS.has(event.type)) return 0;
-  if (Object.hasOwn(WEIGHTS, event.type)) return WEIGHTS[event.type];
-  if (event.type === 'play_completed') return Number(event.listenRatio) >= 0.8 ? 20 : 0;
+  const rate = sharedRate(event);
+  if (Object.hasOwn(WEIGHTS, event.type)) return WEIGHTS[event.type] * rate;
+  if (event.type === 'play_completed') return Number(event.listenRatio) >= 0.8 ? 20 * rate : 0;
   if (event.type === 'play_progress') {
     const ratio = Number(event.listenRatio);
-    return ratio >= 0.3 && ratio < 0.8 ? 5 : 0;
+    return ratio >= 0.3 && ratio < 0.8 ? 5 * rate : 0;
   }
   if (event.type === 'skip') {
     const listenedSec = Number(event.listenedSec);
     const ratio = Number(event.listenRatio);
-    return listenedSec < 20 || ratio < 0.2 ? -25 : 0;
+    return listenedSec < 20 || ratio < 0.2 ? -25 * rate : 0;
   }
   return 0;
 }

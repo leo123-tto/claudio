@@ -2,7 +2,7 @@
 // 独立端口、独立数据目录、没有老板的口味 / 记忆 / 网易云 cookie / 5090 钥匙。
 //
 // 必填环境变量：PUBLIC_HUB_BASE、PUBLIC_HUB_KEY（claudio-invite scope）、PUBLIC_VAULT_KEY、CLAUDIO_DATA_DIR
-// 好友互荐：PUBLIC_FRIENDS（0 = 关）PUBLIC_OWNER_NAME（老板在好友圈里的默认名字，默认「站长」）FRIENDS_INTERNAL（老板个人版用的内部口，如 127.0.0.1:8092；不设不开）
+// 好友互荐：PUBLIC_FRIENDS（0 = 关）PUBLIC_PLAZA（0 = 关广场）PUBLIC_OWNER_NAME（老板在好友圈里的默认名字，默认「站长」）FRIENDS_INTERNAL（老板个人版用的内部口，如 127.0.0.1:8092；不设不开）
 // 可选：PORT(8091) HOST(127.0.0.1) NCM_BASE NCM_SHARED_URL（老板实例的搜索名额服务，盒子上是 http://127.0.0.1:8099）PUBLIC_LLM_BASE PUBLIC_LLM_MODEL PUBLIC_ENGINE_METRICS
 //      PUBLIC_BORROW_OWNER（0 = 未绑定时不用运营者配置的默认音源）PUBLIC_MAX_LISTENERS PUBLIC_FREE_CHART（没绑定的人放哪个榜单里的免费歌，默认热歌榜）PUBLIC_COOKIE_SECURE PUBLIC_APPLY_ORIGINS PUBLIC_TURNSTILE_SECRET(_FILE) PUBLIC_TURNSTILE_SITEKEY PUBLIC_TTS（0 = 不念口播）
 import fs from 'node:fs';
@@ -92,6 +92,7 @@ const { app, recommendFriend } = createPublicApp({
   friends,
   friendWords,
   ownerName,
+  plaza: env.PUBLIC_PLAZA !== '0',
   log,
 });
 
@@ -99,7 +100,7 @@ const port = Number(env.PORT || 8091);
 const host = env.HOST || '127.0.0.1';
 http.createServer(app).listen(port, host, () => log('listening', `${host}:${port}`));
 // 老板个人版进好友圈的内部口：只听本机（盒子上 127.0.0.1:8092），不挂在对外的 8091 上
-if (friends && env.FRIENDS_INTERNAL) startOwnerServer(env.FRIENDS_INTERNAL, { friends, recommend: recommendFriend, words: friendWords }, log);
+if (friends && env.FRIENDS_INTERNAL) startOwnerServer(env.FRIENDS_INTERNAL, { friends, recommend: recommendFriend, words: friendWords, plaza: env.PUBLIC_PLAZA !== '0' }, log);
 
 async function sync() {
   try {

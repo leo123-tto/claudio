@@ -26,7 +26,7 @@ function befriend(store, a, b) {
   return store.redeem(b, code);
 }
 
-test('好友码互加、自己的码、过期、用一次', () => {
+test('好友码互加、自己的码、10 分钟内多人可用、过期', () => {
   const { store, clock } = setup();
   store.seen(A, '小王');
   const { code } = store.createCode(A);
@@ -35,10 +35,14 @@ test('好友码互加、自己的码、过期、用一次', () => {
   assert.ok(store.isFriend(A, B));
   assert.deepEqual(store.friends(B).map((f) => f.id), [A]);
   assert.deepEqual(store.friends(A).map((f) => f.id), [B]);
-  assert.throws(() => store.redeem(C, code), (e) => e.code === 'bad-code' && e.status === 403);
+  // 10 分钟内谁输入都行（老板 12-04 定：不限人数）
+  assert.deepEqual(store.redeem(C, code), { id: A, name: '小王' });
+  assert.deepEqual(store.friends(A).map((f) => f.id).sort(), [B, C]);
   const second = store.createCode(A).code;
-  clock.t += 16 * 60_000;
-  assert.throws(() => store.redeem(C, second), (e) => e.code === 'bad-code');
+  clock.t += 9 * 60_000;
+  assert.ok(store.redeem('mem_dddddddd', second));
+  clock.t += 2 * 60_000;
+  assert.throws(() => store.redeem('mem_eeeeeeee', second), (e) => e.code === 'bad-code' && e.status === 403);
 });
 
 test('同一人再生成好友码，旧码作废', () => {
@@ -190,7 +194,7 @@ test('隐私：每人只拿得到自己的那份；别人的推荐取不到', ()
   assert.throws(() => store.played(C, r.id), (e) => e.code === 'no-rec');
   assert.throws(() => store.like(A, r.id), (e) => e.code === 'no-rec', '发的人不能替收的人点好听');
   const view = store.overview(C, '小陈');
-  assert.deepEqual(Object.keys(view).sort(), ['dayLeft', 'friends', 'inbox', 'me', 'noteMax', 'sent']);
+  assert.deepEqual(Object.keys(view).sort(), ['dayLeft', 'friends', 'inbox', 'insertsLeft', 'me', 'noteMax', 'sent']);
   assert.deepEqual(view.friends.map((f) => Object.keys(f).sort()), [['accept', 'id', 'name']]);
 });
 
@@ -248,7 +252,7 @@ test('统计只给数字', () => {
   befriend(store, A, B);
   const r = store.recommend(A, B, song(1), '附言');
   store.played(B, r.id);
-  assert.deepEqual(store.stats(), { friendPairs: 1, recsToday: 1, recsTotal: 1, playedToday: 1 });
+  assert.deepEqual(store.stats(), { friendPairs: 1, recsToday: 1, recsTotal: 1, playedToday: 1, plazaToday: 0 });
 });
 
 test('附言清洗和本地规则', () => {
@@ -264,4 +268,109 @@ test('附言清洗和本地规则', () => {
   assert.equal(noteProblem('这首超赞', ['超赞']), 'word');
   assert.equal(noteProblem('下雨天听这个，想起 2019 年'), '');
   assert.match(judgePrompt('你好'), /「你好」/);
+});
+
+test('广场：每人每天 3 条、同一首 7 天一次；附言判完才露出；自己的不给自己看；屏蔽的人看不到', () => {
+  const { store, clock } = setup();
+  store.seen(A, '小王');
+  const p1 = store.postPlaza(A, song(1), '好听');
+  assert.equal(p1.noteState, 'pending');
+  // 附言没判完：整条不出现（免得先弹没附言的）
+  assert.deepEqual(store.plaza(B).posts, []);
+  store.setPlazaVerdict(p1.id, true);
+  const seen = store.plaza(B).posts;
+  assert.equal(seen.length, 1);
+  assert.deepEqual(seen[0].from, { name: '小王' }, '只给称呼，不给 id');
+  assert.equal(seen[0].note, '好听');
+  assert.deepEqual(store.plaza(A).posts, [], '自己发的不给自己看');
+  assert.equal(store.plaza(A).mine[0].id, p1.id);
+  // 附言没过：只给歌
+  const p2 = store.postPlaza(A, song(2), '一句话');
+  store.setPlazaVerdict(p2.id, false);
+  assert.equal(store.plaza(B).posts.find((p) => p.id === p2.id).note, '');
+  store.postPlaza(A, song(3));
+  assert.equal(store.plaza(A).dayLeft, 0);
+  assert.throws(() => store.postPlaza(A, song(4)), (e) => e.code === 'plaza-limit' && e.status === 429);
+  // 第二天（北京时间切日）又能发；同一首 7 天内不行
+  clock.t += 24 * 3600_000;
+  assert.throws(() => store.postPlaza(A, song(1)), (e) => e.code === 'plaza-duplicate');
+  store.postPlaza(A, song(4));
+  // B 屏蔽了 A：A 的都看不到
+  store.block(B, A);
+  assert.deepEqual(store.plaza(B).posts, []);
+  assert.ok(store.plaza(C).posts.length >= 3);
+});
+
+test('广场：点来听记一个人（发的人只看到人数）；撤回只能撤自己的；3 天后不显示、7 天后删；成员删除连广场一起清', () => {
+  const { store, clock } = setup();
+  const p = store.postPlaza(A, song(1));
+  assert.equal(store.takePlaza(B, p.id).song.id, 1);
+  store.takePlaza(B, p.id);
+  store.takePlaza(C, p.id);
+  assert.equal(store.plaza(A).mine[0].listeners, 2);
+  assert.equal(store.plaza(B).posts[0].heard, true);
+  assert.throws(() => store.takePlaza(A, p.id), (e) => e.code === 'no-post', '自己的不用插队');
+  store.removePlaza(B, p.id);
+  assert.equal(store.plaza(C).posts.length, 1, '别人撤不了');
+  store.removePlaza(A, p.id);
+  assert.deepEqual(store.plaza(C).posts, []);
+  const q = store.postPlaza(A, song(2));
+  clock.t += 3 * 24 * 3600_000 + 1;
+  assert.deepEqual(store.plaza(C).posts, []);
+  assert.throws(() => store.takePlaza(C, q.id), (e) => e.code === 'no-post');
+  store.postPlaza(B, song(3));
+  assert.ok(store.ids().includes(B));
+  store.purge(B);
+  assert.deepEqual(store.plaza(C).posts, []);
+  clock.t += 5 * 24 * 3600_000;
+  store.plaza(C);
+  assert.ok(!store.ids().includes(A), '7 天后整条删掉');
+});
+
+test('好友插队每天 3 次按北京时间切日；交出去还没开播的也占名额；手动点的不占', () => {
+  const { store, clock } = setup();
+  befriend(store, A, B);
+  befriend(store, C, B);
+  clock.t = Date.parse('2026-12-04T15:00:00Z'); // 北京时间 23:00
+  const recs = [1, 2, 3, 4].map((n) => store.recommend(n < 4 ? A : C, B, song(n)));
+  const first = store.next(B);
+  assert.equal(first.song.id, 1);
+  assert.equal(store.overview(B).insertsLeft, 2, '交出去还没开播也占一个');
+  store.played(B, first.id);
+  clock.t += 11 * 60_000;
+  store.played(B, store.next(B).id);
+  clock.t += 11 * 60_000;
+  // 手动点第四首：不占次数
+  store.take(B, recs[3].id);
+  store.played(B, recs[3].id);
+  assert.equal(store.overview(B).insertsLeft, 1);
+  store.played(B, store.next(B).id);
+  assert.equal(store.overview(B).insertsLeft, 0);
+  // 过了北京时间零点，又有 3 次
+  clock.t = Date.parse('2026-12-04T16:30:00Z');
+  assert.equal(store.overview(B).insertsLeft, 3);
+});
+
+test('好友码多人可用以后：被码主屏蔽的人拿到码也加不回来；自己屏蔽了对方又主动加，算和好', () => {
+  const { store } = setup();
+  befriend(store, A, B);
+  store.block(A, B);
+  const { code } = store.createCode(A);
+  assert.throws(() => store.redeem(B, code), (e) => e.code === 'bad-code' && e.status === 403);
+  assert.ok(!store.isFriend(A, B));
+  // B 屏蔽了 C，B 自己去输 C 的码：加上，B 这边的屏蔽解开
+  store.block(B, C);
+  store.redeem(B, store.createCode(C).code);
+  assert.ok(store.isFriend(B, C));
+  assert.deepEqual(store.me(B).blocked, []);
+});
+
+test('广场：附言判太久（判的时候重启了）也别一直藏着，3 分钟后只给歌', () => {
+  const { store, clock } = setup();
+  const p = store.postPlaza(A, song(1), '还在判');
+  assert.deepEqual(store.plaza(B).posts, []);
+  clock.t += 3 * 60_000;
+  const [view] = store.plaza(B).posts;
+  assert.equal(view.id, p.id);
+  assert.equal(view.note, '');
 });

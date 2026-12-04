@@ -24,7 +24,7 @@ const TAGS = {
 };
 const tagsOf = (s) => TAGS[`${s.title}|${s.artist}`] || [];
 
-test('行为分类：进度 / 停止 / 心跳 / 垫场歌不算；秒切要「不到 20 秒且不到 20%」；朋友推荐只认红心和不喜欢', () => {
+test('行为分类：进度 / 停止 / 心跳 / 垫场歌不算；秒切要「不到 20 秒且不到 20%」；朋友推荐的照常分类（算分时打三折）', () => {
   assert.equal(actionOf({ type: 'play_progress', song: song('a'), listenRatio: 0.5 }), '');
   assert.equal(actionOf({ type: 'play_stopped', song: song('a') }), '');
   assert.equal(actionOf({ type: 'play_heartbeat', song: song('a') }), '');
@@ -33,7 +33,7 @@ test('行为分类：进度 / 停止 / 心跳 / 垫场歌不算；秒切要「�
   assert.equal(actionOf({ type: 'skip', song: song('a'), listenedSec: 8, listenRatio: 0.03 }), 'quick');
   assert.equal(actionOf({ type: 'skip', song: song('a'), listenedSec: 25, listenRatio: 0.1 }), '');
   assert.equal(actionOf({ type: 'skip', song: song('a'), listenedSec: 120, listenRatio: 0.5 }), 'partial');
-  assert.equal(actionOf({ type: 'play_completed', song: song('a'), listenRatio: 1, discoveryType: 'friend' }), '');
+  assert.equal(actionOf({ type: 'play_completed', song: song('a'), listenRatio: 1, discoveryType: 'friend' }), 'complete');
   assert.equal(actionOf({ type: 'favorite', song: song('a'), discoveryType: 'friend' }), 'like');
   assert.equal(actionOf({ type: 'explicit_dislike', song: song('a') }), 'dislike');
 });
@@ -65,6 +65,24 @@ test('红心 +20 / 不喜欢 -22 记到每枚标签，歌手单独算；撤销�
   // 包 1 的「撤销不喜欢」：那条按钮不喜欢不再扣分
   const undisliked = deriveTagProfile([{ type: 'dislike', source: 'button', song: song('电音', '乙'), at: ago(0) }, { type: 'undo_dislike', song: song('电音', '乙'), at: ago(0) }], { tagsOf, now: NOW });
   assert.equal(undisliked.tags.get('vocal:电子铺底'), undefined);
+});
+
+test('别人推荐来的歌（好友 / 广场）算进口味但分量轻：听完三次也比不上自己一次红心；自己点的红心照旧全算', () => {
+  const at = ago(0);
+  const shared = (type, discoveryType, extra = {}) => ({ type, song: song('钢琴', '甲'), discoveryType, at, ...extra });
+  // 三次听完（隔开 10 分钟以上，免得被去重）
+  const passive = ['friend', 'plaza', 'friend'].map((d, i) => ({ ...shared('play_completed', d, { listenRatio: 1 }), at: ago(i * 0.05) }));
+  const fromShared = deriveTagProfile(passive, { tagsOf, now: NOW });
+  const ownLike = deriveTagProfile([{ type: 'favorite', source: 'button', song: song('钢琴', '甲'), at }], { tagsOf, now: NOW });
+  const ownPlays = deriveTagProfile(passive.map(({ discoveryType, ...e }) => e), { tagsOf, now: NOW });
+  const tag = 'vocal:钢琴主导';
+  assert.ok(tagScore(fromShared, tag) > 0, '算进去了');
+  assert.ok(tagScore(fromShared, tag) < tagScore(ownLike, tag), '比不上自己一次红心');
+  assert.ok(tagScore(fromShared, tag) < tagScore(ownPlays, tag) * 0.5, '比自己听完同样三次轻得多');
+  assert.ok(Math.abs(fromShared.tags.get(tag).raw - ownPlays.tags.get(tag).raw * 0.3) < 0.01);
+  // 推荐来的歌，自己点了红心：全算
+  const liked = deriveTagProfile([shared('favorite', 'friend', { source: 'button' })], { tagsOf, now: NOW });
+  assert.equal(liked.tags.get(tag).raw, ownLike.tags.get(tag).raw);
 });
 
 test('标签分 = 收藏先验（0–30）+ 收听口碑 + 明确表态；一次不喜欢当场掉约 20 分，收藏再多也压不住；场景 70/30；多推 / 少推 / 屏蔽', () => {

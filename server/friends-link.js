@@ -3,13 +3,15 @@
 //
 // 能跨人传的只有推荐的歌和附言：这里只把「老板要推荐的这首（歌名 / 歌手 / id / 封面）」送过去，
 // 只拿回「朋友推荐给老板的歌 + 附言」。老板的口味、记忆、听歌记录一律不送。
-// 朋友推荐的歌在个人版里标 discoveryType=friend：放了 / 听完 / 跳过都不进口味推断（profile.js），只有老板自己红心才算。
+// 广场（2026-12-04）也在公用版容器里，同样经内部口取（/owner/plaza*）。
+// 朋友 / 广场推荐的歌在个人版里标 discoveryType=friend / plaza：放了 / 听完 / 跳过只按三成算进口味（profile.js），红心照旧全算。
 import { randomUUID } from 'node:crypto';
-import { recAsk, REC_ASK_TAIL } from './public/voice.js';
+import { recIntro } from './public/voice.js';
 import { oneSentence } from './drive.js';
 import { ttsText } from './tone.js';
 
-const ROUTES = new Set(['code', 'add', 'remove', 'block', 'unblock', 'profile', 'recommend', 'next', 'played', 'like', 'like-song', 'unplayable', 'drop', 'recover']);
+const ROUTES = new Set(['code', 'add', 'remove', 'block', 'unblock', 'profile', 'recommend', 'next', 'take', 'played', 'like', 'like-song', 'unplayable',
+  'plaza/post', 'plaza/remove', 'plaza/take']);
 
 export class FriendsLinkError extends Error {
   constructor(status, body) {
@@ -39,6 +41,7 @@ export function createFriendsLink(baseUrl, { fetchFn = fetch, timeout = 2500 } =
   }
   return {
     overview: () => call('/owner/overview'),
+    plaza: () => call('/owner/plaza'),
     // 网页的 /api/friends/<name> 原样转过去（只认上面列的几个）
     post(name, body = {}) {
       if (!ROUTES.has(name)) throw new FriendsLinkError(404, { error: 'not_found', message: '没有这个操作' });
@@ -47,60 +50,84 @@ export function createFriendsLink(baseUrl, { fetchFn = fetch, timeout = 2500 } =
   };
 }
 
-// 驾驶模式打开时已备好的朋友推荐那期：只留「XX给你推荐了…《Y》」再接问句（oneSentence 会把问句切掉）
-export function driveAsk(say) {
-  const head = String(say || '').match(/^[^《]*《[^》]*》/)?.[0];
-  return head ? `${head}，${REC_ASK_TAIL}` : oneSentence(say);
+// 推荐来的一首（好友 / 广场）取成可播地址：songUrl(id) 按 id 取直链（备用音源 id 也认）；取不到再 resolve(歌名 / 歌手) 搜一次。
+// 放不了返回 null；网易云忙照样抛错（好友推荐不算放不了，过半小时再给）。
+async function playable(song, { songUrl, resolve }) {
+  let audio = await songUrl(song.id);
+  if (!audio?.url) {
+    const found = await resolve({ title: song.title, artist: song.artist });
+    if (found?.playable && found.url) audio = found;
+  }
+  return audio?.url ? audio : null;
 }
 
-// 朋友推荐的歌做成一期：只这一首，模板报幕带上是谁推荐的和附言（不叫大脑）。没有、拿不到、放不了都返回 null，照常备节目。
-// songUrl(id) 按 id 取直链（备用音源 id 也认）；取不到再 resolve(歌名 / 歌手) 搜一次。网易云忙（抛错）不算放不了，过半小时再给。
-export async function buildFriendEpisode({ link, songUrl, resolve, epoch, tone = null, drive = false, cacheHas = () => false, banned = () => false, log = () => {} }) {
-  if (!link) return null;
-  let rec;
-  try { rec = (await link.post('next')).rec; } catch { return null; }
-  if (!rec?.song?.id) return null;
+// 推荐来的一首做成一期（只这一首）。kind = friend（rec 是好友推荐）/ plaza（rec 是广场那条）。
+// intro：好友推荐自动插队时报幕带上是谁推荐的和附言（不叫大脑）；手动点来听的不报幕。
+function sharedEpisode({ kind, rec, audio, epoch, tone, drive, intro, cacheHas }) {
   const song = rec.song;
-  // 老板说过以后不放的歌，朋友推荐了也不放（推荐人那边看到「对方放不了」）
-  if (banned(song)) {
-    link.post('unplayable', { rec: rec.id }).catch(() => {});
-    return null;
-  }
-  let audio = null;
-  try {
-    audio = await songUrl(song.id);
-    if (!audio?.url) {
-      const found = await resolve({ title: song.title, artist: song.artist });
-      if (found?.playable && found.url) audio = found;
-    }
-  } catch (error) {
-    log('friend-rec-busy', error.code || error.name);
-    return null;
-  }
-  if (!audio?.url) {
-    link.post('unplayable', { rec: rec.id }).catch(() => {});
-    return null;
-  }
   const from = rec.from?.name || '朋友';
-  // 报完幕问「要听吗」，网页开麦听回答（web/app.js 的 askFriendRec）；驾驶模式用带问句的短版
-  const intro = recAsk({ from, song, note: rec.note || '' }, { short: drive });
-  const speak = intro.speak;
+  const line = intro ? recIntro({ from, song, note: rec.note || '' }) : null;
+  const speak = line ? (drive ? oneSentence(line.speak) : line.speak) : '';
   const id = audio.id || song.id;
   return {
     id: randomUUID(), epoch, sayWrittenAt: Date.now(),
-    say: intro.say,
+    say: line?.say || '',
     sayTts: speak && tone ? ttsText(speak, tone) : speak,
-    intent: 'recommend', reason: 'friend',
+    intent: 'recommend', reason: kind,
     voice: { status: speak ? 'pending' : 'skipped' },
-    friendRec: { id: rec.id, from },
+    ...(kind === 'friend' ? { friendRec: { id: rec.id, from } } : { plazaPost: { id: rec.id, from } }),
     queue: [{
       type: 'song', url: cacheHas(id) ? `/media/${id}` : audio.url,
       meta: {
         id, title: song.title, artist: song.artist, lyric: '', remoteUrl: audio.url,
-        discoveryType: 'friend', friendRec: rec.id, friendFrom: from,
+        discoveryType: kind, ...(kind === 'friend' ? { friendRec: rec.id } : { plazaPost: rec.id }), friendFrom: from,
         ...(song.cover || audio.cover ? { cover: song.cover || audio.cover } : {}),
         ...(audio.quality ? { quality: audio.quality } : {}),
       },
     }],
   };
+}
+
+// 自动插队：问内部口有没有该插队的好友推荐（每天 3 次、隔 10 分钟由公用版那边管），有就做成一期。
+// 没有、拿不到、放不了都返回 null。
+export async function buildFriendEpisode({ link, songUrl, resolve, epoch, tone = null, drive = false, cacheHas = () => false, banned = () => false, log = () => {} }) {
+  if (!link) return null;
+  let rec;
+  try { rec = (await link.post('next')).rec; } catch { return null; }
+  if (!rec?.song?.id) return null;
+  // 老板说过以后不放的歌，朋友推荐了也不放（推荐人那边看到「对方放不了」）
+  if (banned(rec.song)) {
+    link.post('unplayable', { rec: rec.id }).catch(() => {});
+    return null;
+  }
+  let audio;
+  try {
+    audio = await playable(rec.song, { songUrl, resolve });
+  } catch (error) {
+    log('friend-rec-busy', error.code || error.name);
+    return null;
+  }
+  if (!audio) {
+    link.post('unplayable', { rec: rec.id }).catch(() => {});
+    return null;
+  }
+  return sharedEpisode({ kind: 'friend', rec, audio, epoch, tone, drive, intro: true, cacheHas });
+}
+
+// 点一下插队（好友推荐列表里的「听」、广场）：取歌做成一期，不报幕。放不了 / 取不到抛 FriendsLinkError 给网页看
+export async function buildTakenEpisode({ link, kind, id, songUrl, resolve, epoch, cacheHas = () => false }) {
+  const out = kind === 'plaza' ? await link.post('plaza/take', { id }) : await link.post('take', { rec: id });
+  const rec = kind === 'plaza' ? out.post : out.rec;
+  if (!rec?.song?.id) throw new FriendsLinkError(404, { error: 'not_found', message: '这条推荐不在了' });
+  let audio;
+  try {
+    audio = await playable(rec.song, { songUrl, resolve });
+  } catch {
+    throw new FriendsLinkError(503, { error: 'busy', message: '这会儿取不到这首，稍后再试' });
+  }
+  if (!audio) {
+    if (kind === 'friend') link.post('unplayable', { rec: rec.id }).catch(() => {});
+    throw new FriendsLinkError(410, { error: 'unplayable', message: '这首放不了' });
+  }
+  return sharedEpisode({ kind, rec, audio, epoch, intro: false, cacheHas });
 }

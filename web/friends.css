@@ -22,3 +22,6 @@
 .rec-btn { display: none; }
 body.has-friends .rec-btn { display: inline-flex; }
 .history li { grid-template-columns: 44px minmax(0, 1fr); grid-auto-flow: column; grid-auto-columns: auto; }
+/* 好友 / 广场两页 */
+.friends-tabs { margin-bottom: 16px; }
+#plazaEmpty { padding: 8px 0; }

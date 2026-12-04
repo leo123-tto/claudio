@@ -8,10 +8,11 @@ export function hideToast() {
   node = null;
 }
 
-export function showToast({ text, ms = 2800, action = null } = {}) {
+// top：停得久的提示（广场新推荐）放顶上，别挡住底下的播放键
+export function showToast({ text, ms = 2800, action = null, top = false } = {}) {
   hideToast();
   node = document.createElement('div');
-  node.className = 'toast';
+  node.className = top ? 'toast toast-top' : 'toast';
   node.setAttribute('role', 'status');
   const label = document.createElement('span');
   label.textContent = text;
