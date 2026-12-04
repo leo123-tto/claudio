@@ -7,7 +7,7 @@ import path from 'node:path';
 import http from 'node:http';
 import { createNcmClient, cookieKey, NcmBusyError, aboveCd } from '../server/public/ncm-public.js';
 import { createMemberStore, encrypt, decrypt, parseVaultKey, MEMORY_IDLE_MS } from '../server/public/members.js';
-import { createGate, parseEngineLoad, createBrain, buildPrompt, normalizeReply, publicTone, relationStage } from '../server/public/brain.js';
+import { createGate, parseEngineLoad, createBrain, buildPrompt, normalizeReply, publicTone, relationStage, nowLine, dayPeriod } from '../server/public/brain.js';
 import { createPublicApp, syncWithHub, parseCookies, clientIp, deviceLabel, qualityFor, askedLevel, directUrl, songView } from '../server/public/app.js';
 import { proxyLevel } from '../server/public/media.js';
 import { HubError } from '../server/public/hub-client.js';
@@ -1523,4 +1523,29 @@ test('app：口播引用的那条必须在这次给过的候选里，而且歌�
     const unmatched = await t.req('/api/chat', { method: 'POST', cookie: a, body: { text: '放首歌' } });
     assert.equal(unmatched.data.memoryRef, undefined);
   } finally { t.close(); }
+});
+
+test('此刻一行：北京时间写明星期和时段词，跟容器时区、UTC 零点无关（2026-12-04 上午被说成晚上十点）', () => {
+  const bj = (iso) => Date.parse(`${iso}+08:00`);
+  const cases = [
+    ['2026-12-04T10:49:00', '周五', '上午', '10:49'], // UTC 02:49，美东前一晚 21:49
+    ['2026-12-04T07:30:00', '周五', '早上', '7:30'],
+    ['2026-12-04T15:05:00', '周五', '下午', '15:05'],
+    ['2026-12-04T22:10:00', '周五', '晚上', '22:10'],
+    ['2026-12-05T00:20:00', '周六', '凌晨', '0:20'], // UTC 12-04 16:20，北京已过零点
+    ['2026-12-04T23:40:00', '周五', '深夜', '23:40'],
+    ['2026-12-04T07:59:00', '周五', '早上', '7:59'], // UTC 前一天 23:59
+    ['2026-12-04T08:01:00', '周五', '早上', '8:01'], // UTC 零点刚过
+  ];
+  for (const [iso, wd, period, clock] of cases) {
+    const at = bj(iso);
+    const line = nowLine(at, new Date(at + 8 * 3600_000).getUTCHours());
+    assert.ok(line.includes(`北京时间${wd}${period} ${clock}`), `${iso} → ${line}`);
+    const prompt = buildPrompt({ persona: 'P', text: '来点', auto: false, memory: {}, bound: true, at, hour: new Date(at + 8 * 3600_000).getUTCHours() });
+    assert.ok(prompt.includes(`现在是${period}`), iso);
+  }
+  assert.doesNotMatch(nowLine(bj('2026-12-04T10:49:00'), 10), /晚上/);
+  assert.equal(dayPeriod(11), '上午');
+  assert.equal(dayPeriod(12), '中午');
+  assert.match(nowLine(bj('2026-12-04T10:49:00')), /上午 10:49/); // 没给 hour 按 at 算
 });

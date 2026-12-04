@@ -61,6 +61,29 @@ export function beijingClock(at = Date.now(), hour = null) {
   return new Date(bj.getUTCFullYear(), bj.getUTCMonth(), bj.getUTCDate(), hour ?? bj.getUTCHours(), hour == null ? bj.getUTCMinutes() : 0);
 }
 
+// 钟点 → 说法：模型拿到光秃秃的「10 点」会自己猜上午还是晚上（2026-12-04 有人上午 10 点听到「晚上十点钟」），所以把时段写明
+export function dayPeriod(hour) {
+  const h = Number(hour);
+  if (h < 5) return '凌晨';
+  if (h < 9) return '早上';
+  if (h < 12) return '上午';
+  if (h < 14) return '中午';
+  if (h < 18) return '下午';
+  if (h < 23) return '晚上';
+  return '深夜';
+}
+
+const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+
+// 给提示词的「此刻」一行：北京时间、星期、时段词、钟点。hour 和 at 的钟点对得上才带分钟；hour 缺省按 at 算。
+export function nowLine(at = Date.now(), hour = null) {
+  const bj = beijingClock(at);
+  const h = Number.isInteger(Number(hour)) && hour !== null && hour !== undefined && hour !== '' ? Number(hour) : bj.getHours();
+  const clock = h === bj.getHours() ? `${h}:${String(bj.getMinutes()).padStart(2, '0')}` : `${h} 点`;
+  const period = dayPeriod(h);
+  return `北京时间${WEEKDAYS[bj.getDay()]}${period} ${clock}（24 小时制，现在是${period}）。口播里要提时间，只按这一行说，不要自己推测，也别把${period}说成别的时段。`;
+}
+
 // 此刻的口播语气档（北京时间；公用版默认降一档）。给 hour 就按整点算，否则按 at（毫秒）
 export function publicTone({ at = Date.now(), hour = null, drive = false } = {}) {
   return toneFor(toneKey({ now: beijingClock(at, hour), drive }), { mild: config.tone.publicLevel === 'mild' });
@@ -88,7 +111,7 @@ export function buildPrompt({ persona, text, auto, memory, bound, hour, drive = 
   const mode = personaMode({ toneKey: theTone.key, now: beijingClock(at, hour), text: intro ? '' : text });
   const who = friendName(name);
   const relationState = relation?.stage ? relation : { stage: relationStage(memory) };
-  const lines = [persona.trim(), '', '## 此刻', `北京时间 ${hour} 点。`, '', personaNow(mode), '',
+  const lines = [persona.trim(), '', '## 此刻', nowLine(at, hour), '', personaNow(mode), '',
     tonePrompt(theTone, { extension: drive ? null : extension, now: beijingClock(at, hour) }), '',
     '## 这位朋友', who ? `称呼：${who}（偶尔叫一声，别每句都叫）。` : '',
     // 关系只决定怎么说话：变化慢，放前面，帮盒子复用前缀缓存
