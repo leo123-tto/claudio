@@ -131,7 +131,11 @@ export function initSide({ upcoming, replay, isFav, toggleFav, mascot = '/mascot
 
   // 面板开关（公用版自己的引擎处理，这里只管个人版）
   const closeSheet = () => sheetBackdrop.classList.add('hidden');
-  sheetBtn?.addEventListener('click', () => { sheetBackdrop.classList.remove('hidden'); refresh(); });
+  // 宽横屏上抽屉不挡左半屏，时钟键再点一下收起
+  sheetBtn?.addEventListener('click', () => {
+    if (!sheetBackdrop.classList.contains('hidden')) { closeSheet(); return; }
+    sheetBackdrop.classList.remove('hidden'); refresh();
+  });
   sheetBackdrop?.addEventListener('click', (event) => {
     if (event.target === sheetBackdrop || event.target.closest('[data-close]')) closeSheet();
   });
@@ -139,7 +143,9 @@ export function initSide({ upcoming, replay, isFav, toggleFav, mascot = '/mascot
 
   window.addEventListener('claudio:now', refresh);
   setInterval(refresh, 4000);
-  window.matchMedia('(min-width: 1440px)').addEventListener?.('change', () => { closeSheet(); refresh(); });
+  // 只有真的进了三栏（右栏常驻）才收抽屉；开合 / 旋转在小断点之间切换时抽屉和页签原样留着
+  const threeColumn = window.matchMedia('(min-width: 1440px) and (min-aspect-ratio: 5/4)');
+  threeColumn.addEventListener?.('change', () => { if (threeColumn.matches) closeSheet(); refresh(); });
   refresh();
   return { noteSong, refresh };
 }

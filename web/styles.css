@@ -98,7 +98,7 @@ body::before {
   position: relative; z-index: 2;
   height: 100vh; height: 100dvh;
   max-width: 560px; margin: 0 auto;
-  padding: calc(10px + env(safe-area-inset-top)) calc(var(--gutter) + env(safe-area-inset-right)) calc(14px + env(safe-area-inset-bottom)) calc(var(--gutter) + env(safe-area-inset-left));
+  padding: calc(10px + env(safe-area-inset-top)) max(var(--gutter), env(safe-area-inset-right)) calc(14px + env(safe-area-inset-bottom)) max(var(--gutter), env(safe-area-inset-left));
   display: grid; gap: 10px;
   grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto auto minmax(0, 1fr) auto auto auto;
@@ -211,7 +211,7 @@ body.thinking .chip:not(.quality) { color: var(--red); border-color: rgba(215, 2
 .ban.dislike-on { color: var(--red); }
 /* 喜欢 / 不喜欢：播控行两翼的实心圆钮，48 见方，触控范围各向外多 3px */
 .btn-side {
-  position: relative; flex: none; width: 48px; height: 48px; border-radius: 50%; display: grid; place-items: center;
+  position: relative; flex: none; width: var(--k-side, 48px); height: var(--k-side, 48px); border-radius: 50%; display: grid; place-items: center;
   color: var(--fg-2); background: var(--fill-2); border: 1px solid var(--line);
   transition: color 0.15s, background 0.15s, border-color 0.15s, transform 0.12s;
 }
@@ -377,14 +377,14 @@ body.drive-on .toast { bottom: auto; top: calc(70px + env(safe-area-inset-top));
 
 .main-row { display: flex; align-items: center; justify-content: center; gap: 14px; }
 .btn-skip {
-  width: 52px; height: 52px; border-radius: 50%; display: grid; place-items: center; color: var(--fg);
+  width: var(--k-skip, 52px); height: var(--k-skip, 52px); border-radius: 50%; display: grid; place-items: center; color: var(--fg);
   transition: background 0.15s, transform 0.12s;
 }
 .btn-skip:hover { background: var(--fill); }
 .btn-skip:active { transform: scale(0.9); }
 .btn-skip .ico { width: 26px; height: 26px; }
 .btn-play {
-  width: 68px; height: 68px; border-radius: 50%; display: grid; place-items: center;
+  width: var(--k-play, 68px); height: var(--k-play, 68px); border-radius: 50%; display: grid; place-items: center;
   background: var(--fg); color: var(--bg); transition: transform 0.15s var(--ease);
 }
 .btn-play:hover { transform: scale(1.04); }
@@ -570,7 +570,7 @@ button.chip.quality:hover { color: var(--fg); border-color: var(--line-strong); 
 @keyframes heartbeat { 0% { transform: scale(1); } 25% { transform: scale(1.32); } 45% { transform: scale(0.92); } 70% { transform: scale(1.12); } 100% { transform: scale(1); } }
 
 /* ── 宽窗：左边封面 + 控制，右边歌词 / 口播。桌面 ≥900，或阔折叠展开、手机横放（够宽且偏横） ── */
-@media (min-width: 900px), (min-width: 600px) and (min-aspect-ratio: 5/4) {
+@media (min-width: 900px), (min-width: 560px) and (min-aspect-ratio: 5/4) {
   .app {
     max-width: 1320px; column-gap: clamp(32px, 5vw, 80px); row-gap: 12px;
     grid-template-columns: minmax(320px, min(440px, 40%)) minmax(0, 1fr);
@@ -593,28 +593,6 @@ button.chip.quality:hover { color: var(--fg); border-color: var(--line-strong); 
   .meter { width: 160px; height: 26px; }
   .stage-empty { inset: 34px 0 0; }
   .memory { inset: 38px 0 0; }
-}
-
-/* ── 中档：平板竖屏 / 半屏窗口（640–899 宽、偏竖）。顶部封面在左、曲名和控制在右，下面整块留给口播和歌词 ── */
-@media (min-width: 640px) and (max-width: 899px) and (max-aspect-ratio: 5/4) {
-  .app {
-    max-width: 760px; row-gap: 12px;
-    grid-template-rows: auto auto minmax(0, 1fr) auto auto;
-    grid-template-areas: "top" "deck" "stage" "chat" "composer";
-  }
-  .deck {
-    grid-area: deck; display: grid; align-items: center; column-gap: 22px; row-gap: 6px;
-    grid-template-columns: 156px minmax(0, 1fr); grid-template-areas: "cover now" "cover transport";
-  }
-  .cover-lg {
-    display: block; grid-area: cover; width: 156px; aspect-ratio: 1; border-radius: 18px;
-    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.4), 0 0 0 1px var(--line);
-  }
-  .cover-sm { display: none; }
-  .now { grid-template-columns: minmax(0, 1fr) auto; align-self: end; }
-  .now-title { font-size: 22px; }
-  .transport { align-self: start; }
-  .stage-head { height: 32px; }
 }
 
 /* ── 大屏：三栏。左封面和控制，中口播和歌词，右队列 / 最近听过（只个人版有右栏）──
@@ -648,20 +626,15 @@ button.chip.quality:hover { color: var(--fg); border-color: var(--line-strong); 
 .side-empty { margin: 8px 0; text-align: center; }
 
 /* 手机横放（合上那面横过来）太矮：封面让位，留歌名和控制 */
-@media (min-width: 600px) and (min-aspect-ratio: 5/4) and (max-height: 480px) {
+@media (min-width: 560px) and (min-aspect-ratio: 5/4) and (max-height: 480px) {
   .cover-lg { display: none; }
 }
 
 /* ── 矮窗：先让掉对话条和留白 ── */
 @media (max-height: 680px) {
   .app { gap: 6px; }
-  .btn-play { width: 58px; height: 58px; }
-  .btn-skip { width: 44px; height: 44px; }
-  .main-row { gap: 12px; }
+  .main-row { --k-play: 58px; --k-skip: 44px; gap: 12px; }
   .cover-sm { width: 48px; height: 48px; }
-}
-@media (max-height: 580px) {
-  .chat { display: none; }
 }
 @media (max-width: 380px) {
   .logo { font-size: 17px; }
@@ -1007,3 +980,131 @@ body.fullscreen .app { height: 100vh; height: 100dvh; margin-block: 0; }
 .stat-artist .time { font-size: 12px; color: var(--fg-3); }
 .stat-note { margin: 2px 2px 0; font-size: 12.5px; line-height: 1.6; color: var(--fg-2); }
 .stat-extra:empty { display: none; }
+
+/* ════ iPhone Duo 四态（Safari 27.1 真实视口：合上竖 382×580、合上横 594×368、展开横 951×585、展开竖 669×867、分屏 385×571）════
+   只按宽高范围分，不认机型。同一套 DOM，开合只换网格落位，歌和抽屉不动。 */
+
+/* 播放列表 / 统计抽屉（个人版和公用版同一个 #historyBackdrop）：竖屏从底部滑出，宽横屏从右侧滑入，不盖左半屏的播控 */
+#historyBackdrop { place-items: end center; padding: 0; }
+#historyBackdrop .sheet {
+  width: min(600px, 100%); height: min(84dvh, 100%); max-height: none; border-radius: 22px 22px 0 0;
+  padding-bottom: env(safe-area-inset-bottom); animation: drawer-up 0.32s var(--ease) both;
+}
+@keyframes drawer-up { from { opacity: 0; transform: translateY(24px); } to { opacity: 1; transform: none; } }
+@media (min-width: 560px) and (min-aspect-ratio: 5/4) {
+  #historyBackdrop {
+    place-items: stretch end; background: none; -webkit-backdrop-filter: none; backdrop-filter: none; pointer-events: none;
+  }
+  #historyBackdrop .sheet {
+    pointer-events: auto; width: min(410px, 48vw); height: 100%; border-radius: 22px 0 0 22px; border-right: 0;
+    background: var(--bg); -webkit-backdrop-filter: blur(24px); backdrop-filter: blur(24px);
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) 0; animation: drawer-in 0.32s var(--ease) both;
+  }
+}
+@media (min-width: 560px) and (min-aspect-ratio: 5/4) and (max-height: 440px) {
+  #historyBackdrop .sheet { width: min(330px, 56vw); }
+}
+
+/* 对话入口：矮屏里对话条不占行，输入框最左边一枚气泡键，点开浮在输入框上方 */
+.chat-peek { display: none; margin-left: -12px; }
+@media (max-height: 620px) and (max-aspect-ratio: 5/4), (max-height: 440px) {
+  .chat-peek { display: grid; }
+  .app:has(.chat.hidden) .chat-peek, .app:has(.bind-tip:not(.hidden)) .chat-peek { display: none; }
+  .chat:not(.open) { display: none; }
+  .chat.open {
+    position: fixed; z-index: 6; left: max(var(--gutter), env(safe-area-inset-left)); right: max(var(--gutter), env(safe-area-inset-right));
+    bottom: calc(66px + env(safe-area-inset-bottom));
+  }
+  /* 语音就绪 / 忙：收成一枚小点，不占一整行；离线、报错、启动中照旧写字，点一下展开 */
+  .topbar { flex-wrap: nowrap; }
+  .lane-pill[data-state="ready"]:not(.open), .lane-pill[data-state="busy"]:not(.open) {
+    order: 0; flex: none; padding: 6px; border-color: transparent;
+  }
+  .lane-pill[data-state="ready"]:not(.open) span, .lane-pill[data-state="busy"]:not(.open) span { display: none; }
+  .lane-pill.open, .chat-mode { order: 5; flex: 1 1 100%; }
+  .topbar:has(.lane-pill.open), .topbar:has(.chat-mode:not(.hidden)) { flex-wrap: wrap; }
+}
+
+/* ① 合上竖屏 382×580 / 分屏 385×571：紧凑单栏，省高保歌词 */
+@media (max-height: 620px) and (max-aspect-ratio: 5/4) {
+  .app {
+    gap: 6px;
+    grid-template-rows: auto auto minmax(0, 1fr) auto auto;
+    grid-template-areas: "top" "now" "stage" "transport" "composer";
+  }
+  .app:has(.bind-tip:not(.hidden)) {
+    grid-template-rows: auto auto minmax(0, 1fr) auto auto auto;
+    grid-template-areas: "top" "now" "stage" "chat" "transport" "composer";
+  }
+  .main-row { --k-side: 46px; --k-skip: 40px; --k-play: 56px; gap: 8px; }
+  .stage-head { height: 26px; }
+  .stage-empty { inset: 26px 0 0; }
+  .say-card { margin-bottom: 4px; padding-block: 6px; font-size: 13px; }
+  .say-card::before { top: 13px; }
+  .sub-row { min-height: 36px; }
+}
+
+/* ② 合上横屏 594×368：无大封面的紧凑双栏，左歌名 + 播控，右歌词 + 输入 */
+@media (min-width: 560px) and (min-aspect-ratio: 5/4) and (max-height: 440px) {
+  .app {
+    padding-top: calc(6px + env(safe-area-inset-top)); padding-bottom: calc(8px + env(safe-area-inset-bottom));
+    column-gap: 20px; row-gap: 6px;
+    grid-template-columns: minmax(250px, 44%) minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr) auto;
+    grid-template-areas: "top top" "deck stage" "deck composer";
+  }
+  .deck { gap: 8px; }
+  .cover-lg { display: none; }
+  .cover-sm { display: block; width: 42px; height: 42px; }
+  .now { grid-template-columns: auto minmax(0, 1fr) auto; gap: 10px; }
+  .now-title { font-size: 17px; }
+  .now-meta { font-size: 12.5px; }
+  .main-row { --k-side: 42px; --k-skip: 36px; --k-play: 48px; gap: 8px; }
+  .stage-head { height: 24px; }
+  .stage-empty { inset: 24px 0 0; }
+  .say-card { margin-bottom: 4px; padding-block: 5px; font-size: 12.5px; }
+  .say-card::before { top: 11px; }
+  .lyric { font-size: clamp(19px, 5cqw, 26px); }
+  .meter { display: none; }
+}
+
+/* ③ 展开横屏 951×585（主力）及 820–1439 偏横窗口：50 / 50 双栏，缝正好骑在屏幕正中的折痕上，左右不放任何东西压折痕 */
+@media (min-width: 820px) and (max-width: 1439px) and (min-aspect-ratio: 5/4) {
+  .app {
+    column-gap: clamp(28px, 4vw, 48px);
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+  .deck { gap: 12px; }
+  .cover-lg { width: min(100%, 40svh, calc(100svh - 320px)); }
+  .main-row { --k-side: 48px; --k-skip: 44px; --k-play: 62px; }
+}
+
+/* ④ 展开竖屏 669×867 及 640–899 偏竖窗口：左小封面 + 右歌名，中间整块歌词，播控沉到底部拇指够得着的地方 */
+@media (min-width: 640px) and (max-width: 899px) and (max-aspect-ratio: 5/4) {
+  .app {
+    max-width: 760px; row-gap: 12px; column-gap: 20px;
+    grid-template-columns: 124px minmax(0, 1fr);
+    grid-template-rows: auto auto minmax(0, 1fr) auto auto auto;
+    grid-template-areas: "top top" "cover now" "stage stage" "chat chat" "transport transport" "composer composer";
+  }
+  .deck { display: contents; }
+  .cover-lg {
+    display: block; grid-area: cover; width: 124px; aspect-ratio: 1; border-radius: 16px;
+    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.4), 0 0 0 1px var(--line);
+  }
+  .cover-sm { display: none; }
+  .now { grid-template-columns: minmax(0, 1fr) auto; align-self: center; }
+  .now-title { font-size: 22px; }
+  .stage-head { height: 32px; }
+  .main-row { --k-side: 48px; --k-skip: 46px; --k-play: 66px; gap: 18px; }
+}
+
+/* 折叠屏半折（Safari 27.1 预览里的 Viewport Segments）：两栏按两块屏的宽度对齐，缝 = 铰链宽。不支持的浏览器整段忽略 */
+@media (horizontal-viewport-segments: 2) and (min-aspect-ratio: 5/4) {
+  .app {
+    max-width: none; margin-inline: 0; padding-inline: 0;
+    column-gap: calc(env(viewport-segment-left 1 0) - env(viewport-segment-right 0 0));
+    grid-template-columns: env(viewport-segment-width 0 0) env(viewport-segment-width 1 0);
+  }
+  .topbar, .deck, .stage, .chat, .composer { margin-inline: var(--gutter); }
+}

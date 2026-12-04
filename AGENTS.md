@@ -188,6 +188,7 @@ claudio/
    ├─ stats-view.js          # 统计页签的渲染：今天 / 本周 / 总共、7 天柱、新发现、喜欢率、前三歌手、常听时段；没数据的块不出现
    ├─ toast.js               # 喜欢 / 不喜欢的回响条（不喜欢带 4.5 秒「撤销」）
    ├─ side.js                # 个人版「队列 / 最近听过 / 统计」：≥1440 宽是右侧常驻栏，窄屏是顶栏历史键的面板；最近听过只存本机 localStorage（claudio-recent）；统计页签读 /api/stats
+   ├─ viewport.js            # 开合 / 分屏适配（iPhone Duo 等，两版共用）：矮屏里对话条不占行、输入框左边一枚气泡键点开；口播小卡进矮屏默认收成一行
    ├─ window-mode.js         # 沉浸歌词（顶栏按钮 / F 进，Esc / 轻点空白退）：能网页全屏就全屏，iPhone Safari 等不给就页面内铺满；闲置隐藏控件
    └─ styles.css
 ```

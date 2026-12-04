@@ -101,13 +101,25 @@ export function createLyricView(container, { onLine } = {}) {
   function recenter() { center(true); }
   function clear() { render(null); }
   const Observer = doc.defaultView?.ResizeObserver;
-  const observer = Observer ? new Observer(recenter) : null;
+  // 折叠 / 旋转的系统过渡最后几帧不一定再触发 resize：尺寸停下 250ms 后补一次居中
+  let settle = null;
+  const SETTLE_MS = 250;
+  function onResize() {
+    recenter();
+    clearTimeout(settle);
+    settle = setTimeout(() => { settle = null; if (!destroyed) recenter(); }, SETTLE_MS);
+  }
+  const view = doc.defaultView;
+  const observer = Observer ? new Observer(onResize) : null;
   observer?.observe(container);
-  doc.defaultView?.addEventListener('resize', recenter);
+  view?.addEventListener('resize', onResize);
+  view?.visualViewport?.addEventListener('resize', onResize);
   function destroy() {
     destroyed = true;
+    clearTimeout(settle);
     observer?.disconnect();
-    doc.defaultView?.removeEventListener('resize', recenter);
+    view?.removeEventListener('resize', onResize);
+    view?.visualViewport?.removeEventListener('resize', onResize);
   }
   return { render, setTime, recenter, clear, destroy };
 }
