@@ -235,3 +235,38 @@ test('聊天里推的歌插到最前面当下一期：超出容量挤掉最后�
   service.invalidate();
   assert.equal(service.exclusions().some(m=>m.title==='又一首'),false);
 });
+
+test('口播依据变了（时段档换了）：后台车道只重写口播、歌不动；来不及重写就领取的那期不念', async (t) => {
+  let count = 0; let tier = 'day'; const resays = []; const events = [];
+  const withBasis = (id) => ({ ...ep(id), sayBasis: { prevKey: '', toneKey: tier } });
+  const service = createEpisodeBuffer({
+    build: async () => withBasis(String(++count)), emit: (e) => events.push(e),
+    planStale: (e) => e.sayBasis.toneKey !== tier,
+    resay: async (e) => { resays.push(e.id); return { say: `${tier}的新口播`, sayTts: `${tier}的新口播`, sayBasis: { prevKey: '', toneKey: tier } }; },
+  });
+  t.after(() => service.dispose());
+  service.ensure(); await settle();
+  assert.equal(service.snapshot().buffered, 2);
+  tier = 'evening';
+  const first = await service.claim('c1'); // 领取时还没重写：这期不念
+  assert.equal(first.say, '');
+  await settle();
+  assert.deepEqual(resays, ['2']); // 留在缓冲里的那期被重写
+  assert.equal(service.snapshot().next.say, 'evening的新口播');
+  assert.equal(service.snapshot().next.queue.find((item) => item.type === 'song').meta.title, '2');
+  assert.ok(events.some((e) => e.kind === 'sayRevised'));
+});
+
+test('连着切歌纠偏：drop 从第一期对不上的起往后都扔掉，然后补备', async (t) => {
+  let count = 0; const voices = [];
+  const service = createEpisodeBuffer({ build: async () => ep(String(++count)), onVoice: (v) => voices.push(v) });
+  t.after(() => service.dispose());
+  service.ensure(); await settle();
+  assert.equal(service.snapshot().buffered, 2);
+  assert.equal(service.drop((e) => e.id === '1', 'skip-drift'), 2);
+  assert.deepEqual(voices.filter((v) => v.reason === 'skip-drift').map((v) => v.id), ['1', '2']);
+  await settle();
+  assert.equal(service.snapshot().buffered, 2);
+  assert.equal(service.snapshot().next.id, '3');
+  assert.equal(service.drop(() => false), 0);
+});

@@ -59,10 +59,17 @@ export function normalizeSongs(list = []) {
 const PERSON_RE = /(爸爸|妈妈|爸|妈|老婆|老公|女朋友|男朋友|未婚妻|孩子|女儿|儿子|同事|老板|领导|朋友|室友|父母|妹妹|姐姐|哥哥|弟弟)/;
 const HABIT_RE = /(每天|每晚|常常|经常|总是|习惯|通勤|加班|早上|凌晨|深夜|周末|午休|睡前|起床|路上)/;
 
-export function classifyKind(text, songs = []) {
+// 口味：提到歌、歌手、语种、曲风、乐器的偏好。以前只认带书名号的歌，「喜欢 IU 的歌」「想听粤语老歌」全进了「事」。
+const TASTE_RE = /(喜欢|爱听|想听|常听|偏爱|不爱听|不喜欢|讨厌|听腻|听不腻).{0,12}(歌|音乐|曲子|专辑|嗓子|声音)|的歌|歌手|乐队|曲风|粤语|国语歌|日语歌|日系|韩语|韩流|英文歌|欧美|老歌|新歌|情歌|民谣|摇滚|爵士|电音|说唱|嘻哈|钢琴曲|纯音乐|轻音乐|古典乐|原声带|\bOST\b|\bR&B\b|hip.?hop|\bjazz\b|\brock\b|lo-?fi/i;
+const LIKES_RE = /(喜欢|爱听|常听|偏爱|迷|粉)/;
+
+// artists：已知的歌手（收藏里的），「喜欢赵雷」这种只有歌手名的也算口味。
+export function classifyKind(text, songs = [], { artists = [] } = {}) {
   const body = String(text ?? '');
   if (normalizeSongs(songs).length) return 'song';
   if (PERSON_RE.test(body)) return 'person';
+  if (TASTE_RE.test(body)) return 'song';
+  if (LIKES_RE.test(body) && artists.some((name) => String(name || '').trim().length >= 2 && body.includes(String(name).trim()))) return 'song';
   if (HABIT_RE.test(body)) return 'habit';
   return 'event';
 }

@@ -361,9 +361,10 @@ export function createNcmClient({
 
   // 把 {title, artist} 解析成能放的歌。allowTrial=false 时跳过只有试听的版本。
   // 没登录时，搜索结果里 fee=1（VIP）/ 4（付费专辑）的直接当试听跳过，不再去问直链。
-  async function resolve({ title, artist }, { allowTrial = false, ...options } = {}) {
-    // 公用版更严：没点名要 Live / 翻唱 / 「xx版」就不要，免得把网友上传的翻唱当原唱放
-    const askedVersion = VERSION_RE.test(title);
+  async function resolve({ title, artist }, { allowTrial = false, allowVersion, ...options } = {}) {
+    // 公用版更严：没点名要 Live / 翻唱 / 「xx版」就不要，免得把网友上传的翻唱当原唱放。
+    // 点没点名看听众原话（allowVersion）；没给才按歌名猜——大脑写的歌名里带「翻自」不算点名。
+    const askedVersion = allowVersion ?? VERSION_RE.test(title);
     let found;
     try {
       found = await search([title, artist].filter(Boolean).join(' '), options);
@@ -372,7 +373,7 @@ export function createNcmClient({
       if (alt) return alt;
       throw error;
     }
-    const hits = rankHits(found, { title, artist })
+    const hits = rankHits(found, { title, artist, allowVersion: askedVersion })
       .filter((hit) => askedVersion || !VERSION_RE.test(`${hit.title} ${hit.album || ''}`));
     const who = cookieKey(options.cookie || '');
     let trialOnly = false;

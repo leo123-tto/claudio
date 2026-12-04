@@ -327,6 +327,8 @@ export async function playlistTracks(id, { limit = 10000, ...options } = {}) {
   return normalizePlaylistTracks(data);
 }
 
+// 翻唱 / 男女声版 / 抖音版这类「不是原唱那一版」：没点名就一律不要（Live、伴奏之类只是往后排）
+export const COVER_RE = /翻自|翻唱|\bcover\b|男版|女版|男声版|女声版|抖音|加速/i;
 export const VERSION_RE = /\blive\b|现场|伴奏|instrumental|off ?vocal|karaoke|\bdj\b|remix|翻自|原唱|\bcover\b|片段|铃声|加速|降调|升调|\d\.\d+x|抖音|钢琴版|女声版|男声版|[(（【\[][^)）】\]]*版[)）】\]]/i;
 
 function baseTitle(value) {
@@ -350,10 +352,12 @@ function artistMatches(hitArtist, want) {
 // 给了歌手就只认这位歌手的版本：网易云没版权的歌（比如周杰伦）搜出来全是翻唱，宁可换一首也不拿翻唱顶替。
 // 给了歌名也只认这首：搜「枫 周杰伦」时网易云会给他的合唱 Live、挂他名字的上传，那不是这首。
 // 剩下的按歌名对上排前；Live、伴奏、DJ、各种「xx版」没点名就往后排。同分保持网易云原顺序。
-export function rankHits(hits = [], { title = '', artist = '' } = {}) {
+// allowVersion：听众这句话里点名要了某个版本。不给时按歌名猜（兼容老调用）；
+// 大脑给的候选必须由调用方按听众原话给——歌名里带「翻自」是从候选池抄来的，不是他点名要翻唱。
+export function rankHits(hits = [], { title = '', artist = '', allowVersion } = {}) {
   const wantTitle = baseTitle(title);
   const wantArtist = artistKey(artist);
-  const askedVersion = VERSION_RE.test(title);
+  const askedVersion = allowVersion ?? VERSION_RE.test(title);
   const score = (hit) => {
     const name = baseTitle(hit.title);
     let value = 0;
@@ -370,6 +374,7 @@ export function rankHits(hits = [], { title = '', artist = '' } = {}) {
   };
   return hits
     .filter((hit) => (!wantArtist || artistMatches(hit.artist, wantArtist)) && titleOk(hit))
+    .filter((hit) => askedVersion || !COVER_RE.test(`${hit.title} ${hit.album || ''}`))
     .map((hit, index) => ({ hit, index, value: score(hit) }))
     .sort((a, b) => b.value - a.value || a.index - b.index)
     .map((item) => item.hit);
@@ -380,7 +385,7 @@ export function rankHits(hits = [], { title = '', artist = '' } = {}) {
 // 网易云拿不到（搜索被限流 / 找不到这位歌手的版本 / 都灰了或只有试听）时问备用音源：
 // - 网易云认出了这首歌：保留网易云的 id、年份曲风和歌词，只把音频换成备用音源的（按歌名、歌手、时长认同一首）；
 // - 网易云连歌都没搜到：整首用备用音源的（id 带前缀）。
-export async function resolve({ title, artist }, options = {}) {
+export async function resolve({ title, artist, allowVersion }, options = {}) {
   options.signal?.throwIfAborted();
   const asked = currentAudioQuality();
   const query = [title, artist].filter(Boolean).join(' ');
@@ -394,7 +399,7 @@ export async function resolve({ title, artist }, options = {}) {
     return { title, artist, url: null, playable: false, error: e.message,
       ...(e.code === 'NCM_RATE_LIMITED' ? { rateLimited: true } : {}) };
   }
-  const ranked = rankHits(hits, { title, artist });
+  const ranked = rankHits(hits, { title, artist, allowVersion: allowVersion ?? options.allowVersion });
   if (!ranked.length) {
     const alt = await altSong({ title, artist }, asked, options);
     return alt || { title, artist, url: null, playable: false, error: '网易云上找不到这位歌手的版本' };

@@ -2,7 +2,7 @@
 // 界面（index.html / styles.css / ui.js / lyrics.js / window-mode.js）两版同一份；播放引擎两个：
 // 个人版 app.js（后台备节目、两路交叉淡入、口播、接力）、公用版 public.js（单个 <audio> 顺序放）。
 // 带 data-cap 的控件默认藏着，对应功能开着才露出来，没有的功能不会先闪一下。
-const VERSION = 46;
+const VERSION = 47;
 // 只有服务明确回 404（老的个人版服务，还没有这个接口）才按个人版全开。别的失败（隧道 502、超时、断网）
 // 不猜：停在启动画面，退避重试——猜错了会让公用版的朋友看到老板的设置和按钮。
 const PERSONAL = {
@@ -26,6 +26,8 @@ async function loadMode() {
 
 const cfg = await loadMode();
 const features = cfg.features || {};
+// 个人版的「最近听过 / 队列」是网页自己存的（side.js），不用服务端开关
+if (cfg.mode === 'personal') features.history = true;
 globalThis.claudioMode = cfg; // 播放引擎要读聊天模式的背景音量等配置
 document.body.classList.add(`mode-${cfg.mode}`);
 for (const node of document.querySelectorAll('[data-cap]')) node.classList.toggle('hidden', !features[node.dataset.cap]);
@@ -42,6 +44,11 @@ if (features.webFonts) {
   link.rel = 'stylesheet';
   link.href = 'https://fonts.googleapis.com/css2?family=Doto:wght@400;600;800&family=Space+Mono:wght@400;700&display=swap';
   document.head.append(link);
+}
+
+// 笔记本页内抽屉（两版共用）：点笔记本入口不跳页、不断歌
+if (features.notebook) {
+  import(`./notebook-drawer.js?v=${VERSION}`).then(({ initNotebookDrawer }) => initNotebookDrawer()).catch(() => {});
 }
 
 // 驾驶模式（两版共用，只管界面；三个大键转给播放引擎原来的按钮）

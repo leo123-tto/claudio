@@ -24,6 +24,10 @@ services.ncm = { ...services.ncm, lyric: async () => '', songUrl: async (songId)
 services.synthesize = async () => ({ url: '/tts/complete.mp3' });
 services.prepareLiveTts = () => ({ url: '/api/tts/stream/chat.mp3', ready: Promise.resolve() });
 services.plan = async () => { throw Error('后台不备节目'); };
+
+// 自动节目第二步（写口播）的假大脑：每次一句不一样的
+let sayN = 0;
+services.say = async () => JSON.stringify({ say: `第${++sayN}段口播。`, memoryRef: null });
 let prompt = '';
 let answer = {};
 services.stream = async (text, { onText }) => { prompt = text; const raw = JSON.stringify(answer); onText?.(raw); return raw; };

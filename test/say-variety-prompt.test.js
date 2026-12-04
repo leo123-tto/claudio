@@ -11,7 +11,7 @@ process.env.CLAUDIO_RESOURCE_ROOT = path.resolve(import.meta.dirname, '..');
 process.env.CLAUDIO_DATA_DIR = root;
 test.after(() => fs.rmSync(root, { recursive: true, force: true }));
 
-test('提示词层面：后台连着备两期，第二期不问好；当面说话不拦问好；后台节目不带结束语', async (t) => {
+test('提示词层面：后台连着备两期，第二期不问好；当面说话不拦问好；后台节目不带结束语', async () => {
   const { buildPromptBundle } = await import('../server/context.js');
   const now = new Date(2026, 10, 24, 8, 40);
   const first = buildPromptBundle({ now, recentSays: [] });
@@ -23,6 +23,4 @@ test('提示词层面：后台连着备两期，第二期不问好；当面说�
   assert.equal(chat.greet, true);
   assert.doesNotMatch(chat.prompt, /这段不是开头/);
   assert.equal(second.closing, false);
-  t.diagnostic(`angles: ${first.angle} → ${second.angle}`);
-  assert.notEqual(first.angle, second.angle);
 });

@@ -7,6 +7,7 @@ import {
   openaiEndpoint,
   openaiErrorDetail,
   readOpenAiChatSse,
+  samplingFields,
 } from './openai-chat.js';
 
 function currentLocal({ model } = {}) {
@@ -22,7 +23,7 @@ function localError(status, detail) {
   return new Error(`local llm ${status}: ${String(detail || '').slice(0, 300)}`);
 }
 
-export function buildLocalBody(prompt, { model, stream = false, thinking = false, maxTokens = 1600 } = {}) {
+export function buildLocalBody(prompt, { model, stream = false, thinking = false, maxTokens = 1600, sampling = null } = {}) {
   return {
     model,
     messages: [
@@ -34,6 +35,8 @@ export function buildLocalBody(prompt, { model, stream = false, thinking = false
     max_tokens: maxTokens,
     chat_template_kwargs: { enable_thinking: Boolean(thinking) },
     ...(stream ? { stream: true } : {}),
+    // 盒子认 temperature / frequency_penalty / presence_penalty（2026-12-04 直连实测 200）
+    ...samplingFields(sampling),
   };
 }
 
@@ -59,6 +62,8 @@ export async function callLocalRaw(prompt, {
   buildBody,
   fetchFn = fetch,
   getApiKey,
+  sampling = null,
+  maxTokens,
 } = {}) {
   parentSignal?.throwIfAborted();
   const current = currentLocal({ model });
@@ -75,7 +80,7 @@ export async function callLocalRaw(prompt, {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${apiKey}`,
       },
-      body: JSON.stringify((buildBody || buildLocalBody)(prompt, { model: current.model, thinking })),
+      body: JSON.stringify((buildBody || buildLocalBody)(prompt, { model: current.model, thinking, sampling, ...(maxTokens ? { maxTokens } : {}) })),
     });
     return await parseLocalResponse(res, signal);
   } finally {

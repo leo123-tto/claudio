@@ -23,8 +23,10 @@ const visualSource = [
   visualModule('lyrics', 'parseLrc, createLyricView, startLyricClock, LYRIC_LEAD'),
   visualModule('subtitle', 'typewriter, renderStatic'),
   visualModule('window-mode', 'startWindowMode, toggleFullscreen, onModeChange, createIdleHider'),
-  visualModule('ui', 'createCovers, createChatStrip, wireImmersive, BUBBLE_LINE, fmtTime, paintProgress, seekFraction, paintHeart, onEnter, paintQuality, qualityLabel'),
+  visualModule('ui', 'createCovers, createChatStrip, wireImmersive, BUBBLE_LINE, fmtTime, paintProgress, seekFraction, paintHeart, onEnter, paintQuality, qualityLabel, createSayCard'),
   visualModule('quality-menu', 'createQualityMenu'),
+  // 队列 / 最近听过只管界面，引擎测试里用空壳
+  'const initSide = () => ({ noteSong() {}, refresh() {} });',
   visualModule('voice-stream', 'attachVoice'),
   visualModule('handoff', 'deviceIdentity'),
   visualModule('lane-status', 'laneView, shortText'),

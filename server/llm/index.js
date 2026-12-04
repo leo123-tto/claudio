@@ -32,10 +32,12 @@ export async function callLlmStream(prompt, { onText, signal, timeout, ...option
   throw new Error(`未知模型供应商：${provider}`);
 }
 
-export async function plan(prompt, options = {}) {
+// pickOnly：自动节目第一步只选歌，say 留空也算数（口播另外写）
+export async function plan(prompt, { pickOnly = false, ...options } = {}) {
   const raw = await callLlmRaw(prompt, options);
   options.signal?.throwIfAborted();
   const obj = extractJson(raw);
+  if (pickOnly && obj && typeof obj.say !== 'string') obj.say = '';
   if (!obj || typeof obj.say !== 'string') {
     throw new Error(`无法从模型输出解析节目 JSON：${String(raw).slice(0, 200)}`);
   }

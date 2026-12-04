@@ -32,6 +32,10 @@ services.synthesize = async () => ({ url: '/tts/complete.mp3' });
 const plan = (overrides = {}) => ({ say: '坐一会儿。先听甲乐队的《候选甲》。', intent: 'recommend', play: [{ title: '候选甲', artist: '甲乐队', discoveryType: 'adjacent', score: 90 }, { title: '候选乙', artist: '乙乐队', discoveryType: 'explore', lane: 'fresh', score: 80 }], ...overrides });
 services.plan = async () => { throw Error('说话频率的指令不该打大脑'); };
 
+// 自动节目第二步（写口播）的假大脑：每次一句不一样的
+let sayN = 0;
+services.say = async () => JSON.stringify({ say: `第${++sayN}段口播。`, memoryRef: null });
+
 async function request(url, body, method = body === undefined ? 'GET' : 'POST') {
   const parsed = new URL(url, 'http://fake.local');
   const route = runtime.app._router.stack.find((layer) => layer.route?.path === parsed.pathname && layer.route.methods[method.toLowerCase()]);

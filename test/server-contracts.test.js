@@ -35,6 +35,10 @@ services.cache={has:()=>false,pin:()=>{},ensure:async()=>{throw Error('不下载
 services.ncm={...services.ncm,lyric:async()=>'',songUrl:async id=>({url:`https://m.126.net/fresh-${id}`}),resolve:async song=>({...song,id:String(++id),url:`https://m.126.net/${id}`,playable:true})};
 services.synthesize=async()=>({url:'/tts/complete.mp3'});
 services.plan=async()=>plan();
+
+// 自动节目第二步（写口播）的假大脑：每次一句不一样的
+let sayN = 0;
+services.say = async () => JSON.stringify({ say: `第${++sayN}段口播。`, memoryRef: null });
 services.stream=async(_prompt,{onText})=>{const text=JSON.stringify(plan());onText?.(text);return text;};
 services.prepareLiveTts=()=>({url:'/api/tts/stream/fake.mp3',ready:Promise.resolve()});
 async function request(url,body,method=body===undefined?'GET':'POST') {
@@ -304,5 +308,63 @@ test('重启后重建隧道发现语音档未加载，新准备的节目自动�
   } finally {
     process.env.CLAUDIO_SKIP_PREFETCH='1';services.probeTtsLane=oldProbe;services.synthesize=oldSynthesize;
     tunnelChild?.kill();
+  }
+});
+
+test('自动节目分两步：先只选歌，歌定了再拿歌曲卡写口播；写出套话重写一次；口播记下依据', async()=>{
+  const old={plan:services.plan,say:services.say,resolve:services.ncm.resolve};
+  const picks=[];const sayCalls=[];
+  services.plan=async(prompt,options)=>{picks.push({prompt,options});return plan({say:''});};
+  services.ncm.resolve=async song=>({...song,id:String(++id),url:`https://m.126.net/${id}`,playable:true,album:'某张专辑',year:2017,genre:'流行-粤语流行'});
+  services.say=async(prompt,options)=>{sayCalls.push({prompt,options});
+    return JSON.stringify({say:sayCalls.length===1?'这首不抢注意力，慢慢听。':'甲乐队这首《候选甲》，2017 年的粤语歌，嗓子收着唱。',memoryRef:null});};
+  try {
+    episodeBuffer.invalidate();await settle();
+    process.env.CLAUDIO_SKIP_PREFETCH='0';episodeBuffer.ensure();
+    for(let i=0;i<20&&!episodeBuffer.snapshot().next;i++)await settle();
+    const ep=episodeBuffer.snapshot().next;
+    assert.ok(ep);
+    assert.match(picks[0].prompt,/## 这一步只选歌/);
+    assert.equal(picks[0].options.pickOnly,true);
+    assert.equal(sayCalls.length,2,'第一版用了套话，重写一次');
+    assert.match(sayCalls[0].prompt,/## 这一首（马上要放的）\n《候选甲》— 甲乐队\n专辑：《某张专辑》\n发行：2017 年/);
+    assert.match(sayCalls[1].prompt,/上一版的问题：用了「不抢注意力」/);
+    assert.equal(sayCalls[0].options.sampling.temperature,0.9);
+    assert.equal(ep.say,'甲乐队这首《候选甲》，2017 年的粤语歌，嗓子收着唱。');
+    assert.ok(ep.sayBasis?.toneKey);
+    assert.equal(ep.queue.find(item=>item.type==='song').meta.album,'某张专辑');
+  } finally {
+    process.env.CLAUDIO_SKIP_PREFETCH='1';Object.assign(services,{plan:old.plan,say:old.say});services.ncm.resolve=old.resolve;
+    episodeBuffer.invalidate();await settle();
+  }
+});
+
+test('点歌还是一步：不叫写口播的第二步', async()=>{
+  const oldSay=services.say;let called=0;
+  services.say=async()=>{called++;return '{}';};
+  try {
+    const res=await request('/api/chat',{input:'来首歌',requestId:'two-step-chat'});
+    assert.equal(res.status,200);
+    assert.equal(called,0);
+  } finally { services.say=oldSay; }
+});
+
+test('开驾驶模式把备好的口播改短后，领取时不算「依据过时」：改短的那句照念', async()=>{
+  const old={plan:services.plan,say:services.say};
+  services.plan=async()=>plan({say:''});
+  services.say=async()=>JSON.stringify({say:'甲乐队这首《候选甲》，嗓子收着唱。后面还有半句话。',memoryRef:null});
+  try {
+    episodeBuffer.invalidate();await settle();
+    process.env.CLAUDIO_SKIP_PREFETCH='0';episodeBuffer.ensure();
+    for(let i=0;i<20&&episodeBuffer.snapshot().buffered<1;i++)await settle();
+    assert.ok(episodeBuffer.snapshot().next?.sayBasis);
+    await request('/api/drive',{on:true});
+    const claimed=await request('/api/next?claimId=drive-basis');
+    assert.equal(claimed.status,200);
+    assert.equal(claimed.body.episode.say,'甲乐队这首《候选甲》，嗓子收着唱。');
+  } finally {
+    await request('/api/drive',{on:false});
+    process.env.CLAUDIO_SKIP_PREFETCH='1';Object.assign(services,old);
+    episodeBuffer.invalidate();await settle();
   }
 });

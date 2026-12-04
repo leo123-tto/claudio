@@ -111,3 +111,13 @@ test('本地模型失败以 local llm 开头并带状态码，缺 key 直接报�
     },
   );
 });
+
+test('写口播那一步带采样参数，选歌那一步不带（盒子 2026-12-04 实测认这三个）', () => {
+  const plain = buildLocalBody('p', { model: 'm' });
+  assert.equal('temperature' in plain, false);
+  const sampled = buildLocalBody('p', { model: 'm', sampling: { temperature: 0.9, frequency_penalty: 0.3, presence_penalty: 0.3, top_k: 5 } });
+  assert.equal(sampled.temperature, 0.9);
+  assert.equal(sampled.frequency_penalty, 0.3);
+  assert.equal(sampled.presence_penalty, 0.3);
+  assert.equal('top_k' in sampled, false);
+});

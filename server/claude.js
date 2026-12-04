@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import os from 'node:os';
 import { config } from './config.js';
 import { getSecret } from './secrets.js';
-import { createTimeoutSignal, openaiEndpoint, readOpenAiChatSse } from './llm/openai-chat.js';
+import { createTimeoutSignal, openaiEndpoint, readOpenAiChatSse, samplingFields } from './llm/openai-chat.js';
 
 function deepseekEndpoint(pathname) {
   return openaiEndpoint(config.llm.deepseek.baseUrl, pathname);
@@ -24,7 +24,7 @@ async function parseDeepSeekResponse(res, signal) {
   return content;
 }
 
-export function buildDeepSeekBody(prompt, { model, stream = false } = {}) {
+export function buildDeepSeekBody(prompt, { model, stream = false, sampling = null } = {}) {
   return {
     model,
     messages: [
@@ -36,6 +36,7 @@ export function buildDeepSeekBody(prompt, { model, stream = false } = {}) {
     temperature: config.llm.deepseek.temperature,
     thinking: { type: config.llm.deepseek.thinking },
     ...(stream ? { stream: true } : {}),
+    ...samplingFields(sampling),
   };
 }
 
@@ -45,6 +46,7 @@ export async function callDeepSeekRaw(prompt, {
   model = config.llm.deepseek.model,
   fetchFn = fetch,
   getApiKey = () => getSecret('deepseekApiKey'),
+  sampling = null,
 } = {}) {
   parentSignal?.throwIfAborted();
   const apiKey = getApiKey();
@@ -62,7 +64,7 @@ export async function callDeepSeekRaw(prompt, {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${apiKey}`,
       },
-      body: JSON.stringify(buildDeepSeekBody(prompt, { model })),
+      body: JSON.stringify(buildDeepSeekBody(prompt, { model, sampling })),
     });
     return await parseDeepSeekResponse(res, signal);
   } finally {

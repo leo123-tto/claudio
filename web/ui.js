@@ -181,3 +181,18 @@ export function paintQuality(chip, q) {
   chip.classList.toggle('hidden', !text);
   chip.classList.toggle('lossless', lossless);
 }
+
+// 本首口播小卡（两版共用）：口播念完不消失，放歌时留在歌词上方；点一下收成一行
+export function createSayCard() {
+  const card = document.getElementById('sayCard');
+  const text = document.getElementById('sayCardText');
+  card.addEventListener('click', () => {
+    const folded = card.classList.toggle('folded');
+    card.setAttribute('aria-expanded', String(!folded));
+  });
+  return (value) => {
+    const clean = String(value || '').trim();
+    text.textContent = clean;
+    card.classList.toggle('hidden', !clean);
+  };
+}

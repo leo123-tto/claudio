@@ -1,0 +1,115 @@
+// 个人版的「队列 / 最近听过」：宽屏是右侧常驻栏，窄屏是顶栏历史键打开的面板，两处同一份渲染。
+// 最近听过只存在这台设备（localStorage）；队列取自播放引擎已经排好的歌。
+import { paintHeart } from './ui.js';
+
+const KEY = 'claudio-recent';
+const LIMIT = 50;
+const TABS = [['queue', '队列'], ['recent', '最近听过']];
+
+const read = () => { try { const list = JSON.parse(localStorage.getItem(KEY) || '[]'); return Array.isArray(list) ? list : []; } catch { return []; } };
+const write = (list) => { try { localStorage.setItem(KEY, JSON.stringify(list)); } catch { /* 存不下就只在这次打开里有 */ } };
+const sized = (url) => (url && /music\.126\.net/.test(url) ? `${url.replace(/\?.*$/, '')}?param=96y96` : url || '');
+
+export function initSide({ upcoming, replay, isFav, toggleFav, mascot = '/mascot.png' }) {
+  const side = document.getElementById('side');
+  const sheetList = document.getElementById('historyList');
+  const sheetEmpty = document.getElementById('historyEmpty');
+  const sheetBtn = document.getElementById('historyBtn');
+  const sheetBackdrop = document.getElementById('historyBackdrop');
+  let tab = 'queue';
+
+  function noteSong(meta) {
+    if (!meta?.title) return;
+    const id = String(meta.id ?? '');
+    const song = { id, title: meta.title, artist: meta.artist || '', cover: meta.cover || '', at: Date.now() };
+    const rest = read().filter((s) => (id ? s.id !== id : !(s.title === song.title && s.artist === song.artist)));
+    write([song, ...rest].slice(0, LIMIT));
+    refresh();
+  }
+
+  function row(song, { playable, heart }) {
+    const li = document.createElement('li');
+    const img = document.createElement('img');
+    img.alt = ''; img.loading = 'lazy';
+    img.src = sized(song.cover) || mascot;
+    img.onerror = () => { img.onerror = null; img.src = mascot; };
+    const text = document.createElement(playable ? 'button' : 'div');
+    text.className = 'history-play';
+    if (playable) { text.type = 'button'; text.addEventListener('click', () => replay(song)); }
+    const title = document.createElement('span');
+    title.textContent = song.title;
+    const artist = document.createElement('span');
+    artist.className = 'dim';
+    artist.textContent = song.artist;
+    text.append(title, artist);
+    li.append(img, text);
+    if (heart) {
+      const fav = document.createElement('button');
+      fav.type = 'button';
+      fav.className = 'icon-btn heart';
+      fav.setAttribute('aria-label', '红心');
+      fav.innerHTML = '<svg class="ico"><use href="#i-heart"/></svg>';
+      paintHeart(fav, isFav(song));
+      fav.addEventListener('click', () => { toggleFav(song); paintHeart(fav, isFav(song)); });
+      li.append(fav);
+    }
+    return li;
+  }
+
+  function fill(list, empty, which) {
+    const songs = which === 'queue' ? upcoming() : read();
+    list.replaceChildren(...songs.map((song) => row(song, { playable: which === 'recent', heart: true })));
+    empty.textContent = which === 'queue' ? '后面还没排歌' : '还没听过歌';
+    empty.classList.toggle('hidden', songs.length > 0);
+  }
+
+  function makeTabs(onPick) {
+    const bar = document.createElement('div');
+    bar.className = 'seg side-tabs';
+    bar.setAttribute('role', 'radiogroup');
+    for (const [key, label] of TABS) {
+      const btn = document.createElement('button');
+      btn.type = 'button'; btn.dataset.value = key; btn.textContent = label;
+      btn.setAttribute('role', 'radio');
+      btn.addEventListener('click', () => { tab = key; onPick(); refresh(); });
+      bar.append(btn);
+    }
+    return bar;
+  }
+  const paintTabs = (bar) => bar.querySelectorAll('button').forEach((b) => b.setAttribute('aria-checked', String(b.dataset.value === tab)));
+
+  // 右侧常驻栏
+  const sideTabs = makeTabs(() => {});
+  const sideList = document.createElement('ol');
+  sideList.className = 'history side-list';
+  const sideEmpty = document.createElement('p');
+  sideEmpty.className = 'dim side-empty';
+  side?.append(sideTabs, sideList, sideEmpty);
+
+  // 窄屏面板：加一排同样的页签
+  const sheetTabs = makeTabs(() => {});
+  sheetTabs.classList.add('sheet-tabs');
+  sheetList?.before(sheetTabs);
+  const sheetTitle = sheetBackdrop?.querySelector('.sheet-head h2');
+  if (sheetTitle) sheetTitle.textContent = '播放列表';
+
+  function refresh() {
+    paintTabs(sideTabs); paintTabs(sheetTabs);
+    if (side && side.offsetParent) fill(sideList, sideEmpty, tab);
+    if (sheetBackdrop && !sheetBackdrop.classList.contains('hidden')) fill(sheetList, sheetEmpty, tab);
+  }
+
+  // 面板开关（公用版自己的引擎处理，这里只管个人版）
+  const closeSheet = () => sheetBackdrop.classList.add('hidden');
+  sheetBtn?.addEventListener('click', () => { sheetBackdrop.classList.remove('hidden'); refresh(); });
+  sheetBackdrop?.addEventListener('click', (event) => {
+    if (event.target === sheetBackdrop || event.target.closest('[data-close]')) closeSheet();
+  });
+  document.addEventListener('keydown', (event) => { if (event.key === 'Escape' && !sheetBackdrop.classList.contains('hidden')) closeSheet(); });
+
+  window.addEventListener('claudio:now', refresh);
+  setInterval(refresh, 4000);
+  window.matchMedia('(min-width: 1440px)').addEventListener?.('change', () => { closeSheet(); refresh(); });
+  refresh();
+  return { noteSong, refresh };
+}

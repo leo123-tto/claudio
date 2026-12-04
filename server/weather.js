@@ -21,6 +21,16 @@ const CODE_ZH = {
   '392': '局部雷阵雪', '395': '雷阵雪',
 };
 
+// 代码表里没有的（实测有「Smoky haze」）按英文关键词翻；还认不出就不写，免得英文进口播
+const WORDS_ZH = [[/smok/i, '烟霾'], [/haze/i, '霾'], [/dust|sand/i, '浮尘'], [/fog/i, '雾'], [/mist/i, '薄雾'],
+  [/thunder/i, '雷阵雨'], [/snow|sleet/i, '雪'], [/drizzle/i, '毛毛雨'], [/rain|shower/i, '雨'],
+  [/overcast/i, '阴'], [/cloud/i, '多云'], [/sunny|clear/i, '晴']];
+export function describeZh(text) {
+  const value = String(text || '').trim();
+  if (!value || /[\u4e00-\u9fff]/.test(value)) return value;
+  return WORDS_ZH.find(([re]) => re.test(value))?.[1] || '';
+}
+
 // 拉一次并刷新缓存；返回最新（或失败时的旧）缓存
 export async function refresh() {
   try {
@@ -34,7 +44,7 @@ export async function refresh() {
     const area = j.nearest_area?.[0];
     // 配了城市就用配的名字：wttr.in 回的是测站名（大城市常回成某个测站名）
     const cityName = city || area?.areaName?.[0]?.value || '';
-    const desc = CODE_ZH[c.weatherCode] || c.weatherDesc?.[0]?.value?.trim() || '';
+    const desc = CODE_ZH[c.weatherCode] || describeZh(c.weatherDesc?.[0]?.value);
     const tempC = c.temp_C, feels = c.FeelsLikeC, humidity = c.humidity;
     const summary = `${cityName ? cityName + '，' : ''}${desc} ${tempC}°C（体感 ${feels}°C）湿度 ${humidity}%`;
     cache = { cityName, tempC, feels, humidity, desc, summary, ts: Date.now() };

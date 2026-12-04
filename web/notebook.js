@@ -211,4 +211,9 @@ async function main() {
   }
 }
 
+// 抽屉里再次打开时重新读一遍
+export async function refresh() {
+  try { await reload(); } catch (error) { say(error.message === 'Failed to fetch' ? '连不上电台服务' : error.message); }
+}
+
 main();

@@ -1023,8 +1023,12 @@ test('后台报幕：不再扣次数；批里后面的歌换成大脑写的；�
     if (brainOut === 'throw') throw new Error('boom');
     return { say: '这首很适合现在。', sayTagged: `<soft>${input.intro.title}，这首很适合现在。</soft>` };
   };
+  // 钉在北京时间下午（白天档放行 <soft>）：以前跟着真钟点走，清晨档（5–9 点）不放行 <soft>，那几个小时这条必挂
+  const day = new Date(); day.setUTCHours(6, 0, 0, 0);
+  const offset = day.getTime() - Date.now();
   const t = await startApp({
     fetchFn, ttsUrl: 'http://127.0.0.1:8099', brain: () => ({ say: '', intent: 'chat', play: [], memoryCandidates: [] }), askIdle,
+    now: () => Date.now() + offset,
   });
   const batch = async (cookie, body = {}) => (await t.req('/api/chat', { method: 'POST', body: { text: '', ...body }, cookie })).data;
   const voiceOf = async (cookie, song) => {

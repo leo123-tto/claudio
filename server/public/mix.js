@@ -64,7 +64,7 @@ export function createMixer({ ncm, brain, members, qualityFor, log = () => {}, n
       for (const cand of reply.play || []) {
         let song;
         try {
-          song = await ncm.resolve(cand, { cookie, memberId, level, allowTrial: false });
+          song = await ncm.resolve(cand, { cookie, memberId, level, allowTrial: false, allowVersion: false });
         } catch { break; }
         if (song.playable && !liked.has(songKey(song))) {
           found.push({ id: song.id, title: song.title, artist: song.artist, duration: song.duration || 0, cover: song.cover || '' });

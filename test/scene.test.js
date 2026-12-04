@@ -88,6 +88,6 @@ test('工作日上班时段的自动节目，桥接和发现位也服从场景�
   const none = { declared: () => null };
   const at = (now) => buildPromptBundle({ now, scene: currentScene(now, none) }).prompt;
   assert.match(at(mon(10)), /此刻是工作模式：桥接和发现位都必须符合/);
-  assert.match(at(mon(10)), /## 此刻场景（选歌和口播长度按这个来）\n工作日（周一）上午 · 工作模式/);
+  assert.match(at(mon(10)), /## 此刻场景\n工作日（周一）上午 · 工作模式/);
   assert.doesNotMatch(at(sat(21)), /桥接和发现位都必须符合/);
 });

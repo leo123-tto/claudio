@@ -10,8 +10,9 @@ import { listenForAnswer, withoutAsk, REC_ASK_TAIL, REC_STASHED_LINE } from './r
 import { envelopeValue, equalPower, crossfadeDuration, mediaDeadline, waitForPlaying, waitForCanPlay } from './transitions.js';
 import { parseLrc, createLyricView, startLyricClock, LYRIC_LEAD } from './lyrics.js';
 import { typewriter, renderStatic } from './subtitle.js';
-import { createCovers, createChatStrip, wireImmersive, BUBBLE_LINE, fmtTime, paintProgress, seekFraction, paintHeart, onEnter } from './ui.js';
+import { createCovers, createChatStrip, wireImmersive, BUBBLE_LINE, fmtTime, paintProgress, seekFraction, paintHeart, onEnter, createSayCard } from './ui.js';
 import { createQualityMenu } from './quality-menu.js';
+import { initSide } from './side.js';
 
 // Claudio · 点阵电台播放器
 // 两路音乐与独立口播混音；声音编排不依赖窗口绘制。
@@ -604,6 +605,7 @@ function unlockMediaElements() {
     try { Promise.resolve(track.play()).then(done, done); } catch { done(); }
   }
 }
+document.body.classList.toggle('ios', IS_IOS);
 if (IS_IOS) {
   for (const type of ['touchend', 'click']) document.addEventListener(type, unlockMediaElements, { capture: true, passive: true });
 }
@@ -1255,12 +1257,14 @@ function onItemStart(item, i) {
     if (item.meta?.friendRec && !item.friendPlayed) { item.friendPlayed = true; friendAction('played', item.meta.friendRec); }
     startSongSession(item);
     showSong(item, i);
+    side.noteSong(item.meta);
   } else {
     clearStageView();
     setNowPlaying('CLAUDIO');
     setState('正在念口播');
     highlightLine(i);
     logChat('claudio', item.text);
+    paintSayCard(item.text);
     // 当前口播逐字流式出（配合念稿节奏）；renderStream 已渲染该 bubble，这里清空重打
     const box = el.stream.querySelector(`.line[data-idx="${i}"] .bubble`);
     if (box && item.text) {
@@ -2511,16 +2515,23 @@ function dislikeCurrent() {
 function favoriteCurrent({ toggle = false } = {}) {
   const item = currentSongItem();
   if (!item || item.type !== 'song') return false;
-  const k = songKey(item.meta);
+  const on = favoriteMeta(item.meta, { toggle });
+  paintHeart(el.favBtn, on, { pulse: true }); // 收藏瞬间心跳
+  return true;
+}
+// 收藏 / 取消收藏一首（当前这首，或队列、最近听过里的）；返回现在是不是收藏着
+function favoriteMeta(meta, { toggle = false } = {}) {
+  const k = songKey(meta);
   if (toggle && favs.has(k)) favs.delete(k); else favs.add(k);
-  paintHeart(el.favBtn, favs.has(k), { pulse: true }); // 收藏瞬间心跳
   localStorage.setItem('claudio-favs', JSON.stringify([...favs]));
   fetch('/api/fav', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ title: item.meta.title, artist: item.meta.artist, discoveryType: item.meta.discoveryType,
-      ...(!favs.has(k) ? { remove: true } : item.meta.friendRec ? { friendRec: item.meta.friendRec } : {}) }),
+    body: JSON.stringify({ title: meta.title, artist: meta.artist, discoveryType: meta.discoveryType,
+      ...(!favs.has(k) ? { remove: true } : meta.friendRec ? { friendRec: meta.friendRec } : {}) }),
   }).catch(() => {});
-  return true;
+  const current = currentSongItem();
+  if (current && songKey(current.meta) === k) { el.favBtn.classList.toggle('fav-on', favs.has(k)); paintHeart(el.favBtn, favs.has(k)); }
+  return favs.has(k);
 }
 
 function setMasterVolume(percent) {
@@ -3379,5 +3390,33 @@ window.addEventListener('pagehide', () => {
   clearStageView(); lyricClock.stop();
   immersive.dispose().catch(() => {});
 }, { once: true });
+
+const paintSayCard = createSayCard();
+
+// ── 队列 / 最近听过（side.js）：后面排好的歌；点最近听过的一首重放 ──
+function upcomingSongs() {
+  const rest = queue.slice(Math.max(idx, -1) + 1);
+  const next = pendingEpisode?.episode?.queue || [];
+  return [...rest, ...next].filter((q) => q.type === 'song' && q.meta?.title).map((q) => q.meta);
+}
+async function replaySong(song) {
+  if (!song?.id) return;
+  initAudio();
+  try {
+    const res = await fetch(`/api/song-url?id=${encodeURIComponent(song.id)}`);
+    const data = await res.json();
+    if (!data?.url) throw new Error('拿不到');
+    const meta = { id: song.id, title: song.title, artist: song.artist, cover: song.cover, ...(data.quality ? { quality: data.quality } : {}) };
+    if (!resumeFromHandoff({ song: { url: data.url, meta }, queue: [], position: 0 })) throw new Error('放不了');
+  } catch {
+    setState('这首现在放不了');
+  }
+}
+const side = initSide({
+  upcoming: upcomingSongs,
+  replay: replaySong,
+  isFav: (song) => favs.has(songKey(song)),
+  toggleFav: (song) => favoriteMeta(song, { toggle: true }),
+});
 
 connectWS();

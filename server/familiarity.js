@@ -124,12 +124,13 @@ export function currentRelation({ events = readEvents(), notes = 0, file = defau
 }
 
 // 注入 prompt 的一段。只说「怎么说话」，一个数字都不给。
-export function relationText(state) {
+// length=false：口播长短另有一处说了算（个人版的输出契约 / 口播指令卡），这里不再给字数，免得两处打架。公用版照旧带。
+export function relationText(state, { length = true } = {}) {
   const stage = stageByKey(state?.stage);
   return [
     `你们现在的关系：${stage.label}。`,
     stage.prompt,
-    `这次口播大概 ${stage.say.min}–${stage.say.max} 字，按场景可短不可长。`,
+    length ? `这次口播大概 ${stage.say.min}–${stage.say.max} 字，按场景可短不可长。` : '',
     '这些话不用挂在嘴边，也不要提「你今天还没来」。',
-  ].join('\n');
+  ].filter(Boolean).join('\n');
 }

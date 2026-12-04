@@ -62,3 +62,11 @@ test('合集精选的发行时间不能充当原曲年份，正常专辑仍可�
   }
   assert.equal(parseSongFacts({ songs: [{ publishTime: 2004, al: { name: '七里香', type: '专辑' } }] }).year, 2004);
 });
+
+test('天气描述：代码表外的英文按关键词翻（实测有 Smoky haze），认不出就不写', async () => {
+  const { describeZh } = await import('../server/weather.js');
+  assert.equal(describeZh('Smoky haze'), '烟霾');
+  assert.equal(describeZh('Patchy light drizzle'), '毛毛雨');
+  assert.equal(describeZh('Something odd'), '');
+  assert.equal(describeZh('晴'), '晴');
+});

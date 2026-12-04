@@ -15,6 +15,9 @@ export function createEpisodeBuffer({
   setTimer = setTimeout, clearTimer = clearTimeout,
   // 口播每一期的结果（ready / failed / skipped + 原因），给日志用：以前失败是悄悄的
   onVoice = () => {},
+  // 口播写的时候依据的「上一首」或时段档变了（插了一期、跨了时段）：planStale 判断，resay 在后台车道重写口播。
+  // resay 回 { say, sayTts }，回空就这期不念。
+  planStale = () => false, resay = null,
 } = {}) {
   capacity = Math.max(1, Number(capacity) || 2);
   const buffer = [];
@@ -59,8 +62,10 @@ export function createEpisodeBuffer({
   // 领取时定这一期开不开口，只定一次（同一个领取编号重复领取要拿到同样的结果）。
   // 不开口：停掉这期的语音（连在合成的也停，免得 voiceReady 又把口播塞回去），交出去的是去掉口播的副本；
   // 备好的原件的 say 不动（对话记录、避重复靠它），只标 muted。
-  function deliver(ep) {
+  function deliver(ep, prev) {
     stale(ep);
+    // 口播依据已经不对了（重写还没轮到）：宁可这期不念，也不念错时段、错接上一首
+    if (ep.say && !ep.muted && planStale(ep, prev)) { ep.sayBasis = null; skipVoice(ep, 'stale-plan'); ep.say = ''; ep.sayTts = ''; }
     if (ep.muted === undefined) ep.muted = Boolean(ep.say) && !speaks(ep);
     if (!ep.muted) { void voice(ep); return ep; }
     skipVoice(ep, 'muted');
@@ -120,6 +125,35 @@ export function createEpisodeBuffer({
     for (const ep of held()) if (ep !== current) void voice(ep);
   }
   function notifyChange() { changed(held()); }
+  const lastSong = (ep) => songItems(ep).at(-1)?.meta || null;
+  // 这一期前面会放的那首：缓冲里的前一期；排第一的就看最后领走的那期，再没有就看正在放的。
+  function prevOf(ep) {
+    const index = buffer.indexOf(ep);
+    if (index > 0) return lastSong(buffer[index - 1]);
+    const claimed = [...claims.values()].filter((c) => !c.invalid && c.episode !== ep).map((c) => c.episode);
+    return lastSong(claimed.at(-1)) || lastSong(current);
+  }
+  function needsResay() {
+    if (!resay) return null;
+    return buffer.find((ep) => ep.say && !ep.muted && ep.sayBasis && planStale(ep, prevOf(ep))) || null;
+  }
+  // 连着切歌纠偏：缓冲里从第一期对不上的起往后都扔掉（后面那期的「上一首」也跟着不对了），重备。
+  // 不动 epoch：不打断正在说的话，也不一口气重备一串（网易云搜索有上限）。
+  // 正在备的那期（还没带纠偏）也停掉重来，哪怕缓冲里没有要扔的。
+  function drop(match, reason = 'dropped') {
+    if (active?.kind === 'background') active.controller.abort(new Error('缓冲已作废'));
+    const index = buffer.findIndex((ep) => match(ep));
+    if (index < 0) { schedulePump(); return 0; }
+    const removed = buffer.splice(index);
+    for (const ep of removed) {
+      episodes.delete(ep.id);
+      voiceJobs.get(ep.id)?.abort();
+      onVoice({ id: ep.id, status: 'dropped', reason });
+    }
+    notifyChange();
+    schedulePump();
+    return removed.length;
+  }
   function retry() {
     if (retryTimer || !hasClients() || disposed) return;
     const delay = Math.min(120000, 30000 * (2 ** Math.max(0, failures - 1)));
@@ -148,6 +182,32 @@ export function createEpisodeBuffer({
     }
     // 没人在听（没有网页连着）就不备节目；有网页连上时 ensure 会重新开始。
     if (running && listening()) purgeStale();
+    const stalePlan = running && listening() && enabled() ? needsResay() : null;
+    if (stalePlan) {
+      const task = { controller: new AbortController(), epoch, kind: 'background' };
+      active = task;
+      const ep = stalePlan;
+      Promise.resolve().then(() => resay(ep, { signal: task.controller.signal, prev: prevOf(ep) })).then((next) => {
+        if (active !== task || task.controller.signal.aborted || !valid(ep) || !buffer.includes(ep)) return;
+        voiceJobs.get(ep.id)?.abort();
+        voiceJobs.delete(ep.id);
+        ep.queue = ep.queue.filter((item) => item.type !== 'tts');
+        if (!next?.say) { ep.sayBasis = null; skipVoice(ep, 'stale-plan'); ep.say = ''; ep.sayTts = ''; return; }
+        Object.assign(ep, { say: next.say, sayTts: next.sayTts || next.say, sayBasis: next.sayBasis || null, sayWrittenAt: now() });
+        ep.voice = { status: 'pending' };
+        ep.voiceFailures = 0;
+        emit({ kind: 'sayRevised', episodeId: ep.id, say: ep.say, voice: ep.voice.status });
+        notifyChange();
+        void voice(ep);
+      }).catch(() => {
+        if (active === task && !task.controller.signal.aborted && valid(ep)) { ep.sayBasis = null; skipVoice(ep, 'stale-plan'); ep.say = ''; ep.sayTts = ''; }
+      }).finally(() => {
+        if (active !== task) return;
+        active = null;
+        schedulePump();
+      });
+      return;
+    }
     if (!running || !enabled() || !listening() || buffer.length >= capacity || retryTimer) return;
     const task = { controller: new AbortController(), epoch, kind: 'background' };
     active = task;
@@ -253,6 +313,7 @@ export function createEpisodeBuffer({
       return deliver(prior.episode);
     }
     purgeStale();
+    const prev = buffer[0] ? prevOf(buffer[0]) : null;
     const ep = buffer.shift();
     if (!ep) {
       const error = lastError;
@@ -270,7 +331,7 @@ export function createEpisodeBuffer({
     notifyChange();
     ensure();
     await entry.ready;
-    return deliver(ep);
+    return deliver(ep, prev);
   }
   function release(claimId) {
     const entry = claims.get(claimId);
@@ -310,7 +371,9 @@ export function createEpisodeBuffer({
     return { ...ep.voice, ...(item ? { url: item.url, text: ep.say } : {}) };
   }
   return {
-    ensure, idle, claim, release, start, invalidate, reviseSays, runForeground, retryVoices, exclusions, held,
+    ensure, idle, claim, release, start, invalidate, reviseSays, runForeground, retryVoices, exclusions, held, drop,
+    // 下一期前面会放的那首（写口播时当「上一首」）
+    tailSong() { return lastSong(buffer.at(-1)) || prevOf(null); },
     // 聊天模式里 Vera 推的歌：插到最前面当下一期（当前这首放完再接）。口播已经在聊天里念过，这期不再念。
     // 超出容量就把最后一期挤掉。
     enqueueNext(ep) {

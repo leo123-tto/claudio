@@ -5,6 +5,7 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { BrainBusyError, publicTone, relationStage } from './brain.js';
 import { NcmBusyError, toHttps } from './ncm-public.js';
+import { VERSION_RE } from '../ncm.js';
 import { HubError } from './hub-client.js';
 import { createMediaProxy } from './media.js';
 import { createMixer, shuffle, songKey } from './mix.js';
@@ -405,14 +406,14 @@ export function createPublicApp({
   const hearted = (mem, id) => (mem.hearts || []).includes(id) || (mem.taste?.likeIds || []).includes(id);
   const withLiked = (mem, songs) => songs.map((song) => ({ ...song, liked: hearted(mem, song.id) }));
 
-  async function pickSongs(candidates, { cookie, memberId, bound, level }) {
+  async function pickSongs(candidates, { cookie, memberId, bound, level, allowVersion = false }) {
     const songs = [];
     let trials = 0;
     for (const cand of candidates) {
       if (songs.length >= 2) break;
       let song;
       try {
-        song = await ncm.resolve(cand, { cookie, memberId, level, allowTrial: false });
+        song = await ncm.resolve(cand, { cookie, memberId, level, allowTrial: false, allowVersion });
       } catch (error) {
         // 限速 / 限流时已经找到的先放，一首都没有才报忙
         if (error instanceof NcmBusyError && songs.length) break;
@@ -623,7 +624,7 @@ export function createPublicApp({
         reply = { say: '', intent: 'recommend', play: await fallbackCandidates(text, { ...memory, cookie, memberId: m.id }), memoryCandidates: [] };
       }
       let picked = { songs: [], notice: '' };
-      if (reply.intent === 'recommend') picked = await pickSongs(reply.play, { cookie, memberId: m.id, bound: true, level: qualityFor(memory, cookie, asked) });
+      if (reply.intent === 'recommend') picked = await pickSongs(reply.play, { cookie, memberId: m.id, bound: true, level: qualityFor(memory, cookie, asked), allowVersion: VERSION_RE.test(text || '') });
       // 推荐了但一首都放不了，就别让 DJ 说「来了」，只给提示
       const nothing = reply.intent === 'recommend' && !picked.songs.length;
       const fullSay = nothing ? '' : (degraded ? 'DJ 这会儿有点忙，先按你说的直接找了两首。' : reply.say);

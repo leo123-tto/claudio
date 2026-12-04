@@ -20,7 +20,10 @@ import { createFillerService, fillerCandidates } from './filler.js';
 import { currentScene, sceneStore } from './scene.js';
 import { handoffStore } from './handoff.js';
 import { route } from './router.js';
-import { buildPromptBundle } from './context.js';
+import { buildPromptBundle, buildSayBundle } from './context.js';
+import { sayProblem } from './say-plan.js';
+import { dominantLanguage, driftText, sameDirection, skipDrift } from './skip-drift.js';
+import { factStore } from './song-meta.js';
 import {
   plan as llmPlan,
   callLlmStream,
@@ -30,6 +33,7 @@ import {
   extractClosedPlayItems,
   extractJson,
   normalizeResult,
+  callLlmRaw,
 } from './llm/index.js';
 import { AUDIO_QUALITIES, audioQuality, getSettings, updateSettings, toPublicSettings } from './settings.js';
 import { credentialStatus, getSecret, updateSecrets } from './secrets.js';
@@ -108,7 +112,7 @@ function logSayPlan(kind, bundle, ms) {
   console.log(`[say-plan] ${new Date().toTimeString().slice(0, 5)} kind=${kind} tone=${bundle.tone?.key || '-'} angle=${bundle.angle || '-'} greet=${bundle.greet ? 1 : 0} closing=${bundle.closing ? 1 : 0}${ms.first != null ? ` first=${ms.first}ms` : ''} total=${ms.total}ms`);
 }
 
-export const services = { plan: llmPlan, stream: callLlmStream, ncm, synthesize, prepareLiveTts,
+export const services = { plan: llmPlan, stream: callLlmStream, say: callLlmRaw, ncm, synthesize, prepareLiveTts,
   listOutputs, selectOutput, openBluetoothSettings, playExclusive, stopExclusive,
   materializeAudio, playDefaultFile, probeTtsLane, cache: audioCache };
 
@@ -317,6 +321,7 @@ const episodeBuffer = createEpisodeBuffer({
   },
   commit: (ep) => {
     currentEpisode = ep;
+    lastEpisodeAt = Date.now();
     commitEpisode(ep);
     // 朋友推荐那期开口时还没定放不放（要先问「要听吗」）：歌真响了由网页报 /api/friends/played
   },
@@ -330,6 +335,9 @@ const episodeBuffer = createEpisodeBuffer({
     if (message.kind === 'nextReady') void deliverScheduled(message.epoch);
   },
   changed: () => updatePins(),
+  planStale,
+  // 时段档跨了、或前面插了一期：歌不动，只按此刻重写口播
+  resay: (ep, { signal, prev }) => writeEpisodeSay(ep, { prev, recentSays: ownSays(), signal }),
 });
 const filler = createFillerService({
   candidates: (exclude) => fillerCandidates({
@@ -419,7 +427,13 @@ export async function finalizeEpisode(result, {
   };
   // 只有本次分配的位置可信，发现池不能伪装成模型选歌。
   const pool = recommendation.poolSongs?.map((song) => ({ ...song, playOrder: undefined }));
-  const candidates = episodeCandidates(result, pool, recommendation.styleRequest);
+  // 听众这句话里点名要翻唱 / Live / 「xx版」才放这类版本；候选池抄来的「翻自」不算点名
+  const allowVersion = ncm.VERSION_RE.test(String(userInput || ''));
+  const candidates = episodeCandidates(result, pool, recommendation.styleRequest).filter((song) => {
+    if (allowVersion || !ncm.COVER_RE.test(String(song.title || ''))) return true;
+    drop(song, 'cover');
+    return false;
+  });
   // 池中缺少标签证据的歌不会进入解析，也记下淘汰原因。
   if (result.intent === 'recommend') {
     for (const song of pool || []) {
@@ -449,7 +463,7 @@ export async function finalizeEpisode(result, {
     const remaining = Math.max(0, deadline - Date.now());
     if (remaining > 0 && pending.length) {
       const resolved = await resolveEpisodeSongs(pending, {
-        resolve: (candidate, options) => takeEarlyResolve(candidate) || services.ncm.resolve(candidate, options),
+        resolve: (candidate, options) => takeEarlyResolve(candidate) || services.ncm.resolve(candidate, { ...options, allowVersion }),
         signal, timeout: remaining, onDrop: drop,
       });
       for (const pair of resolved) resolvedCache.set(candidateKey(pair.candidate), pair.resolved);
@@ -542,6 +556,7 @@ export async function finalizeEpisode(result, {
         bridgeFrom: song.candidate.bridgeFrom || '',
         ...(song.lane ? { lane: song.lane } : {}), ...(song.year ? { year: song.year } : {}),
         ...(song.genre ? { genre: song.genre } : {}), ...(song.cover ? { cover: song.cover } : {}),
+        ...(song.album ? { album: song.album } : {}), ...(song.duration ? { durationSec: song.duration } : {}),
         ...(song.quality ? { quality: song.quality } : {}), ...(song.requestedLevel ? { asked: song.requestedLevel } : {}) } })),
   };
   historyDetails.set(ep, recommendation);
@@ -563,23 +578,118 @@ async function buildEpisode({ userInput = '', mood = '', sleep = null, nowPlayin
 } = {}) {
   // 话多档：自动节目一段只放一首，每首歌前都有口播（点歌不受影响）
   const single = !userInput && talkLevel() === 'chatty';
-  const bundle = buildPromptBundle({ userInput, mood, sleep, nowPlaying, briefSay, excludeSongs, recentSays, drive: driveState.on(), toneExtension: toneExtensionOn(), singleSong: single });
+  // 自动节目分两步：先选歌、找到能放的，再拿着歌的真实信息写口播（writeEpisodeSay）。点歌要快，还是一步。
+  const twoStep = !userInput && !briefSay;
+  const drift = twoStep ? currentDrift() : null;
+  const bundle = buildPromptBundle({ userInput, mood, sleep, nowPlaying, briefSay, excludeSongs, recentSays, drive: driveState.on(),
+    toneExtension: toneExtensionOn(), singleSong: single, pickOnly: twoStep, drift: driftText(drift) });
   const llmAt = Date.now();
-  const result = await services.plan(bundle.prompt, { signal });
+  const result = await services.plan(bundle.prompt, { signal, ...(twoStep ? { pickOnly: true } : {}) });
   signal?.throwIfAborted();
   const ms = { total: Date.now() - llmAt };
-  logSayPlan(userInput ? 'remote' : 'auto', bundle, ms);
-  promptLog.record({ kind: userInput ? 'remote' : 'auto', prompt: bundle.prompt, raw: result, ms });
-  return finalizeEpisode(result, { recommendation: bundle.recommendation, resolveLimit, resolveTimeout, signal, epoch, nowPlaying, tone: bundle.tone, single });
+  logSayPlan(userInput ? 'remote' : 'pick', bundle, ms);
+  promptLog.record({ kind: userInput ? 'remote' : 'pick', prompt: bundle.prompt, raw: result, ms });
+  if (twoStep) result.say = result.sayTagged = '';
+  const ep = await finalizeEpisode(result, { recommendation: bundle.recommendation, resolveLimit, resolveTimeout, signal, epoch, nowPlaying, tone: bundle.tone, single });
+  if (!twoStep || !ep.queue.length) return ep;
+  if (drift) ep.driftAt = drift.at;
+  // 缓冲见底时网页会先放垫场歌：那首才是真正的「上一首」，这里不知道是哪首，就当没有上一首
+  const fillerSince = !episodeBuffer.snapshot().buffered && lastFillerAt > lastEpisodeAt;
+  const written = await writeEpisodeSay(ep, { prev: fillerSince ? null : episodeBuffer.tailSong(), sleep, recentSays, signal });
+  return Object.assign(ep, written);
+}
+
+// 口播写的时候靠的是哪一首当「上一首」、哪个时段档：放之前这两样变了，口播就得重写（episode-buffer 的 planStale）
+const basisKey = (song) => (song?.title ? songIdentity(song) : '');
+// 时段档按钟点和场景算，不算驾驶模式：开关驾驶模式另有 reviseSays 把口播改短，不能把改短的那句当成过时
+const basisTone = () => toneKey({ scene: currentScene(), drive: false });
+function sayBasis(prev) {
+  return { prevKey: basisKey(prev), toneKey: basisTone() };
+}
+function planStale(ep, prev) {
+  const basis = ep.sayBasis;
+  if (!basis) return false;
+  if (basis.toneKey !== basisTone()) return true;
+  return prev !== undefined && Boolean(basis.prevKey) && basis.prevKey !== basisKey(prev);
+}
+
+// 写口播：歌定了以后单独问一次大脑，写完检查（套话、和最近哪段太像、点了不放的歌、长短离谱），不过关重写一次。
+// 第二版还是只有套话 / 太像 / 长短的毛病就照念；空的、点了不放的歌就不念（念错歌名比不念糟）。
+// 回 { say, sayTts, sayBasis, memoryRef?, voice }，写不出来回 { say: '', voice: skipped }。
+const SAY_SAMPLING = { temperature: 0.9, frequency_penalty: 0.3, presence_penalty: 0.3 };
+async function writeEpisodeSay(ep, { prev = null, sleep = null, recentSays = [], signal } = {}) {
+  const first = ep.queue.find((item) => item.type === 'song')?.meta;
+  const none = { say: '', sayTts: '', voice: { status: 'skipped' } };
+  if (!first) return none;
+  const drive = driveState.on();
+  const bundle = buildSayBundle({ song: { ...first, bridgeFrom: first.bridgeFrom }, prev, sleep, drive, recentSays,
+    toneExtension: toneExtensionOn() });
+  let retryNote = '';
+  let picked = null;
+  const startedAt = Date.now();
+  for (let attempt = 0; attempt < 2 && !picked; attempt += 1) {
+    const prompt = bundle.prompt(retryNote);
+    let obj = null;
+    try {
+      const raw = await services.say(prompt, { signal, sampling: SAY_SAMPLING, maxTokens: 400 });
+      promptLog.record({ kind: 'say', prompt, raw, ms: { total: Date.now() - startedAt } });
+      obj = extractJson(raw);
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      console.warn('[say-write]', String(error?.message || error).slice(0, 120));
+      break;
+    }
+    const result = normalizeResult({ say: typeof obj?.say === 'string' ? obj.say : '', intent: 'chat', memoryRef: obj?.memoryRef });
+    const problem = sayProblem(result.say, { recentSays: bundle.recentSays, avoid: bundle.avoid, allowedTitles: bundle.allowedTitles, length: bundle.limits });
+    if (!problem || (attempt === 1 && !/空的|不放的/.test(problem))) picked = result;
+    else retryNote = problem;
+    console.log(`[say-check] ${hhmm()} try=${attempt + 1} ${problem ? `redo=${problem.replace(/[《「].*?[》」]/g, '…')}` : 'ok'}`);
+  }
+  console.log(`[say-plan] ${hhmm()} kind=auto tone=${bundle.tone.key} angle=${bundle.angle} len=${bundle.length} greet=${bundle.greet ? 1 : 0} closing=${bundle.closing ? 1 : 0} prev=${prev?.title ? 1 : 0} ok=${picked ? 1 : 0} total=${Date.now() - startedAt}ms`);
+  if (!picked?.say) return none;
+  bundle.commit();
+  let say = drive ? oneSentence(picked.say) : picked.say;
+  const memoryRef = validateMemoryRef({ refId: picked.memoryRef, candidates: bundle.mentionable,
+    playedSongs: ep.queue.filter((item) => item.type === 'song').map((item) => item.meta) });
+  if (!memoryRef && picked.memoryRef) {
+    const claimed = bundle.mentionable.find((note) => note.id === picked.memoryRef);
+    const stripped = claimed ? stripMemoryStory(say, claimed) : null;
+    if (stripped?.stripped) say = stripped.say;
+  }
+  if (!say) return none;
+  if (memoryRef) logEvent({ type: 'memory_cited', key: memoryRef.id });
+  const tone = bundle.tone;
+  return {
+    say, sayTts: ttsText(say === picked.say ? (picked.sayTagged || say) : say, tone), sayWrittenAt: Date.now(),
+    sayBasis: sayBasis(prev), voice: { status: 'pending' }, ...(memoryRef ? { memoryRef } : {}),
+  };
+}
+
+// 连着秒切同一类歌：当场纠偏。只看事件日志，听完一首就自动解除（server/skip-drift.js）。
+function currentDrift() {
+  const lookup = (song) => factStore.lookup(song);
+  return skipDrift(readEvents(60), { lookup, dominant: dominantLanguage(readEvents(400), { lookup }) });
+}
+// 他刚又秒切了一首：要是凑成了「连着两首同一类」，缓冲里还没放的同类节目扔掉重备（每次纠偏只扔一次）
+let lastDriftAt = '';
+let lastFillerAt = 0;
+let lastEpisodeAt = 0;
+function onSkipEvent() {
+  const drift = currentDrift();
+  if (!drift || drift.at === lastDriftAt) return;
+  lastDriftAt = drift.at;
+  const dropped = episodeBuffer.drop((ep) => !ep.friendRec && !ep.chatQueued && !ep.driftAt
+    && sameDirection(ep.queue.filter((item) => item.type === 'song').map((item) => ({ ...factStore.lookup(item.meta), ...item.meta })), drift), 'skip-drift');
+  console.log(`[skip-drift] ${hhmm()} lang=${drift.language || '-'} energy=${drift.energy || '-'} dropped=${dropped}`);
 }
 
 // 点歌时大脑每写完一首就先去网易云找，等整段写完再用；只留一分钟，过期不用。
 const earlyResolves = new Map();
 const earlyKey = (song) => `${String(song?.title || '').trim().toLowerCase()}|${String(song?.artist || '').trim().toLowerCase()}`;
-function startEarlyResolve(song, signal) {
+function startEarlyResolve(song, signal, allowVersion = false) {
   const key = earlyKey(song);
   if (!song?.title || earlyResolves.has(key)) return;
-  const promise = services.ncm.resolve({ title: song.title, artist: song.artist }, { signal });
+  const promise = services.ncm.resolve({ title: song.title, artist: song.artist }, { signal, allowVersion });
   promise.catch(() => {});
   earlyResolves.set(key, { promise, at: Date.now() });
   for (const [k, v] of earlyResolves) if (Date.now() - v.at > 60000) earlyResolves.delete(k);
@@ -667,7 +777,7 @@ async function buildEpisodeStream({ userInput = '', mood = '', sleep = null, now
   const raw = await services.stream(bundle.prompt, { signal, maxTokens: CHAT_MAX_TOKENS, onText: (text) => {
     mark('llmFirst');
     firstAt ??= Date.now();
-    if (isValid()) for (const song of extractClosedPlayItems(text).slice(0, 3)) startEarlyResolve(song, signal);
+    if (isValid()) for (const song of extractClosedPlayItems(text).slice(0, 3)) startEarlyResolve(song, signal, ncm.VERSION_RE.test(userInput));
     if (!draftSent && isValid()) {
       // 口播稿一写完就先推文字、先合成，前端不用等选歌
       const draft = extractSayValue(text);
@@ -716,12 +826,14 @@ async function buildEpisodeStream({ userInput = '', mood = '', sleep = null, now
     // 事件日志和 memory.md 都不再写记忆正文 —— 否则笔记本里删掉的那条会从别处漏回提示词。
     if (notebookIsSource()) {
       const book = personalNotebook();
+      const artists = [...new Set(favoritesStore.list().flatMap((song) => String(song.artist || '').split(/\s*\/\s*/)))];
       for (const item of result.memoryCandidates) {
+        const songs = guessSongs(item.value);
         book.create({
-          kind: classifyKind(item.value),
+          kind: classifyKind(item.value, songs, { artists }),
           text: item.value,
           quote: item.evidence || item.value,
-          songs: guessSongs(item.value),
+          songs,
           source: 'inferred',
         });
       }
@@ -1224,6 +1336,7 @@ app.post('/api/favorites/import', async (req, res) => {
 app.post('/api/events', (req, res) => {
   try {
     const event = logEvent(req.body ?? {});
+    if (event.type === 'skip') onSkipEvent();
     if (['dislike', 'explicit_dislike'].includes(event.type)) {
       if (event.song?.title) banStore.add(event.song);
       noteTasteChanged();
@@ -1610,6 +1723,7 @@ app.get('/api/filler', async (req, res) => {
       await ncm.withNcmSource('refresh', () => refreshEpisodeUrls({ queue: [item] }, { cache: services.cache,
         songUrl: (...args) => services.ncm.songUrl(...args), signal: AbortSignal.timeout(4000), level: audioQuality() })).catch(() => {});
     }
+    if (item) lastFillerAt = Date.now();
     res.json(item ? { ok: true, item } : { ok: false, error: '暂时没有可用的垫场歌' });
   } catch { res.json({ ok: false, error: '暂时没有可用的垫场歌' }); }
 });

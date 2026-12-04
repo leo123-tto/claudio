@@ -1,39 +1,8 @@
-// 口播不千篇一律：自动节目每一段的说法由程序轮换，不全靠大模型自觉。
+// 口播不千篇一律：问好、结束语、听众的话、最近口播的开头结尾，由程序判断，不全靠大模型自觉。
+// 自动节目的切入角度和长短在 say-plan.js（2026-12 起口播是歌定了以后单独写的）。
 // 实测的毛病：连着 5 段都用同一句开头（照抄听众几小时前的一句问候）、每段都念睡前结束语、
 // 几乎每段都是「先放一首 A……再一首你没听过的 B」、连着几段「这个点还醒着」。只在提示词里写「说法每次都换」压不住。
 // 这里只做判断，不读文件：context.js 把结果拼进提示词末尾（不动前面的缓存前缀）。
-
-// 这一段从哪个角度说。每段换一个，最近用过的两个不再选。
-export const SAY_ANGLES = Object.freeze({
-  song: '只讲第一首的声音：嗓子、编曲、节奏给人的感觉；年份、曲风只用上面「最近听过」或候选里写明的，别的背景一概不说。第二首不提。',
-  moment: '从此刻切入：他这会儿大概在做什么、天气或这一天走到哪儿了，歌名一笔带过、只提一首。',
-  stance: '说你的立场：为什么偏偏这会儿推这首，喜欢就说喜欢，不太爱但他需要也直说。只提一首。',
-  link: '用一句话讲两首歌之间的联系或反差，不用「先……再……」报顺序。',
-  picture: '只讲第一首给人的一个具体画面或感觉，像形容一个场景，不堆形容词。',
-});
-// 夜里、准备睡、上班这些要安静的场景不聊闲话、不讲反差
-const QUIET_SCENES = new Set(['work', 'late', 'sleep']);
-const QUIET_ANGLES = ['song', 'moment', 'stance'];
-
-export function createAnglePicker({ rng = Math.random, keep = 2 } = {}) {
-  const recent = [];
-  return {
-    next({ sceneKey = '', single = false } = {}) {
-      const pool = (QUIET_SCENES.has(sceneKey) ? QUIET_ANGLES : Object.keys(SAY_ANGLES)).filter((key) => !single || key !== 'link');
-      const fresh = pool.filter((key) => !recent.includes(key));
-      const choices = fresh.length ? fresh : pool;
-      const key = choices[Math.floor(rng() * choices.length)] || choices[0];
-      recent.push(key);
-      while (recent.length > keep) recent.shift();
-      return key;
-    },
-    get recent() { return [...recent]; },
-  };
-}
-
-export function angleText(key) {
-  return SAY_ANGLES[key] ? `## 这一段的说法\n${SAY_ANGLES[key]}` : '';
-}
 
 // 能不能问好、报时段：只有这一轮的头一段（30 分钟没开过口），或者时段档换了（比如过了 23 点）。
 // 其余段一律不问好、不报「这个点」「周一晚上」，直接说事。

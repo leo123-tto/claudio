@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { config } from './config.js';
 import * as ncm from './ncm.js';
+import { VERSION_RE } from './ncm.js';
 import { DISCOVERY_LANES, parseFavoriteSongs } from './recommendation.js';
 
 const FILE = path.join(config.paths.cache, 'discovery-pool.json');
@@ -61,6 +62,8 @@ export function collectPoolSongs({ similar = [], charts = [], favorites = [], ex
     const artist = String(song?.artist || '').trim();
     const key = songKey({ title, artist });
     if (!key || key === '|' || favoriteKeys.has(key) || unique.has(key)) return;
+    // 翻唱、Live、DJ 版、「xx版」不进池：大脑会照抄池里的歌名（带「翻自」），放出来是网友翻唱
+    if (VERSION_RE.test(`${title} ${song?.album || ''}`)) return;
     const safeLane = DISCOVERY_LANES.includes(lane) ? lane : (DISCOVERY_LANES.includes(song?.lane) ? song.lane : '');
     unique.set(key, {
       title,
@@ -78,7 +81,8 @@ export function collectPoolSongs({ similar = [], charts = [], favorites = [], ex
 }
 
 export function getDiscoveryPool(limit = 40) {
-  return readCache().songs.slice(0, limit);
+  // 旧池子里已经混进去的翻唱也滤掉（池子一天才刷一次）
+  return readCache().songs.filter((song) => !VERSION_RE.test(`${song.title} ${song.album || ''}`)).slice(0, limit);
 }
 
 function pickSeeds(favorites, count = 4) {

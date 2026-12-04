@@ -68,3 +68,14 @@ test('详情里带封面就转 https 并要 600 方图，没有就留空', () =>
   assert.equal(facts.cover, 'https://p1.music.126.net/abc/123.jpg?param=600y600');
   assert.equal(parseSongFacts({ songs: [{}] }).cover, '');
 });
+
+test('大脑给的歌名里带「翻自」不算点名：调用方说没点名就连翻唱一起不要；点名了才给', () => {
+  const hits = [
+    { id: 1, title: '某歌（翻自 原唱甲）', artist: '翻唱乙' },
+    { id: 2, title: '某歌 (男版)', artist: '翻唱乙' },
+  ];
+  assert.deepEqual(rankHits(hits, { title: '某歌（翻自 原唱甲）', artist: '翻唱乙', allowVersion: false }), []);
+  assert.deepEqual(rankHits(hits, { title: '某歌（翻自 原唱甲）', artist: '翻唱乙', allowVersion: true }).map((hit) => hit.id), [1, 2]);
+  // 老调用（不给 allowVersion）照旧按歌名猜
+  assert.equal(rankHits(hits, { title: '某歌（翻自 原唱甲）', artist: '翻唱乙' }).length, 2);
+});

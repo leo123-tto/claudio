@@ -23,19 +23,21 @@ import {
   songsPlayedSince,
 } from './events.js';
 import { getDiscoveryPool } from './discovery.js';
-import { isFillerEvent, signalWeight } from './profile.js';
+import { signalWeight } from './profile.js';
 import { banStore } from './bans.js';
 import { factStore } from './song-meta.js';
 import { currentScene, sceneText } from './scene.js';
 import { DRIVE_PROMPT } from './drive.js';
 import { readToneExtension, toneFor, toneKey, tonePrompt } from './tone.js';
 import { loadPersona, personaMode, personaNow } from './persona.js';
-import { backgroundText, mentionableText, notebookIsSource, personalNotebook, pickMentionable } from './notebook.js';
+import { backgroundText, mentionableText, notebookIsSource, personalNotebook, pickMentionable, sameSong } from './notebook.js';
 import { currentRelation, relationText } from './familiarity.js';
-import { angleText, closingDue, createAnglePicker, freshUserLines, greetingAllowed, NO_GREETING, recentSayShapes } from './say-variety.js';
+import { closingDue, freshUserLines, greetingAllowed, NO_GREETING, recentSayShapes } from './say-variety.js';
+import { buildSayPrompt, createAngleMemory, LENGTHS, pickAngle, pickLength, planCard, recentActions, repeatedPhrases } from './say-plan.js';
+import { isFillerEvent, isFriendEvent } from './profile.js';
 
-// 自动节目每段换一个说法角度（进程内记最近两个，重启后从头随机）
-const anglePicker = createAnglePicker();
+// 自动节目口播的切入角度：最近用过的存在数据目录，重启不清零
+const angleMemory = createAngleMemory(path.join(config.paths.cache, 'say-angles.json'));
 
 function readSafe(file) {
   try { return fs.readFileSync(file, 'utf8').trim(); } catch { return ''; }
@@ -170,7 +172,8 @@ function profileText(profile) {
   ].filter(Boolean).join('\n') || '（行为画像刚开始积累，先参考口味档案）';
 }
 
-export function buildPromptBundle({ userInput = '', mood = '', sleep = null, nowPlaying = null, briefSay = false, drive = false, excludeSongs = [], recentSays = [], now = new Date(), scene = currentScene(now), toneExtension = false, singleSong = false, chatMode = false } = {}) {
+// pickOnly：自动节目的第一步只选歌，口播等歌定了再写（buildSayBundle）。drift：连着切歌时的纠偏（server/skip-drift.js）。
+export function buildPromptBundle({ userInput = '', mood = '', sleep = null, nowPlaying = null, briefSay = false, drive = false, excludeSongs = [], recentSays = [], now = new Date(), scene = currentScene(now), toneExtension = false, singleSong = false, chatMode = false, pickOnly = false, drift = '' } = {}) {
   const settings = getSettings();
   const favoriteSongs = readFavorites();
   const actualRecent = recentListenedSongs(50);
@@ -258,7 +261,7 @@ export function buildPromptBundle({ userInput = '', mood = '', sleep = null, now
 
   // 工作、深夜、睡前这类要安静的场景，自动节目的桥接和发现位也得服从场景，口播长度也按场景来。
   const sceneFirst = ['work', 'late', 'sleep'].includes(scene.key)
-    ? `\n此刻是${scene.label}：桥接和发现位都必须符合「此刻场景」的要求，不符就不选（发现位可以换成符合场景的新歌或老歌）；口播长度也按此刻场景来，覆盖输出契约里的字数。`
+    ? `\n此刻是${scene.label}：桥接和发现位都必须符合「此刻场景」的要求，不符就不选（发现位可以换成符合场景的新歌或老歌）。`
     : '';
   const automaticRules = (hasPositiveStyle ? `这次是自动推荐，intent=recommend，action=none。\n${styleRules}` : `这次是自动推荐。两首歌里要有一首口味桥接，再有一首本期发现位「${lane.name}」。
 发现位按当下流行、新风格、老内容轮换。本期是 ${lane.name}：${lane.hint}
@@ -268,8 +271,7 @@ export function buildPromptBundle({ userInput = '', mood = '', sleep = null, now
 2. 3 个候选里必须有一首口味桥接：discoveryType=adjacent，bridgeFrom 写清它从哪条已知偏好接过来，而且不是收藏原曲。
 3. 再必须有一首本期发现位，lane=${lane.lane}，discoveryType=explore。popular 用热歌榜里他没听过的；fresh 用明显不同的语种或曲风；classic 用 2016 年前的老歌或经典原唱，不要新歌。
 4. 最近听过和今天已经播过的不重复；最近 5 位歌手尽量不重复。禁播清单里的歌不要再选，除非听众这次明确点名。
-5. 口播不要念「冷门」「算法」「比例」「发现位」「你没听过的」「从你喜欢的……接过来」「热榜里挑的」，像朋友自然带出即可。最近听过如果写了年份或曲风，可以自然提一句；没有就不要编。
-6. 口播不报菜单：不用「先放 / 先听一首……再一首……」把两首都念一遍，最多点名一首；另一首不提，也不预告「后面那首」「另一首」。`) + sceneFirst;
+5. 不选翻唱、Live、DJ 版、各种「xx版」，写原唱原名。`) + sceneFirst;
 
   const chatRules = `听众刚说了话。你既是能放歌的私人 DJ，也是可以日常交流的陪伴者。按以下优先级判断：
 1. 普通聊天、倾诉、问问题、评价当前歌：intent=chat，action=none，play=[]。认真回应内容，让当前歌继续，绝不强行转成推荐。他说好听、喜欢、记下，只是在记这首，不要因此换歌。
@@ -281,9 +283,6 @@ export function buildPromptBundle({ userInput = '', mood = '', sleep = null, now
     .filter((item) => item?.role === 'claudio')
     .map((item) => item.content), ...recentSays]
     .filter((text, index, list) => text && list.lastIndexOf(text) === index));
-  // 自动节目：每段换一个说法角度；不是这一轮头一段就不问好、不报时段
-  const automatic = !userInput && !drive && !briefSay;
-  const angle = automatic ? anglePicker.next({ sceneKey: scene.key, single: singleSong }) : '';
   // 当面说话不拦问好（他说「早」她也该回「早」）
   const greet = Boolean(userInput) || greetingAllowed(messages, { now: now.getTime(), held: recentSays, currentTier: tone.key, tierOf: (at) => toneKey({ now: at, scene: currentScene(at), drive }) });
 
@@ -303,7 +302,7 @@ export function buildPromptBundle({ userInput = '', mood = '', sleep = null, now
     background ? '## 她记得的事（稳定背景，用来更懂人；不要拿来当口播开场梗）\n' + background : '',
     mentionable.length ? '## 可提往事（这次她能不能提起旧事，只看这里）\n' + mentionableText(mentionable)
       + '\n规则：一整期最多提一件，而且必须和这次要放的歌是同一件事（那条挂的歌就在你要放的歌里）；只能从上面挑，挑不到就不提，绝不编。不提就 memoryRef=null。' : '',
-    '## 你们的关系（决定怎么说话，不要说出来）\n' + relationText(relation),
+    '## 你们的关系（决定怎么说话，不要说出来）\n' + relationText(relation, { length: false }),
     banned.length ? '## 禁播（自动推荐不要再选，听众可以要求恢复）\n' + formatSongs(banned) : '',
     favoriteSample.length ? '## 收藏曲口味样本（只作锚点，自动推荐严禁照搬原曲）\n' + formatSongs(favoriteSample) : '',
     '## 结构化行为画像（分数越高越偏爱，负数表示避开）\n' + profileText(profile),
@@ -323,12 +322,11 @@ export function buildPromptBundle({ userInput = '', mood = '', sleep = null, now
     singleSong ? '本段只放一首歌：程序只播放 play 的第一首，其余只作不可播时的备选；say 只介绍这一首，不提第二首。把你最想放的那首排第一。' : '',
     drive ? DRIVE_PROMPT : '',
     // 人格的哪一面、语气档按时段变，放在后面（不影响前面的缓存前缀）
-    personaNow(personaMode({ toneKey: tone.key, now, text: [userInput, mood].join(' ') }), { closing: lastOfNight && !drive ? persona.closing : '' }),
-    tonePrompt(tone, { extension: toneExtension && !drive ? readToneExtension() : null, now }),
-    angle ? angleText(angle) : '',
-    greet ? '' : NO_GREETING,
+    personaNow(personaMode({ toneKey: tone.key, now, text: [userInput, mood].join(' ') }), { closing: lastOfNight && !drive && !pickOnly ? persona.closing : '' }),
+    pickOnly ? '' : tonePrompt(tone, { extension: toneExtension && !drive ? readToneExtension() : null, now }),
+    greet || pickOnly ? '' : NO_GREETING,
     sleep?.remainingMin != null ? `## 睡前模式\n约 ${sleep.remainingMin} 分钟后睡，歌曲能量逐步下降；剩 5 分钟内温柔收尾。` : '',
-    '## 此刻场景（选歌和口播长度按这个来）\n' + sceneText(scene),
+    '## 此刻场景\n' + sceneText(scene),
     sceneHistory,
     '## 环境\n' + environment,
     nowPlaying?.type === 'song'
@@ -338,6 +336,8 @@ export function buildPromptBundle({ userInput = '', mood = '', sleep = null, now
     chat && chatMode && recentTurnsText(recentMessages(16)) ? '## 最近的对话（旧 → 新）\n' + recentTurnsText(recentMessages(16)) : '',
     chat && chatMode ? chatModeRules({ drive }) : '',
     userInput ? '## 听众刚说\n' + userInput : '',
+    !userInput && drift ? drift : '',
+    pickOnly ? '## 这一步只选歌\nsay 写空字符串 ""，memoryRef 写 null：口播等歌定下来、拿到歌的真实信息以后另外写。play 照常给 3 个候选，把最想放的排第一。' : '',
   ].filter(Boolean).join('\n\n');
 
   return {
@@ -358,12 +358,73 @@ export function buildPromptBundle({ userInput = '', mood = '', sleep = null, now
       mentionable,
       relation: { stage: relation.stage, label: relation.label },
     },
-    angle,
     greet,
-    closing: lastOfNight && !drive,
+    closing: lastOfNight && !drive && !pickOnly,
   };
 }
 
 export function buildPrompt(options = {}) {
   return buildPromptBundle(options).prompt;
+}
+
+// 自动节目第二步：歌已经定好（song 是马上要放的那首，带网易云拿到的专辑 / 年份 / 曲风），再写口播。
+// prev：这一期前面会放的那首（缓冲里上一期的最后一首）。不带选歌规则、收藏样本这些，只给写口播用得上的。
+// 返回 prompt(retryNote) 和写完检查要用的东西；角度在这里定并记下（重启不清零）。
+export function buildSayBundle({
+  song, prev = null, now = new Date(), scene = currentScene(now), drive = false, sleep = null,
+  recentSays = [], toneExtension = false, rng = Math.random, memory = angleMemory, events = readEvents(400),
+} = {}) {
+  const persona = loadPersona();
+  const messages = recentMessages(20);
+  const tone = toneFor(toneKey({ now, scene, drive }));
+  const weather = summaryLine();
+  const profile = currentProfile();
+  const ignore = (event) => isFillerEvent(event) || isFriendEvent(event);
+  const actions = recentActions(events, { now: now.getTime(), ignore });
+  const likedArtist = profile.artists.some((item) => item.score >= 40
+    && String(song.artist || '').toLocaleLowerCase().includes(String(item.artist || '').toLocaleLowerCase()));
+  const favorite = readFavorites().some((fav) => songKey(fav) === songKey(song));
+  const thisSong = { ...factStore.lookup(song), ...song,
+    heard: favorite ? '他收藏过这首' : likedArtist ? '他常听这位歌手' : '' };
+  const prevSong = prev?.title ? { ...factStore.lookup(prev), ...prev, bridgeFrom: '' } : null;
+
+  const material = { prev: prevSong, weather, actions, song: thisSong };
+  const weekend = [0, 6].includes(now.getDay());
+  const angle = pickAngle({ sceneKey: scene.key, material, recent: memory.recent(), rng });
+  const length = drive ? 'short' : pickLength({ toneKey: tone.key, sceneKey: scene.key, angle, weekend, rng });
+  const greet = greetingAllowed(messages, { now: now.getTime(), held: recentSays, currentTier: tone.key,
+    tierOf: (at) => toneKey({ now: at, scene: currentScene(at), drive }) });
+  const closing = !drive && closingDue({ sleep, scene, messages, closing: persona.closing }) ? persona.closing : '';
+
+  // 可提往事：只给挂着这首歌的那几条（歌已经定了，挂别的歌的提了也放不出来）
+  const book = personalNotebook();
+  const mentionable = pickMentionable(book.list(), { recentSongs: [thisSong], limit: 5, now })
+    .filter((note) => (note.songs || []).some((s) => sameSong(s, thisSong)));
+
+  const pastSays = [...messages.filter((item) => item?.role === 'claudio').map((item) => item.content), ...recentSays]
+    .filter((text, index, list) => text && list.lastIndexOf(text) === index).slice(-6);
+  const avoid = repeatedPhrases(pastSays, { exclude: [thisSong.title, thisSong.artist, prevSong?.title, prevSong?.artist] });
+  const clock = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+  const moment = [
+    `${['周日', '周一', '周二', '周三', '周四', '周五', '周六'][now.getDay()]} ${clock}，${now.getMonth() + 1} 月 · ${scene.label}`,
+    weather ? `天气：${weather}` : '',
+    sleep?.remainingMin != null ? `他定了睡眠定时，约 ${sleep.remainingMin} 分钟后停。` : '',
+  ].filter(Boolean).join('\n');
+  const card = planCard({ angle, length, greet, closing, drive, memory: mentionable.length > 0 });
+  const relation = currentRelation({ notes: book.list().filter((note) => note.status === 'active').length });
+  const parts = {
+    persona: persona.body,
+    relation: relationText(relation, { length: false }),
+    tone: tonePrompt(tone, { extension: toneExtension && !drive ? readToneExtension() : null, now }),
+    personaNow: personaNow(personaMode({ toneKey: tone.key, now })),
+    moment, prev: prevSong, song: thisSong, actions, recentSays: pastSays, avoid,
+    mentionable: mentionable.length ? mentionableText(mentionable) : '', card,
+  };
+  return {
+    prompt: (retryNote = '') => buildSayPrompt({ ...parts, retryNote }),
+    angle, length, limits: drive ? { min: 4, max: 20 } : LENGTHS[length], greet, closing: Boolean(closing), tone,
+    recentSays: pastSays, avoid, mentionable,
+    allowedTitles: [thisSong.title, thisSong.album, prevSong?.title, prevSong?.album].filter(Boolean),
+    commit: () => memory.push(angle),
+  };
 }

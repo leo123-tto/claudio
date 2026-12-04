@@ -24,7 +24,7 @@ export const TIERS = {
   work: {
     label: '上班档',
     style: '[soft, calm, low-key radio host, gentle and unobtrusive, even pace]',
-    prompt: '克制、温和、不抢注意力：语速平稳，一两句、40 到 50 字，措辞淡一点，不撩、不煽情、不耳语。最多一个 [pause] 或一段 <soft>。',
+    prompt: '克制、温和、低调：语速平稳，句子短，措辞淡一点，不撩、不煽情、不耳语。最多一个 [pause] 或一段 <soft>。',
     maxTags: 1, maxPairs: 1, points: set('pause'), pairs: set('soft'),
   },
   lunch: {

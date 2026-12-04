@@ -89,3 +89,13 @@ export async function readOpenAiChatSse(body, { onText, signal } = {}) {
     reader.releaseLock();
   }
 }
+
+// 写口播那一步要发散一点（选歌那一步不给，保持原样）
+export function samplingFields(sampling) {
+  if (!sampling) return {};
+  const out = {};
+  for (const key of ['temperature', 'frequency_penalty', 'presence_penalty']) {
+    if (Number.isFinite(sampling[key])) out[key] = sampling[key];
+  }
+  return out;
+}

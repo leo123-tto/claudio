@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { closingDue, createAnglePicker, freshUserLines, greetingAllowed, recentSayShapes } from '../server/say-variety.js';
+import { closingDue, freshUserLines, greetingAllowed, recentSayShapes } from '../server/say-variety.js';
 
 const CLOSING = '今天就到这儿。灯我帮你留着，晚安。';
 const at = (h, m) => new Date(2026, 10, 29, h, m).getTime();
@@ -43,19 +43,6 @@ test('只有一轮的头一段或换了时段档才问好', () => {
   assert.equal(greetingAllowed(recent, { now: at(23, 30) + 31 * 60_000, tierOf, currentTier: 'late' }), true);
   const before = [{ role: 'claudio', content: 'x', at: at(22, 50) }];
   assert.equal(greetingAllowed(before, { now: at(23, 5), tierOf, currentTier: 'late' }), true);
-});
-
-test('说法角度每段换，最近两个不重复；安静场景只用三种', () => {
-  let i = 0;
-  const picker = createAnglePicker({ rng: () => ((i += 0.37) % 1) });
-  const seq = Array.from({ length: 8 }, () => picker.next());
-  for (let k = 2; k < seq.length; k += 1) {
-    assert.ok(!seq.slice(k - 2, k).includes(seq[k]), `第 ${k} 段 ${seq[k]} 和前两段重复`);
-  }
-  const quiet = createAnglePicker({ rng: () => 0.5 });
-  const quietSeq = Array.from({ length: 6 }, () => quiet.next({ sceneKey: 'sleep' }));
-  assert.ok(quietSeq.every((key) => ['song', 'moment', 'stance'].includes(key)));
-  assert.ok(!createAnglePicker({ rng: () => 0.99 }).next({ single: true }).includes('link'));
 });
 
 test('最近口播给开头和结尾，结束语重复能看出来', () => {

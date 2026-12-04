@@ -2,7 +2,7 @@
 // 界面和个人版同一份（index.html / styles.css / ui.js）；这里只管公用版的播放、门口、绑定、配额、最近听过。
 import { parseLrc, createLyricView, startLyricClock, LYRIC_LEAD } from './lyrics.js';
 import { listenForAnswer, withoutAsk, ANSWER_FALLBACK_MS, REC_STASHED_LINE } from './rec-ask.js';
-import { createCovers, createChatStrip, wireImmersive, MASCOT, fmtTime, paintProgress, seekFraction, paintHeart, onEnter } from './ui.js';
+import { createCovers, createChatStrip, wireImmersive, MASCOT, fmtTime, paintProgress, seekFraction, paintHeart, onEnter, createSayCard } from './ui.js';
 import { createQualityMenu, isLevel, minLevel, rank, stepDown } from './quality-menu.js';
 
 const $ = (id) => document.getElementById(id);
@@ -222,10 +222,12 @@ function renderDjMemory(ref) {
   host.appendChild(wrap);
 }
 
+const paintSayCard = createSayCard();
 function showDj(text, hold = 0, ref = null) {
   clearTimeout(djTimer);
   if (!text) return;
   $('djSay').textContent = text;
+  if (text !== '…') paintSayCard(text);
   renderDjMemory(ref);
   showStage('dj');
   if (hold) djTimer = setTimeout(() => { if (mode === 'song' && current) showStage('lyric'); }, hold);
