@@ -10,7 +10,6 @@ import {
   parseFavoriteSongs,
   pickDiverse,
   rankCandidates,
-  sampleDiscoveryPool,
   selectDiverseShortlist,
   selectOpeningFingerprint,
 } from '../server/recommendation.js';
@@ -112,53 +111,50 @@ test('最近五位歌手受到强降权，但明确点歌仍可播放收藏曲',
   assert.equal(explicit.length, 1);
 });
 
-test('发现位按流行、新风格、老内容轮换', () => {
-  assert.equal(nextDiscoveryLane([]), 'popular');
-  assert.equal(nextDiscoveryLane(['popular']), 'fresh');
-  assert.equal(nextDiscoveryLane(['popular', 'fresh']), 'classic');
-  assert.equal(nextDiscoveryLane(['classic']), 'popular');
-  assert.equal(buildRecommendationBrief({ recentLanes: ['fresh'] }).discoveryLane, 'classic');
+test('发现位按 40% 主力 / 40% 邻近 / 20% 意外抽，上一期是意外这期不再抽意外，也不再有热歌榜轨', () => {
+  assert.equal(nextDiscoveryLane([], () => 0.1), 'main');
+  assert.equal(nextDiscoveryLane([], () => 0.5), 'near');
+  assert.equal(nextDiscoveryLane([], () => 0.9), 'surprise');
+  assert.equal(nextDiscoveryLane(['surprise'], () => 0.9), 'near');
+  let seed = 1;
+  const rng = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647; };
+  const counts = { main: 0, near: 0, surprise: 0 };
+  for (let i = 0; i < 5000; i += 1) counts[nextDiscoveryLane([], rng)] += 1;
+  // 每期一首桥接 + 一首发现位，折成歌：主力 ≈ 0.5 + 0.4/2 = 70%，邻近 ≈ 20%，意外 ≈ 10%
+  const songs = 2 * 5000;
+  assert.ok(Math.abs((5000 + counts.main) / songs - 0.7) < 0.02);
+  assert.ok(Math.abs(counts.near / songs - 0.2) < 0.02);
+  assert.ok(Math.abs(counts.surprise / songs - 0.1) < 0.02);
+  assert.ok(['main', 'near', 'surprise'].includes(buildRecommendationBrief({ recentLanes: ['surprise'] }).discoveryLane));
 });
 
 test('可播结果里保留一首桥接，再留一首本期发现位', () => {
   const songs = [
     { title: '桥接甲', artist: '甲', discoveryType: 'adjacent' },
     { title: '桥接乙', artist: '乙', discoveryType: 'adjacent', score: 99 },
-    { title: '老歌', artist: '丙', lane: 'classic', discoveryType: 'explore' },
-    { title: '热歌', artist: '丁', lane: 'popular' },
+    { title: '老歌', artist: '丙', lane: 'near', discoveryType: 'explore' },
+    { title: '热歌', artist: '丁', lane: 'main' },
   ];
-  const picked = pickDiverse(songs, 'classic');
+  const picked = pickDiverse(songs, 'near');
   assert.deepEqual(picked.map((item) => item.title), ['桥接甲', '老歌']);
   assert.equal(picked.filter((item) => laneOf(item) === 'bridge').length, 1);
 
   const fallback = pickDiverse([
     { title: '桥', artist: '甲' },
-    { title: '热', artist: '乙', lane: 'popular' },
-  ], 'classic');
-  assert.equal(fallback[1].lane, 'popular');
+    { title: '热', artist: '乙', lane: 'main' },
+  ], 'near');
+  assert.equal(fallback[1].lane, 'main');
 });
 
 test('排序靠前的桥接歌不会把发现位挤出待解析名单', () => {
   const bridges = Array.from({ length: 8 }, (_, index) => ({
     title: `桥${index}`, artist: '甲', discoveryType: 'adjacent',
   }));
-  const classic = { title: '老歌', artist: '乙', lane: 'classic' };
-  const list = selectDiverseShortlist([...bridges, classic], 'classic', 6);
+  const classic = { title: '老歌', artist: '乙', lane: 'near' };
+  const list = selectDiverseShortlist([...bridges, classic], 'near', 6);
   assert.equal(list.some((item) => item.title === '老歌'), true);
   assert.equal(list.some((item) => laneOf(item) === 'bridge'), true);
   assert.equal(list.length <= 6, true);
-});
-
-test('候选池按本期发现位抽样，而不是只拿列表开头', () => {
-  const songs = [
-    { title: '桥', artist: '甲' },
-    { title: '热', artist: '乙', lane: 'popular' },
-    { title: '新', artist: '丙', lane: 'fresh' },
-    { title: '老', artist: '丁', lane: 'classic' },
-  ];
-  const sampled = sampleDiscoveryPool(songs, 'classic', { rng: () => 0 });
-  assert.equal(sampled.some((item) => item.lane === 'classic'), true);
-  assert.equal(sampled.some((item) => !item.lane), true);
 });
 
 test('按模型 play[] 的先后排播放顺序，没有位置的排最后且保持原顺序', () => {
@@ -177,8 +173,8 @@ test('按模型 play[] 的先后排播放顺序，没有位置的排最后且保
 test('桥接歌被 pickDiverse 排在前面时，播放顺序仍按口播先后', () => {
   const picked = pickDiverse([
     { title: '气质秋', artist: '某乐队', discoveryType: 'adjacent', playOrder: 1 },
-    { title: '林忆莲老歌', artist: '林忆莲', lane: 'classic', discoveryType: 'explore', playOrder: 0 },
-  ], 'classic');
+    { title: '林忆莲老歌', artist: '林忆莲', lane: 'near', discoveryType: 'explore', playOrder: 0 },
+  ], 'near');
   assert.deepEqual(picked.map((item) => item.title), ['气质秋', '林忆莲老歌']);
   assert.deepEqual(orderByPlayOrder(picked).map((item) => item.title), ['林忆莲老歌', '气质秋']);
 });

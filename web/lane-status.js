@@ -1,6 +1,7 @@
 // 语音通道（5090）的状态点：口播出不来时不再悄悄的。
 // 输入是服务端推的 ttsLane（state + message + degraded），输出顶栏那个小点怎么显示：
-//   label：收起时的几个字；detail：点开看到的原因；sticky：一直挂着（问题没解决前不自己消失）；holdMs：不常驻时多久藏起来。
+//   label：收起时的几个字；detail：点开看到的原因；sticky：一直挂着（问题没解决前不自己消失）；holdMs：不常驻时多久藏起来；
+//   note：播放区那一行字（只有冷启动有）。
 const SHORT = 40;
 
 function reasonOf(message = '') {
@@ -16,7 +17,8 @@ function reasonOf(message = '') {
 export function laneView({ state, message = '', degraded = false } = {}) {
   const raw = String(message || '').trim();
   if (state === 'starting') {
-    return { label: '5090 语音启动中', detail: '5090 语音档冷启动，约 1–2 分钟；这期先放歌，起来后口播自动回来', sticky: true, holdMs: 240000 };
+    return { label: '5090 语音启动中', detail: '5090 语音档冷启动，约 1–2 分钟；这期先放歌，起来后口播自动回来', sticky: true, holdMs: 240000,
+      note: '语音在启动，约 1 分半' };
   }
   if (state === 'busy') {
     return { label: '5090 在忙 · 排队', detail: '5090 正在给别的任务合成，口播在排队', sticky: false, holdMs: 8000 };

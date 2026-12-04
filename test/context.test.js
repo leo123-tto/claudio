@@ -11,7 +11,7 @@ process.env.CLAUDIO_DATA_DIR = fixtureRoot;
 fs.mkdirSync(path.join(fixtureRoot, 'user'), { recursive: true });
 fs.mkdirSync(path.join(fixtureRoot, 'cache'), { recursive: true });
 fs.writeFileSync(path.join(fixtureRoot, 'cache', 'discovery-pool.json'), JSON.stringify({
-  songs: [{ title: '池中虚构曲', artist: '虚构乐团', lane: 'fresh' }],
+  songs: [{ title: '池中虚构曲', artist: '虚构乐团', lane: 'surprise' }],
 }));
 const { buildPromptBundle } = await import('../server/context.js');
 const { createNotebookStore } = await import('../server/notebook.js');

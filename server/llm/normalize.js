@@ -132,7 +132,7 @@ function normalizeMemory(item) {
   return { key, value, evidence: clean(item.evidence) || null };
 }
 
-const PLAY_LANES = new Set(['popular', 'fresh', 'classic']);
+const PLAY_LANES = new Set(['main', 'near', 'surprise']);
 const INTENTS = new Set(['chat', 'recommend', 'control']);
 const ACTIONS = new Set([
   'none', 'pause', 'resume', 'next', 'previous', 'stop', 'favorite', 'dislike',

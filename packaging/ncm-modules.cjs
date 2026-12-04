@@ -8,6 +8,8 @@ const MODULES = [
   ['playlist_track_all', 'playlist_track_all.js', '/playlist/track/all'],
   ['song_detail', 'song_detail.js', '/song/detail'],
   ['song_wiki_summary', 'song_wiki_summary.js', '/song/wiki/summary'],
+  // 发现池「本命深挖」：歌手的全部歌（按发行时间），2026-12-04 包 2 加
+  ['artist_songs', 'artist_songs.js', '/artist/songs'],
 ]
 
 // 公用版（NCM_MODULES=public）另外要扫码登录、读本人歌单 / 喜欢 / 每日推荐 / 私人 FM、加红心；个人版不开这些

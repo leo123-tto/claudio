@@ -1,11 +1,14 @@
 import { RECOMMENDATION_MIXES } from './settings.js';
 
-export const DISCOVERY_LANES = Object.freeze(['popular', 'fresh', 'classic']);
+// 发现位三轨（包 2 私有加权，取代热歌榜 / 新风格 / 老内容）：主力精准 / 邻近延伸 / 意外盲盒。
+// 每期一首口味桥接 + 一首发现位；发现位按 40% 主力、40% 邻近、20% 意外抽，折成歌就是约 70 / 20 / 10。
+export const DISCOVERY_LANES = Object.freeze(['main', 'near', 'surprise']);
+export const LANE_ODDS = Object.freeze({ main: 0.4, near: 0.4, surprise: 0.2 });
 
 const LANE_COPY = Object.freeze({
-  popular: { name: '当下流行', hint: '从热歌榜里选他没听过的，不要把整期都放成榜单。' },
-  fresh: { name: '新风格', hint: '选明显不同的语种或曲风，帮他听见没接触过的。' },
-  classic: { name: '老内容', hint: '选 2016 年前的老歌或经典原唱，不要拿新歌充数。' },
+  main: { name: '主力精准', hint: '从候选池标了「主力精准」的里选，最贴他自己口味权重的那几首。' },
+  near: { name: '邻近延伸', hint: '选候选池标了「邻近延伸」的：和他的高分标签只差一维（换个语种、年代或编曲），熟悉里带点新。' },
+  surprise: { name: '意外盲盒', hint: '选候选池标了「意外盲盒」的：他几乎没听过、也没讨厌过的方向，要顺耳、不突兀。' },
 });
 
 export const OPENING_FINGERPRINTS = Object.freeze([
@@ -47,20 +50,23 @@ export function parseFavoriteSongs(markdown = '') {
     .filter((song) => song.title && song.artist);
 }
 
-export function nextDiscoveryLane(recent = []) {
+// 按 LANE_ODDS 抽；上一期是意外盲盒，这期不再抽意外（不连着两期冒险）
+export function nextDiscoveryLane(recent = [], rng = Math.random) {
   const last = [...recent].reverse().find((lane) => DISCOVERY_LANES.includes(lane));
-  const index = last ? DISCOVERY_LANES.indexOf(last) : -1;
-  return DISCOVERY_LANES[(index + 1) % DISCOVERY_LANES.length];
+  const r = rng();
+  if (r < LANE_ODDS.main) return 'main';
+  if (r < LANE_ODDS.main + LANE_ODDS.near || last === 'surprise') return 'near';
+  return 'surprise';
 }
 
 export function laneBrief(lane) {
-  const key = DISCOVERY_LANES.includes(lane) ? lane : 'popular';
+  const key = DISCOVERY_LANES.includes(lane) ? lane : 'main';
   return { lane: key, ...LANE_COPY[key] };
 }
 
 export function laneOf(song = {}) {
   if (DISCOVERY_LANES.includes(song.lane)) return song.lane;
-  if (song.discoveryType === 'explore') return 'fresh';
+  if (song.discoveryType === 'explore') return 'surprise';
   return 'bridge';
 }
 
@@ -73,8 +79,8 @@ function takeFirst(songs, picked, count, limit) {
   }
 }
 
-export function selectDiverseShortlist(songs = [], lane = 'popular', limit = 6) {
-  const target = DISCOVERY_LANES.includes(lane) ? lane : 'popular';
+export function selectDiverseShortlist(songs = [], lane = 'main', limit = 6) {
+  const target = DISCOVERY_LANES.includes(lane) ? lane : 'main';
   const bridges = [];
   const targets = [];
   const rest = [];
@@ -92,8 +98,8 @@ export function selectDiverseShortlist(songs = [], lane = 'popular', limit = 6) 
   return picked;
 }
 
-export function pickDiverse(songs = [], lane = 'popular') {
-  const target = DISCOVERY_LANES.includes(lane) ? lane : 'popular';
+export function pickDiverse(songs = [], lane = 'main') {
+  const target = DISCOVERY_LANES.includes(lane) ? lane : 'main';
   const bridge = songs.find((song) => laneOf(song) === 'bridge');
   const discovery = songs.find((song) => laneOf(song) === target)
     || songs.find((song) => laneOf(song) !== 'bridge');
@@ -111,29 +117,6 @@ export function pickDiverse(songs = [], lane = 'popular') {
 export function orderByPlayOrder(songs = []) {
   const slot = (song) => (Number.isInteger(song?.playOrder) ? song.playOrder : Number.MAX_SAFE_INTEGER);
   return songs.slice().sort((a, b) => slot(a) - slot(b));
-}
-
-function sampleGroup(items, count, rng) {
-  const pool = items.slice();
-  const picked = [];
-  while (pool.length && picked.length < count) {
-    picked.push(pool.splice(Math.floor(rng() * pool.length), 1)[0]);
-  }
-  return picked;
-}
-
-export function sampleDiscoveryPool(songs = [], lane = 'popular', { perGroup = 4, rng = Math.random } = {}) {
-  const groups = { bridge: [], popular: [], fresh: [], classic: [] };
-  for (const song of songs) {
-    const key = DISCOVERY_LANES.includes(song.lane) ? song.lane : 'bridge';
-    groups[key].push(song);
-  }
-  const target = DISCOVERY_LANES.includes(lane) ? lane : 'popular';
-  return [
-    ...sampleGroup(groups.bridge, perGroup, rng),
-    ...sampleGroup(groups[target], perGroup, rng),
-    ...DISCOVERY_LANES.filter((item) => item !== target).flatMap((item) => sampleGroup(groups[item], 2, rng)),
-  ];
 }
 
 export function selectOpeningFingerprint(recentIds = [], rng = Math.random) {
@@ -155,7 +138,7 @@ export function buildRecommendationBrief({
   return {
     mode: safeMode,
     mix: { ...RECOMMENDATION_MIXES[safeMode] },
-    discoveryLane: nextDiscoveryLane(recentLanes),
+    discoveryLane: nextDiscoveryLane(recentLanes, rng),
     openingFingerprint: selectOpeningFingerprint(recentFingerprints, rng),
     recentUserMessages: messages
       .filter((item) => item?.role === 'user' && clean(item.content))
@@ -182,7 +165,8 @@ export function filterCandidates(candidates = [], {
     const key = keyOf(candidate);
     const reason = key === '|' || seen.has(key) ? 'duplicate'
       : disliked.has(key) ? 'disliked' : recent.has(key) ? 'recent'
-        : !explicitRequest && favorites.has(key) ? 'favorite'
+        // 旧爱重逢（vault）是排序那一步特意放回来的收藏歌（14 天没放过），不按收藏拦
+        : !explicitRequest && favorites.has(key) && !candidate.vault ? 'favorite'
           : !explicitRequest && banned.has(key) ? 'banned' : '';
     if (reason) { onDrop(candidate, reason); return false; }
     seen.add(key);

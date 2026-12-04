@@ -51,11 +51,11 @@ test('发现轨只保留流行、新风格和老内容', () => {
     say: '来一首老的。',
     intent: 'recommend',
     play: [
-      { title: '老歌', artist: '甲', discoveryType: 'explore', lane: 'classic', bridgeFrom: '老歌', score: 70 },
+      { title: '老歌', artist: '甲', discoveryType: 'explore', lane: 'near', bridgeFrom: '老歌', score: 70 },
       { title: '新歌', artist: '乙', discoveryType: 'adjacent', lane: 'billboard', score: 10 },
     ],
   });
-  assert.equal(result.play[0].lane, 'classic');
+  assert.equal(result.play[0].lane, 'near');
   assert.equal(result.play[1].lane, undefined);
 });
 

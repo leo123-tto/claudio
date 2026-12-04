@@ -22,3 +22,8 @@ test('启动中常驻，排队短显，降级常驻，正常只闪一下', () =>
   assert.equal(laneView({ state: 'ready' }).holdMs, 2500);
   assert.equal(laneView({ state: 'weird' }), null);
 });
+
+test('只有冷启动在播放区说一句', () => {
+  assert.equal(laneView({ state: 'starting' }).note, '语音在启动，约 1 分半');
+  for (const state of ['ready', 'busy', 'offline', 'error']) assert.equal(laneView({ state }).note, undefined);
+});

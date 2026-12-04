@@ -39,6 +39,7 @@ TTS 把稿子合成人声，网页播放器一边放歌一边念词，并能按�
 ```
 后台预备（episode-buffer，常备两期）
    → context.js  把 Vera 人格 + taste.md + 历史 + 时段语气档 拼成 prompt
+     （候选池是按他自己的标签 / 歌手权重排出的 12 首私有候选，不看大众热度：tag-profile.js）
    → llm/        按设置调用当前大脑，normalize.js 解析 {say, play[], reason, …}
    → ncm.js  把歌名解析成可播直链（专辑 / 年份 / 曲风一起拿到）
    → 自动节目第二步：say-plan.js 拿「上一首 + 这一首」的歌曲卡单独写口播（点歌还是一步）
@@ -138,6 +139,10 @@ claudio/
 │  ├─ memory.js              # 长期记忆 append → user/memory.md（迁移到笔记本后只当回滚备份，不再注入）
 │  ├─ notebook.js            # 「Vera 的笔记本」：人 / 习惯 / 歌 / 事 四栏结构化记忆，来源 / 时间 / 敏感级；挑可提往事、校验口播引用、真删除（连备份一起清）
 │  ├─ stats.js               # 听歌统计账本 cache/listening-stats.json：按北京时间切日、只增不截断；只认网页实听秒表发来的增量（playId + deltaSec，单次封顶 max(时长×3, 30 分钟)），算今天 / 本周 / 总共、本周 7 天柱、新发现、喜欢率、前三歌手、常听时段；backfillFromEvents 把老流水合成账本（scripts/backfill-stats.mjs，默认只预览、--apply 先备份）
+│  ├─ discovery.js           # 私有候选池 cache/discovery-pool.json（一天一刷）：本命深挖（高分歌手的歌按发行时间翻，不看热度）、标签定向（盒子模型按高分标签组合提名，解析时才验能不能放）、相似延伸（只拿红心 / 听完 / 收藏当种子）；不拉任何网易云榜单，旧池里的榜单歌读出即丢；翻唱照旧不进池
+│  ├─ song-tags.js           # 歌曲标签 cache/song-tags.json：6 维受控词表（语种 / 年代 / 曲风 / 情绪 / 节奏 / 人声编曲）；语种年代曲风先按网易云规则直出，其余交盒子本地模型后台按批打（一次一批、前台在忙就让、去重、失败重试），词表外的词丢掉
+│  ├─ tag-profile.js         # 私有加权：喜欢 / 不喜欢 / 听完 / 秒切 / 重播 / 收藏给歌、歌手、标签打分（从事件现算，隐性 30 天半衰期、明确表态 120 天留 25% 底），场景分桶 70/30，标签分按维度归一、语种 ×0.6 年代 ×0.7；私人匹配分排出给大脑的 12 首（主力 8 / 邻近 3 / 意外 1，每位歌手最多 2 首，约 12% 换进一首 14 天没放的收藏）；手动偏置 cache/tag-overrides.json（多推 / 少推 / 屏蔽）
+│  ├─ private-recs.js        # 上面三件的接线（只在个人版）：buildPromptBundle 用的私有候选、后台打标的启动和排队、标签定向提名、GET / POST /api/taste/tags
 │  ├─ familiarity.js         # 隐性关系进度：第一次听 / 熟客 / 老友 / 只对你，只升不降，界面不出现数字；注入的只是「怎么说话」
 │  ├─ scheduler.js           # 节律调度（默认关；.env SCHEDULER_ENABLED=1 才开）
 │  ├─ state.js               # messages / plays / favs 持久化（cache/state.json）
@@ -315,7 +320,7 @@ MVP 4 条 → 全功能 6 条：
 | POST | `/api/friends/:action` | `code` 生成好友码（15 分钟、用一次）· `add {code}` · `remove / block / unblock {id}` · `profile {nick, accept}` · `recommend {to, song, note}`（附言 ≤30 字，本地规则不过整条不发）· `like {rec}` · `drop / recover {rec}`（推荐问了没听先存着 / 找回；个人版另有 `played {rec}`，歌真响了才报）。公用版另有 `GET /api/friends/dropped` | ✅ |
 | POST | `/api/events` | 网页上报行为。`play_heartbeat`（每 30 秒）和 `play_stopped`（点停止 / 点不喜欢）只进听歌账本、不进流水日志也不打分；`play_completed` / `skip` 带 `playId`、`deltaSec`、实听的 `listenedSec`；`undo_dislike` 解开禁播并撤掉那条不喜欢 | ✅ |
 | GET | `/api/stats` | 听歌统计：today / week（含 7 天柱）/ total / discoveries / likeRate / topArtists / busyHours | ✅ |
-| GET | `/api/taste` | 读用户口味档案 | 未实现 |
+| GET | `/api/taste` | 读用户口味档案（标签偏好见 `/api/taste/tags`） | 未实现 |
 | GET | `/api/plan/today` | 今日节目编排 | 未实现 |
 
 ### 同一台机器上的网易云共享名额（`server/ncm-shared.js`）

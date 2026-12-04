@@ -26,15 +26,20 @@ test('推荐节目才使用模型候选和发现池兜底', () => {
   assert.equal(candidates[1].discoveryType, 'adjacent');
 });
 
-test('发现池里的流行、新风格和老歌按发现位进入候选', () => {
+test('发现池里的主力 / 邻近 / 意外按发现位进入候选，私人匹配分折进兜底分', () => {
   const mixed = [
-    { title: '热歌', artist: '甲', lane: 'popular' },
+    { title: '邻近歌', artist: '甲', lane: 'near' },
     { title: '相似', artist: '乙' },
+    { title: '主力歌', artist: '丙', lane: 'main', match: 60 },
+    { title: '讨厌的方向', artist: '丁', lane: 'main', match: -80 },
   ];
   const candidates = episodeCandidates({ intent: 'recommend', play: [] }, mixed);
-  assert.equal(candidates[0].lane, 'popular');
+  assert.equal(candidates[0].lane, 'near');
   assert.equal(candidates[0].discoveryType, 'explore');
   assert.equal(candidates[0].score, 58);
+  assert.equal(candidates[2].discoveryType, 'adjacent');
+  assert.equal(candidates[2].score, 70);
+  assert.equal(candidates[3].score, 40);
   assert.equal(candidates[1].discoveryType, 'adjacent');
   assert.equal(candidates[1].lane, undefined);
 });
@@ -54,13 +59,13 @@ test('模型候选记下自己在 play[] 里的位置，发现池兜底的没有
 test('播放顺序跟口播提歌的先后一致，不被打分排序和桥接优先挤掉', () => {
   // 口播先提林忆莲的老歌，再提气质秋；打分把气质秋排前，pickDiverse 又把桥接歌放最前
   const play = [
-    { title: '老歌', artist: '林忆莲', lane: 'classic', discoveryType: 'explore', score: 70 },
+    { title: '老歌', artist: '林忆莲', lane: 'near', discoveryType: 'explore', score: 70 },
     { title: '气质秋', artist: '某乐队', discoveryType: 'adjacent', score: 90 },
-    { title: '热歌', artist: '热门歌手', lane: 'popular', discoveryType: 'explore', score: 50 },
+    { title: '热歌', artist: '热门歌手', lane: 'main', discoveryType: 'explore', score: 50 },
   ];
   const ranked = rankCandidates(filterCandidates(episodeCandidates({ intent: 'recommend', play }, [])));
   assert.equal(ranked[0].title, '气质秋');
-  const shortlist = selectDiverseShortlist(ranked, 'classic', 6);
+  const shortlist = selectDiverseShortlist(ranked, 'near', 6);
   // 解析直链后候选变成可播歌，位置跟着候选走（映射同 server/index.js 的 assemblePlayable）
   const playable = shortlist.map((candidate) => ({
     title: candidate.title,
@@ -69,7 +74,7 @@ test('播放顺序跟口播提歌的先后一致，不被打分排序和桥接�
     discoveryType: candidate.discoveryType,
     playOrder: candidate.playOrder,
   }));
-  const picked = pickDiverse(playable, 'classic');
+  const picked = pickDiverse(playable, 'near');
   assert.deepEqual(picked.map((item) => item.title), ['气质秋', '老歌']);
   assert.deepEqual(orderByPlayOrder(picked).map((item) => item.title), ['老歌', '气质秋']);
 });

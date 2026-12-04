@@ -208,6 +208,7 @@ function rememberSearch(key, data) {
     id: s.id,
     title: s.name,
     artist: (s.artists ?? s.ar ?? []).map((a) => a.name).join(' / '),
+    artistIds: (s.artists ?? s.ar ?? []).map((a) => a.id).filter(Boolean),
     album: s.album?.name ?? s.al?.name ?? '',
     duration: Math.round((s.duration ?? s.dt ?? 0) / 1000),
     fee: Number(s.fee ?? -1),
@@ -308,6 +309,17 @@ export async function similarSongs(id, options = {}) {
     artist: (song.artists ?? song.ar ?? []).map((artist) => artist.name).join(' / '),
     album: song.album?.name ?? song.al?.name ?? '',
   }));
+}
+
+// 歌手的全部歌（按发行时间，不按热度）：发现池「本命深挖」用。不走搜索名额。
+export async function artistSongs(id, { limit = 100, offset = 0, ...options } = {}) {
+  const data = await call('/artist/songs', { id, limit, offset, order: 'time' }, options);
+  return (data?.songs ?? []).map((song) => ({
+    id: song.id,
+    title: String(song.name || '').trim(),
+    artist: (song.ar ?? song.artists ?? []).map((artist) => String(artist.name || '').trim()).filter(Boolean).join(' / '),
+    album: song.al?.name ?? song.album?.name ?? '',
+  })).filter((song) => song.title && song.artist);
 }
 
 export function normalizePlaylistTracks(data) {

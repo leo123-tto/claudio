@@ -51,7 +51,7 @@ export function sanitize(event) {
   if (clean(event.fingerprint, 80)) output.fingerprint = clean(event.fingerprint, 80);
   if (clean(event.source, 40)) output.source = clean(event.source, 40);
   if (isFillerEvent(event)) output.filler = true;
-  if (['popular', 'fresh', 'classic'].includes(clean(event.lane, 20))) output.lane = clean(event.lane, 20);
+  if (['main', 'near', 'surprise'].includes(clean(event.lane, 20))) output.lane = clean(event.lane, 20);
   if (/^[a-z]{2,12}$/.test(clean(event.scene, 12))) output.scene = clean(event.scene, 12);
   return output;
 }
@@ -155,7 +155,7 @@ export function recentFingerprints(limit = 6, events = readEvents()) {
 
 export function recentLanes(limit = 6, events = readEvents()) {
   return events
-    .filter((event) => event.type === 'recommendation' && ['popular', 'fresh', 'classic'].includes(event.lane) && !isFillerEvent(event))
+    .filter((event) => event.type === 'recommendation' && ['main', 'near', 'surprise'].includes(event.lane) && !isFillerEvent(event))
     .slice(-limit)
     .map((event) => event.lane);
 }

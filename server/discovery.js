@@ -4,39 +4,31 @@ import { config } from './config.js';
 import * as ncm from './ncm.js';
 import { VERSION_RE } from './ncm.js';
 import { DISCOVERY_LANES, parseFavoriteSongs } from './recommendation.js';
+import { readEvents } from './events.js';
+import { actionOf, artistsOf, deriveTagProfile, soft } from './tag-profile.js';
+import { activeTasteEvents } from './profile.js';
 
+// 私有候选池（包 2，2026-12-04 起）：不再拉网易云热歌榜和各语种榜单，只从老板自己的口味长出来——
+//   本命深挖（高分歌手按发行时间翻，不看热度）· 标签定向（盒子模型按高分标签组合提名，解析时才验能不能放）
+//   · 相似延伸（只拿他点过喜欢 / 收藏 / 听完的歌当种子找相似）。旧爱重逢不进池，排序时从收藏里现挑。
+// 排序在 server/tag-profile.js 的 rankPrivatePool；池子只管「有哪些歌」。
 const FILE = path.join(config.paths.cache, 'discovery-pool.json');
 const MAX_AGE_MS = 24 * 60 * 60 * 1000;
-const CACHE_VERSION = 2;
-const CHART_FETCH_LIMIT = 20;
-const CHART_KEEP = 15;
+const CACHE_VERSION = 3;
+const DEEP_ARTISTS = 2;
+const DEEP_KEEP = 4;
 const RETRY_MIN_MS = 30 * 1000;
 const RETRY_MAX_MS = 10 * 60 * 1000;
+// 旧版本池子里的榜单歌（热歌榜、各语种榜），读出时一律丢掉
+export const CHART_SOURCES = Object.freeze(new Set(['netease-hot', 'netease-korean', 'netease-japanese', 'netease-western', 'netease-hk-tw', 'netease-classic-zh']));
+export const PRIVATE_SOURCES = Object.freeze(['deep-cut', 'tag-guided', 'seeded']);
 let refreshing = null;
 let retry = null;
 let retryDelay = RETRY_MIN_MS;
+let nominator = null;
 
-export const DISCOVERY_CHARTS = Object.freeze({
-  popular: [{ id: '3778678', source: 'netease-hot', lane: 'popular' }],
-  fresh: [
-    { id: '745956260', source: 'netease-korean', lane: 'fresh' },
-    { id: '5059661515', source: 'netease-japanese', lane: 'fresh' },
-    { id: '2809513713', source: 'netease-western', lane: 'fresh' },
-  ],
-  classic: [
-    { id: '112504', source: 'netease-hk-tw', lane: 'classic' },
-    { id: '4395559', source: 'netease-classic-zh', lane: 'classic' },
-  ],
-});
-
-export function chartsForRefresh(date = new Date()) {
-  const day = Math.floor(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / 86400000);
-  return [
-    DISCOVERY_CHARTS.popular[0],
-    DISCOVERY_CHARTS.fresh[((day % DISCOVERY_CHARTS.fresh.length) + DISCOVERY_CHARTS.fresh.length) % DISCOVERY_CHARTS.fresh.length],
-    DISCOVERY_CHARTS.classic[((day % DISCOVERY_CHARTS.classic.length) + DISCOVERY_CHARTS.classic.length) % DISCOVERY_CHARTS.classic.length],
-  ];
-}
+// 标签定向流的提名函数（index.js 接上盒子模型）；没接就跳过这一流
+export function useNominator(fn) { nominator = typeof fn === 'function' ? fn : null; }
 
 function songKey(song) {
   return `${String(song?.title || '').trim().toLocaleLowerCase()}|${String(song?.artist || '').trim().toLocaleLowerCase()}`;
@@ -54,66 +46,97 @@ function readCache() {
   } catch { return { updatedAt: null, songs: [], version: CACHE_VERSION }; }
 }
 
-export function collectPoolSongs({ similar = [], charts = [], favorites = [], existing = [] } = {}) {
-  const favoriteKeys = new Set(favorites.map(songKey));
+const isChart = (song) => CHART_SOURCES.has(song?.source);
+
+export function collectPoolSongs({ deepCuts = [], guided = [], similar = [], favorites = [], existing = [], heard = [] } = {}) {
+  const skip = new Set([...favorites, ...heard].map(songKey));
   const unique = new Map();
-  const add = (song, { source, lane } = {}) => {
+  const add = (song, source) => {
     const title = String(song?.title || '').trim();
     const artist = String(song?.artist || '').trim();
     const key = songKey({ title, artist });
-    if (!key || key === '|' || favoriteKeys.has(key) || unique.has(key)) return;
+    if (!key || key === '|' || skip.has(key) || unique.has(key)) return;
+    if (CHART_SOURCES.has(source)) return;
     // 翻唱、Live、DJ 版、「xx版」不进池：大脑会照抄池里的歌名（带「翻自」），放出来是网友翻唱
     if (VERSION_RE.test(`${title} ${song?.album || ''}`)) return;
-    const safeLane = DISCOVERY_LANES.includes(lane) ? lane : (DISCOVERY_LANES.includes(song?.lane) ? song.lane : '');
-    unique.set(key, {
-      title,
-      artist,
-      source: source || song?.source || 'netease-similar',
-      ...(safeLane ? { lane: safeLane } : {}),
-    });
+    unique.set(key, { title, artist, source: source || 'seeded', ...(song?.seed ? { seed: song.seed } : {}) });
   };
-  for (const song of similar) add(song, { source: 'netease-similar' });
-  for (const group of charts) {
-    for (const song of (group.songs || []).slice(0, CHART_KEEP)) add(song, { source: group.source, lane: group.lane });
-  }
-  for (const song of existing) add(song, { source: song.source, lane: song.lane });
+  for (const song of deepCuts) add(song, 'deep-cut');
+  for (const song of guided) add(song, 'tag-guided');
+  for (const song of similar) add(song, 'seeded');
+  for (const song of existing) add(song, song.source === 'netease-similar' ? 'seeded' : song.source);
   return [...unique.values()].slice(0, 200);
 }
 
 export function getDiscoveryPool(limit = 40) {
-  // 旧池子里已经混进去的翻唱也滤掉（池子一天才刷一次）
-  return readCache().songs.filter((song) => !VERSION_RE.test(`${song.title} ${song.album || ''}`)).slice(0, limit);
+  // 旧池子里已经混进去的翻唱和榜单歌也滤掉（池子一天才刷一次）
+  return readCache().songs
+    .filter((song) => !isChart(song) && !VERSION_RE.test(`${song.title} ${song.album || ''}`))
+    .map(({ lane, ...song }) => (DISCOVERY_LANES.includes(lane) ? { ...song, lane } : song))
+    .slice(0, limit);
 }
 
-function pickSeeds(favorites, count = 4) {
-  const pool = favorites.slice();
+function pickRandom(items, count, rng = Math.random) {
+  const pool = items.slice();
   const picked = [];
-  while (pool.length && picked.length < count) {
-    picked.push(pool.splice(Math.floor(Math.random() * pool.length), 1)[0]);
-  }
+  while (pool.length && picked.length < count) picked.push(pool.splice(Math.floor(rng() * pool.length), 1)[0]);
   return picked;
 }
 
-async function loadCharts(favorites, client, onSuccess) {
-  const favoriteKeys = new Set(favorites.map(songKey));
-  const charts = chartsForRefresh();
-  return Promise.all(charts.map(async (chart) => {
+// 老板自己的口味：种子歌（红心 > 听完 > 收藏）、高分歌手、听过的歌（深挖时不再给）
+export function privateTaste({ events = [], favorites = [], now = new Date() } = {}) {
+  const liked = [];
+  const completed = [];
+  const heard = [];
+  for (const event of events) {
+    if (!event?.song?.title) continue;
+    const action = actionOf(event);
+    if (action === 'like') liked.push(event.song);
+    else if (action === 'complete' || action === 'replay') completed.push(event.song);
+    if (['play_started', 'play_completed', 'skip'].includes(event.type)) heard.push(event.song);
+  }
+  const profile = deriveTagProfile(events, { favorites, now });
+  const disliked = new Set(activeTasteEvents(events).filter((e) => actionOf(e) === 'dislike').map((e) => songKey(e.song)));
+  const topArtists = [...profile.artists].filter(([, item]) => soft(item.raw) > 20)
+    .sort((a, b) => b[1].raw - a[1].raw).map(([name]) => name);
+  return {
+    seeds: [...liked, ...completed, ...favorites].filter((song) => !disliked.has(songKey(song))),
+    likedFirst: liked.length,
+    topArtists,
+    heard,
+  };
+}
+
+function pickSeeds(taste, count = 4, rng = Math.random) {
+  const unique = new Map();
+  for (const song of taste.seeds) if (!unique.has(songKey(song))) unique.set(songKey(song), song);
+  const list = [...unique.values()];
+  // 一半从红心 / 听完的歌里挑（更新鲜的口味），一半从全部（含收藏）里挑
+  const recentPart = pickRandom(list.slice(0, Math.max(taste.likedFirst, 8)), Math.ceil(count / 2), rng);
+  const rest = list.filter((song) => !recentPart.includes(song));
+  return [...recentPart, ...pickRandom(rest, count - recentPart.length, rng)];
+}
+
+async function loadDeepCuts(taste, client, onSuccess, rng = Math.random) {
+  const heard = new Set(taste.heard.map(songKey));
+  const artists = pickRandom(taste.topArtists.slice(0, 8), DEEP_ARTISTS, rng);
+  const groups = await Promise.all(artists.map(async (name) => {
     try {
-      const tracks = await client.playlistTracks(chart.id, { limit: CHART_FETCH_LIMIT });
+      const hits = await client.search(name, 5);
       onSuccess();
-      const songs = [];
-      for (const song of tracks) {
-        const key = songKey(song);
-        if (!key || key === '|' || favoriteKeys.has(key)) continue;
-        songs.push({ title: song.title, artist: song.artist });
-        if (songs.length >= CHART_KEEP) break;
-      }
-      return { ...chart, songs };
+      const hit = hits.find((song) => artistsOf(song).includes(name) && song.artistIds?.length);
+      const index = hit ? artistsOf(hit).indexOf(name) : -1;
+      const id = hit?.artistIds?.[index] ?? hit?.artistIds?.[0];
+      if (!id) return [];
+      const songs = await client.artistSongs(id, { limit: 100 });
+      onSuccess();
+      return pickRandom(songs.filter((song) => !heard.has(songKey(song)) && !VERSION_RE.test(`${song.title} ${song.album || ''}`)), DEEP_KEEP, rng);
     } catch (error) {
-      console.warn(`[discovery] 榜单失败 ${chart.id}:`, error.message);
-      return { ...chart, songs: [] };
+      console.warn(`[discovery] 深挖失败 ${name}:`, error.message);
+      return [];
     }
   }));
+  return groups.flat();
 }
 
 function scheduleRetry(options) {
@@ -135,8 +158,14 @@ async function refresh(options) {
   let successfulCalls = 0;
   const onSuccess = () => { successfulCalls += 1; };
   const favorites = readFavorites();
-  const seeds = pickSeeds(favorites);
-  const groups = await Promise.all(seeds.map(async (seed) => {
+  const taste = privateTaste({ events: options.events(), favorites });
+  const seeds = pickSeeds(taste);
+  if (!seeds.length && !taste.topArtists.length) {
+    // 还没有任何口味种子（新装、没导入收藏）：不去网易云瞎找，也不当失败反复重试
+    console.log('[discovery] 还没有收藏或听过的歌，私有候选池先空着');
+    return [];
+  }
+  const similarGroups = await Promise.all(seeds.map(async (seed) => {
     try {
       const hits = await client.search(`${seed.title} ${seed.artist}`, 3);
       onSuccess();
@@ -144,21 +173,29 @@ async function refresh(options) {
       if (!hit?.id) return [];
       const songs = await client.similarSongs(hit.id);
       onSuccess();
-      return songs;
+      return songs.map((song) => ({ ...song, seed: `${seed.title} — ${seed.artist}` }));
     } catch (error) {
       console.warn(`[discovery] 种子失败 ${seed.title}:`, error.message);
       return [];
     }
   }));
-  const charts = await loadCharts(favorites, client, onSuccess);
+  const deepCuts = await loadDeepCuts(taste, client, onSuccess);
   if (!successfulCalls) {
     scheduleRetry(options);
     throw new Error('发现池刷新失败：网易云暂不可用');
   }
+  let guided = [];
+  const nominate = options.nominate === undefined ? nominator : options.nominate;
+  if (nominate) {
+    try { guided = (await nominate({ avoid: [...favorites, ...taste.heard] })) || []; }
+    catch (error) { console.warn('[discovery] 标签定向提名失败：', String(error?.message || error).slice(0, 120)); }
+  }
   const songs = collectPoolSongs({
-    similar: groups.flat(),
-    charts,
+    deepCuts,
+    guided,
+    similar: similarGroups.flat(),
     favorites,
+    heard: taste.heard,
     existing: readCache().songs,
   });
   fs.mkdirSync(path.dirname(FILE), { recursive: true });
@@ -167,24 +204,24 @@ async function refresh(options) {
     version: CACHE_VERSION,
     updatedAt: new Date().toISOString(),
     seeds,
-    charts: charts.map(({ id, source, lane }) => ({ id, source, lane })),
     songs,
   }, null, 2));
   fs.renameSync(temp, FILE);
-  console.log(`[discovery] 候选池已刷新：${songs.length} 首（相似 + 流行/新风格/老歌）`);
+  const count = (source) => songs.filter((song) => song.source === source).length;
+  console.log(`[discovery] 私有候选池已刷新：${songs.length} 首（深挖 ${count('deep-cut')}、标签定向 ${count('tag-guided')}、相似延伸 ${count('seeded')}；不含榜单）`);
   return songs;
 }
 
-export function ensureDiscoveryPool({ force = false, client = ncm, setTimeoutFn = setTimeout, clearTimeoutFn = clearTimeout } = {}) {
+export function ensureDiscoveryPool({ force = false, client = ncm, setTimeoutFn = setTimeout, clearTimeoutFn = clearTimeout, events = () => readEvents(), nominate } = {}) {
   if (refreshing) return refreshing;
   const cache = readCache();
   const age = cache.updatedAt ? Date.now() - new Date(cache.updatedAt).getTime() : Infinity;
   const current = cache.version === CACHE_VERSION;
-  const hasLanes = cache.songs.some((song) => song.lane);
-  if (!force && current && hasLanes && cache.songs.length >= 20 && age < MAX_AGE_MS) {
+  const charted = cache.songs.some(isChart);
+  if (!force && current && !charted && cache.songs.length >= 20 && age < MAX_AGE_MS) {
     return Promise.resolve({ songs: cache.songs, refreshed: false });
   }
-  refreshing = refresh({ client, setTimeoutFn, clearTimeoutFn })
+  refreshing = refresh({ client, setTimeoutFn, clearTimeoutFn, events, nominate })
     .then((songs) => {
       if (retry) retry.clearTimeoutFn(retry.timer);
       retry = null;

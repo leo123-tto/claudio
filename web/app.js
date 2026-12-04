@@ -24,7 +24,7 @@ const el = {};
   'nowTitle', 'nowMeta', 'nowState', 'nowQuality',
   'prevBtn', 'playBtn', 'nextBtn', 'stopBtn', 'dislikeBtn', 'favBtn', 'vol',
   'curTime', 'durTime', 'bar', 'barFill', 'queueCount',
-  'liveTag', 'lanePill', 'laneText', 'chatMode', 'chatModeTag', 'chatModeExit', 'driveListen', 'connMsg', 'stream', 'nowPlaying', 'moodInput', 'voiceBtn', 'sleepBtn', 'sleepBadge', 'sendBtn', 'connState',
+  'liveTag', 'lanePill', 'laneText', 'laneNote', 'chatMode', 'chatModeTag', 'chatModeExit', 'driveListen', 'connMsg', 'stream', 'nowPlaying', 'moodInput', 'voiceBtn', 'sleepBtn', 'sleepBadge', 'sendBtn', 'connState',
   'meter', 'bdA', 'bdB', 'chat', 'chatLog', 'chatToggle', 'memoryPanel', 'memoryText',
   'fullscreenBtn', 'airplayBtn',
   'settingsBtn', 'settingsBackdrop', 'settingsClose', 'settingsResult', 'saveSettingsBtn',
@@ -516,6 +516,7 @@ function showLane(state, message = '', degraded = false) {
   if (!view) return;
   clearTimeout(laneTimer);
   laneStarting = state === 'starting';
+  setLaneNote(view.note);
   // 聊天还在等口播开口：5090 冷启动要两分钟，这次不等了先放歌；起来了或出错，从现在起再给正常的等待
   if (watchdog && !responseHeard) {
     if (laneStarting && streamPending) skipChatVoice();
@@ -531,12 +532,17 @@ function showLane(state, message = '', degraded = false) {
   el.lanePill.dataset.label = view.label;
   el.lanePill.title = view.detail || '';
   el.lanePill.classList.remove('hidden', 'open');
-  if (view.holdMs) laneTimer = setTimeout(() => { laneStarting = false; laneSticky = false; el.lanePill.classList.add('hidden'); }, view.holdMs);
+  if (view.holdMs) laneTimer = setTimeout(() => { laneStarting = false; laneSticky = false; setLaneNote(''); el.lanePill.classList.add('hidden'); }, view.holdMs);
+}
+// 播放区那一行：冷启动时说一句，起来了或出错就收起（顶栏小点照旧）
+function setLaneNote(text = '') {
+  el.laneNote.textContent = text;
+  el.laneNote.classList.toggle('hidden', !text);
 }
 // 口播真念出来了：临时的提示收起来；降级这类常驻的留着
 function laneHeard() {
   if (laneSticky && laneShown !== 'starting') return;
-  el.lanePill.classList.add('hidden'); clearTimeout(laneTimer);
+  el.lanePill.classList.add('hidden'); clearTimeout(laneTimer); setLaneNote('');
 }
 // 点开看原因（手机上没有悬停）
 el.lanePill.addEventListener('click', () => {
@@ -2176,7 +2182,6 @@ async function requestNext() {
   if (paused) { pausedWork.set('claim', requestNext); return; }
   if (stopped || sleepAfterTrack || pendingEpisode || claimTask || heldClaims.size) return;
   clearTimeout(claimPoll); claimPoll = null;
-  if (!earOrigin) beginEar('next');
   const gen = playbackGen;
   const id = claimId ||= uuid();
   const task = { claimId: id, serverGeneration };
@@ -2264,7 +2269,8 @@ function maybeEnterPending(remain = 0) {
     return;
   }
   const tts = ep.queue?.find((q) => q.type === 'tts');
-  if (ep.voice?.status === 'pending' && remain > 0) return;
+  // 语音档在冷启动（约 1 分半）：这期不等口播，照常交叉淡入放歌；起来后下一期再带口播
+  if (ep.voice?.status === 'pending' && remain > 0 && !laneStarting) return;
   // iPhone：口播一出声就停歌，所以快放完才开始念（念前有 SAY_LEAD_S 的空当），别截掉尾巴
   const sayAt = volumeFixed() ? SAY_LEAD_S + IOS_GAP_S : 8;
   if (tts && ep.voice?.status !== 'skipped' && (voice.readyState >= 3 || !slots.get(active)) && remain <= sayAt) {
@@ -2283,10 +2289,10 @@ function maybeEnterPending(remain = 0) {
   const span = volumeFixed() ? IOS_GAP_S : crossfadeDuration(slots.get(active)?.item?.meta, ep.queue?.[first]?.meta) / 1000;
   if (remain > span || (tts && ep.voice?.status !== 'skipped' && remain > 0)) return;
   pendingEpisode = null; claimId = null; clearTimeout(voicePoll);
-  if (ep.say && ep.voice?.status === 'pending') reportVoiceSkip('not-ready-at-end');
+  if (ep.say && ep.voice?.status === 'pending') reportVoiceSkip(laneStarting ? 'lane-starting' : 'not-ready-at-end');
   ep.voice = { status: 'skipped' };
   ep.queue = ep.queue.filter((q) => q.type !== 'tts');
-  logChat('claudio', shownSay(ep)); if (ep.say) setState('语音没赶上，先放歌');
+  logChat('claudio', shownSay(ep)); if (ep.say) setState(laneStarting ? '语音在启动，先放歌' : '语音没赶上，先放歌');
   if (first >= 0) startMusic(ep.queue[0], 0, { episode: ep, holder });
   else { releaseClaim(holder); continueRadio(); }
 }
@@ -2538,7 +2544,8 @@ function switchByUser(target) {
   });
 }
 function previousPlayback() { switchByUser(Math.max(0, idx - 1)); }
-function nextPlayback() { switchByUser(idx + 1); }
+// 按下一首才开始计「多久听到声音」；后台自动领下一期不算（以前从自动领取算起，量出 85 秒这种假等待）
+function nextPlayback() { beginEar('next'); switchByUser(idx + 1); }
 function stopPlayback() {
   newGeneration();
   stopped = true; paused = false; started = false;

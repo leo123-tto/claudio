@@ -11,8 +11,8 @@ import {
   buildRecommendationBrief,
   laneBrief,
   parseFavoriteSongs,
-  sampleDiscoveryPool,
 } from './recommendation.js';
+import { privateRecommendation } from './private-recs.js';
 import {
   currentProfile,
   dislikedSongs as readDislikedSongs,
@@ -117,15 +117,18 @@ function mergeSongs(primary = [], extra = []) {
 
 const LANE_LABEL = {
   bridge: '口味桥接',
-  popular: '当下流行',
-  fresh: '新风格',
-  classic: '老内容',
+  main: '主力精准',
+  near: '邻近延伸',
+  surprise: '意外盲盒',
 };
 
 function formatPool(songs = []) {
   return songs.map((song) => {
     const label = LANE_LABEL[song.lane] || LANE_LABEL.bridge;
-    return `- [${label}] ${song.title} — ${song.artist}`;
+    // 私有排序给的匹配分和标签（大脑据此挑；不是事实，口播别念标签）
+    const extra = [Number.isFinite(song.match) ? `匹配 ${song.match}` : '', song.tags?.length ? song.tags.join(' · ') : '', song.vault ? '旧爱重逢：收藏里很久没放的' : '']
+      .filter(Boolean).join('｜');
+    return `- [${label}] ${song.title} — ${song.artist}${extra ? `（${extra}）` : ''}`;
   }).join('\n') || '（暂无）';
 }
 
@@ -159,7 +162,7 @@ function explicitSongRequest(input = '') {
   return /(播放|放一下|放首|来一首|想听).{1,30}/.test(text);
 }
 
-function profileText(profile) {
+function profileText(profile, tagText = '') {
   const likedArtists = profile.artists.filter((item) => item.score > 0).slice(0, 10)
     .map((item) => `${item.artist}(${item.score})`).join('、');
   const avoidedArtists = profile.artists.filter((item) => item.score < 0).slice(-8)
@@ -169,6 +172,7 @@ function profileText(profile) {
   return [
     likedArtists ? `正向歌手信号：${likedArtists}` : '',
     avoidedArtists ? `负向歌手信号：${avoidedArtists}` : '',
+    tagText,
   ].filter(Boolean).join('\n') || '（行为画像刚开始积累，先参考口味档案）';
 }
 
@@ -186,11 +190,15 @@ export function buildPromptBundle({ userInput = '', mood = '', sleep = null, now
   const profile = currentProfile();
   const messages = recentMessages(20);
   const persona = loadPersona();
+  // 发现位按概率抽（见 recommendation.js 的 LANE_ODDS）：种子 = 小时 + 已推荐过几期，同一期重建提示词结果不变（好命中缓存），下一期换
+  const allEvents = readEvents();
+  const recCount = allEvents.filter((event) => event.type === 'recommendation').length;
   const brief = buildRecommendationBrief({
     mode: settings.recommendation.mode,
     messages,
     recentFingerprints: recentFingerprints(),
     recentLanes: recentLanes(),
+    rng: seededRng(`lane|${now.getFullYear()}-${now.getMonth() + 1}-${now.getDate()}-${now.getHours()}|${recCount}`),
   });
   const lane = laneBrief(brief.discoveryLane);
   // 睡前最后一段（定时剩 5 分钟内，或听众说要睡了之后的头一段）用每晚的结束语收尾；一晚只说一次
@@ -236,9 +244,18 @@ export function buildPromptBundle({ userInput = '', mood = '', sleep = null, now
   // 先排除程序会拦下的歌，避免候选池反复引导空节目。
   const excludedPoolKeys = new Set([...recentSongs, ...banned].map(songKey));
   const eligiblePool = mergeSongs(getDiscoveryPool(200)).filter((song) => !excludedPoolKeys.has(songKey(song)));
-  const pool = withFacts(sampleDiscoveryPool(eligiblePool, lane.lane, {
+  // 私有加权排序（包 2）：按他自己的标签 / 歌手分排出前 12 首（主力 8 + 邻近 3 + 意外 1），种子按小时固定，好命中前缀缓存
+  const ranked = privateRecommendation({
+    pool: eligiblePool,
+    exclude: excludedPoolKeys,
+    favorites: favoriteSongs,
+    events: allEvents,
+    scene: scene.key,
+    recentArtists,
     rng: seededRng(`pool|${hourKey}|${lane.lane}`),
-  }));
+    now,
+  });
+  const pool = withFacts(ranked.songs);
 
   const outputContract = `JSON 字段顺序必须是 say、intent、action、actionValue、play、reason、memoryCandidates、memoryRef：
 {"say":"中文口播","intent":"chat","action":"none","actionValue":0,"play":[],"reason":"意图与选择依据","memoryCandidates":[],"memoryRef":null}
@@ -249,8 +266,8 @@ export function buildPromptBundle({ userInput = '', mood = '', sleep = null, now
 - action：control 时只能是 pause / resume / next / previous / stop / favorite / dislike / volume_up / volume_down / volume_set；其他意图必须是 none。
 - actionValue：仅 volume_set 时填 0–100，其余填 0。
 - play：只有 recommend 才能给歌曲，默认给 3 个候选；听众明确提出正向曲风、乐器或情绪要求时给 5 个候选，所有候选都须满足要求，宁可少给。仅排除某类音乐不启用 5 个候选。chat 和 control 必须给 []，绝不能因为对话里提到“歌”就自动推荐。按 play 顺序只播放前两首，其余仅是不可播时的备选；say 只可按顺序提到前两首，不能提备选。
-- play 每一项固定写成 {"title":"歌名","artist":"歌手","discoveryType":"adjacent","lane":"fresh","bridgeFrom":"从哪条偏好接过来","score":80}。title、artist 必填，写网易云上的原名，不加书名号，不写 Live / 伴奏 / 翻唱版。网易云没有版权的歌手（如周杰伦）不要选，放不出来。
-- discoveryType 只能是 familiar / adjacent / explore；score 是 0–100 的综合适配分。发现位的歌可加 lane：popular / fresh / classic。
+- play 每一项固定写成 {"title":"歌名","artist":"歌手","discoveryType":"adjacent","lane":"main","bridgeFrom":"从哪条偏好接过来","score":80}。title、artist 必填，写网易云上的原名，不加书名号，不写 Live / 伴奏 / 翻唱版。网易云没有版权的歌手（如周杰伦）不要选，放不出来。
+- discoveryType 只能是 familiar / adjacent / explore；score 是 0–100 的综合适配分。从候选池选的歌把 lane 照抄：main / near / surprise。
 - memoryCandidates：只记录听众这次亲自表达的新证据，格式 {"key":"类别","value":"事实","evidence":"原话依据"}；没有就 []。
 - memoryRef：这一期口播如果引用了「可提往事」里的某一条，填它的 id（形如 n_ab12cd34）；没引用就 null。最多一条，而且那条挂的歌必须出现在 play 的前两首里，否则不要引用。`;
 
@@ -264,18 +281,19 @@ export function buildPromptBundle({ userInput = '', mood = '', sleep = null, now
     ? `\n此刻是${scene.label}：桥接和发现位都必须符合「此刻场景」的要求，不符就不选（发现位可以换成符合场景的新歌或老歌）。`
     : '';
   const automaticRules = (hasPositiveStyle ? `这次是自动推荐，intent=recommend，action=none。\n${styleRules}` : `这次是自动推荐。两首歌里要有一首口味桥接，再有一首本期发现位「${lane.name}」。
-发现位按当下流行、新风格、老内容轮换。本期是 ${lane.name}：${lane.hint}
+候选池是按他自己的口味权重排好的（不看大众热度），分三轨：主力精准 / 邻近延伸 / 意外盲盒。本期发现位是 ${lane.name}：${lane.hint}
 起手指纹：语言=${brief.openingFingerprint.language}，能量=${brief.openingFingerprint.energy}，方向=${brief.openingFingerprint.familiarity}。
 硬要求：
-1. 收藏原曲只用来理解口味。听众没有点名时，不要直接选收藏原曲。
-2. 3 个候选里必须有一首口味桥接：discoveryType=adjacent，bridgeFrom 写清它从哪条已知偏好接过来，而且不是收藏原曲。
-3. 再必须有一首本期发现位，lane=${lane.lane}，discoveryType=explore。popular 用热歌榜里他没听过的；fresh 用明显不同的语种或曲风；classic 用 2016 年前的老歌或经典原唱，不要新歌。
+1. 收藏原曲只用来理解口味。听众没有点名时，不要直接选收藏原曲；候选池里标了「旧爱重逢」的那首例外，可以放。
+2. 3 个候选里必须有一首口味桥接：从候选池标了「主力精准」的里选，discoveryType=adjacent，lane=main，bridgeFrom 写清它从哪条已知偏好接过来，而且不是收藏原曲。
+3. 再必须有一首本期发现位，lane=${lane.lane}，discoveryType=${lane.lane === 'main' ? 'adjacent' : 'explore'}，从候选池标了「${lane.name}」的里选。
+3.1 自动推荐只从候选池里选，不要拿池外的热门歌、榜单歌充数；池里匹配分越高越贴他的口味。候选池少于 6 首时才可以选池外同样贴合「偏爱的标签」的歌。
 4. 最近听过和今天已经播过的不重复；最近 5 位歌手尽量不重复。禁播清单里的歌不要再选，除非听众这次明确点名。
 5. 不选翻唱、Live、DJ 版、各种「xx版」，写原唱原名。`) + sceneFirst;
 
   const chatRules = `听众刚说了话。你既是能放歌的私人 DJ，也是可以日常交流的陪伴者。按以下优先级判断：
 1. 普通聊天、倾诉、问问题、评价当前歌：intent=chat，action=none，play=[]。认真回应内容，让当前歌继续，绝不强行转成推荐。他说好听、喜欢、记下，只是在记这首，不要因此换歌。
-2. 明确要求推荐、换一批、想听某种音乐或点具体歌曲：intent=recommend，action=none，${hasPositiveStyle ? '给 5 个候选，全部满足明确要求；桥接、发现位轮换和起手指纹都让位于本次要求。' : '给 3 个候选。听众说了要哪种（语言、年代、歌手、场景，比如粤语老歌、跑步、某位歌手）时，3 首都必须符合，候选池里不符的歌不用，桥接和发现位让位；只说换一首、没说要哪种时，才留一首口味桥接，并掺进新风格、当下流行或老内容。没有点名时不要照搬收藏原曲。'}明确点了某首具体歌时才允许命中收藏原曲。
+2. 明确要求推荐、换一批、想听某种音乐或点具体歌曲：intent=recommend，action=none，${hasPositiveStyle ? '给 5 个候选，全部满足明确要求；桥接、发现位轮换和起手指纹都让位于本次要求。' : '给 3 个候选。听众说了要哪种（语言、年代、歌手、场景，比如粤语老歌、跑步、某位歌手）时，3 首都必须符合，候选池里不符的歌不用，桥接和发现位让位；只说换一首、没说要哪种时，才留一首口味桥接，再掺一首和他口味只差一维、或他少听但没讨厌过的方向（不要拿榜单热歌充数）。没有点名时不要照搬收藏原曲。'}明确点了某首具体歌时才允许命中收藏原曲。
 3. 要操作软件播放器：intent=control，play=[]，action 对应暂停、继续、下一首、上一首、停止、收藏、不喜欢或音量。可用功能只有 pause/resume/next/previous/stop/favorite/dislike/volume_up/volume_down/volume_set，不要编造其他按钮。
 不确定时优先 chat，不要擅自换歌。回应要像熟悉的朋友，直接自然，不复述规则。`;
 
@@ -305,12 +323,12 @@ export function buildPromptBundle({ userInput = '', mood = '', sleep = null, now
     '## 你们的关系（决定怎么说话，不要说出来）\n' + relationText(relation, { length: false }),
     banned.length ? '## 禁播（自动推荐不要再选，听众可以要求恢复）\n' + formatSongs(banned) : '',
     favoriteSample.length ? '## 收藏曲口味样本（只作锚点，自动推荐严禁照搬原曲）\n' + formatSongs(favoriteSample) : '',
-    '## 结构化行为画像（分数越高越偏爱，负数表示避开）\n' + profileText(profile),
+    '## 结构化行为画像（分数越高越偏爱，负数表示避开）\n' + profileText(profile, ranked.profileText),
     '## 最近听过（硬避重；含今天播过的，程序还会再滤一遍）\n' + formatSongs(recentSongs.map(({ title, artist }) => ({ title, artist }))),
     // 点歌不给候选池：实测大脑会照抄池里的歌（点陈奕迅给张信哲、点粤语老歌给池里的国语歌）；程序兜底仍会用池子。
     pool.length && !userInput ? '## 候选池\n' + (hasPositiveStyle
       ? '仅作参考，轨位和起手方向让位于本次明确要求；不符要求的歌不用。\n'
-      : `按轨标注。本期发现位是${lane.name}。选一首口味桥接，再选一首本期发现位；也可以提出池外更好的歌，但 lane 要标对。\n`) + formatPool(pool) : '',
+      : `按他自己的口味权重排好、按轨标注（括号里是匹配分和标签，只供你挑歌，不是要念的内容）。本期发现位是${lane.name}。选一首口味桥接，再选一首本期发现位，lane 照抄。\n`) + formatPool(pool) : '',
     recentDjLines.length ? '## 最近几段口播（开头、结尾、句式和意象都不得复用）\n' + recentDjLines.join('\n') : '',
     userLines.length ? '## 听众最近两小时说过的话（只作背景；标了「已经回过」的别再接，也别拿他的原话当开场）\n' + userLines.map((line) => `- ${line}`).join('\n') : '',
     '## 本次最高优先级任务\n' + (userInput ? chatRules : automaticRules),

@@ -37,9 +37,9 @@ test('用户评价当前歌曲时能识别明确喜欢或明确反感', () => {
 test('推荐事件可以记下发现轨，其余多余字段仍丢掉', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'claudio-events-'));
   const store = createEventStore(path.join(dir, 'events.jsonl'));
-  const saved = store.append({ type: 'recommendation', lane: 'classic', fingerprint: 'warm-indie', source: 'discovery' });
+  const saved = store.append({ type: 'recommendation', lane: 'near', fingerprint: 'warm-indie', source: 'discovery' });
   store.append({ type: 'recommendation', lane: 'billboard', fingerprint: 'warm-indie' });
-  assert.equal(saved.lane, 'classic');
+  assert.equal(saved.lane, 'near');
   assert.equal(store.read()[1].lane, undefined);
   fs.rmSync(dir, { recursive: true, force: true });
 });
@@ -69,10 +69,10 @@ test('取消收藏事件可记账，垫歌不占下一期发现轨和开头统�
   const saved = store.append({ type: 'unfavorite', source: 'button', song: { title: 'A', artist: '甲' } });
   assert.equal(saved.type, 'unfavorite');
   const events = [
-    { type: 'recommendation', lane: 'classic', fingerprint: 'real' },
-    { type: 'recommendation', lane: 'fresh', fingerprint: 'filler', source: 'filler' },
+    { type: 'recommendation', lane: 'near', fingerprint: 'real' },
+    { type: 'recommendation', lane: 'surprise', fingerprint: 'filler', source: 'filler' },
   ];
-  assert.deepEqual(recentLanes(6, events), ['classic']);
+  assert.deepEqual(recentLanes(6, events), ['near']);
   assert.deepEqual(recentFingerprints(6, events), ['real']);
 });
 

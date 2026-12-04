@@ -135,17 +135,17 @@ test('G11 严格一轮有一首就不放宽近期', async () => {
 
 test('G11 第四第五首进入解析并救回，分数与发现位不能挤掉前两个可播模型选项', async () => {
   const play = Array.from({ length: 5 }, (_, index) => song(`候选${index + 1}`, {
-    lane: index === 4 ? 'classic' : 'fresh', score: index * 20,
+    lane: index === 4 ? 'near' : 'surprise', score: index * 20,
   }));
   const base = services.ncm.resolve;
   services.ncm.resolve = async (candidate, options) => ({ ...await base(candidate, options),
     playable: candidate.playOrder >= 3 });
-  const ep = await finalizeEpisode(plan(play), { recommendation: pianoRecommendation({ discoveryLane: 'classic' }) });
+  const ep = await finalizeEpisode(plan(play), { recommendation: pianoRecommendation({ discoveryLane: 'near' }) });
   assert.deepEqual(resolved, play.map((item) => item.title));
   assert.deepEqual(titles(ep), ['候选4', '候选5']);
   resolved = [];
   services.ncm.resolve = base;
-  const all = await finalizeEpisode(plan(play), { recommendation: pianoRecommendation({ discoveryLane: 'classic',
+  const all = await finalizeEpisode(plan(play), { recommendation: pianoRecommendation({ discoveryLane: 'near',
     poolSongs: [song('高分池', { genre: '钢琴', mood: '安静', score: 999 })] }) });
   assert.deepEqual(titles(all), ['候选1', '候选2']);
 });
@@ -262,8 +262,8 @@ test('G11 零歌结构化诊断含解析错误及超时，限制长度且不含 
 
 test('G11 无正向风格时仍按打分与桥接、发现位挑两首', async () => {
   const play = [song('低分桥', { score: 1 }), song('高分桥', { score: 99 }),
-    song('发现', { score: 2, lane: 'classic' })];
-  const ep = await finalizeEpisode(plan(play), { recommendation: { discoveryLane: 'classic' } });
+    song('发现', { score: 2, lane: 'near' })];
+  const ep = await finalizeEpisode(plan(play), { recommendation: { discoveryLane: 'near' } });
   assert.deepEqual(titles(ep), ['高分桥', '发现']);
 });
 test('G15 零歌诊断区分限流与普通不可播，两处淘汰都不混用原因', async () => {
@@ -388,16 +388,16 @@ test('G7 零歌自动节目不进缓冲、不合成，按失败退避重试', as
 
 test('点歌时大脑点名的歌先找、先放，不被发现池的歌挤出候选', async () => {
   const play = [
-    { title: '大哥', artist: '卫兰', discoveryType: 'explore', lane: 'classic', score: 80 },
-    { title: '至少还有你', artist: '林忆莲', discoveryType: 'explore', lane: 'classic', score: 78 },
-    { title: '喜帖街', artist: '谢安琪', discoveryType: 'explore', lane: 'classic', score: 76 },
+    { title: '大哥', artist: '卫兰', discoveryType: 'explore', lane: 'near', score: 80 },
+    { title: '至少还有你', artist: '林忆莲', discoveryType: 'explore', lane: 'near', score: 78 },
+    { title: '喜帖街', artist: '谢安琪', discoveryType: 'explore', lane: 'near', score: 76 },
   ];
   const poolSongs = [
     ...['池桥一', '池桥二', '池桥三', '池桥四'].map((title) => ({ title, artist: '池歌手', discoveryType: 'adjacent', score: 90 })),
-    ...['池流行一', '池流行二', '池流行三'].map((title) => ({ title, artist: '池歌手', lane: 'popular', score: 90 })),
+    ...['池流行一', '池流行二', '池流行三'].map((title) => ({ title, artist: '池歌手', lane: 'main', score: 90 })),
   ];
   const ep = await finalizeEpisode({ intent: 'recommend', say: '来两首粤语老歌。', play },
-    { recommendation: { poolSongs, discoveryLane: 'popular' }, chat: true });
+    { recommendation: { poolSongs, discoveryLane: 'main' }, chat: true });
   assert.deepEqual(titles(ep), ['大哥', '至少还有你']);
   assert.deepEqual(resolved.slice(0, 3), ['大哥', '至少还有你', '喜帖街']);
 });
@@ -440,12 +440,12 @@ test('点名歌手的歌都放不了：不拿发现池里别人的歌补，直�
   const play = ['一', '二', '三'].map((t) => ({ title: `甲${t}`, artist: '甲歌手', discoveryType: 'explore' }));
   const poolSongs = ['池一', '池二'].map((title) => ({ title, artist: '乙歌手', discoveryType: 'adjacent', score: 90 }));
   const ep = await finalizeEpisode({ intent: 'recommend', say: '甲歌手的歌，先听《甲一》，再听《甲二》。', play },
-    { recommendation: { poolSongs, discoveryLane: 'popular' }, chat: true, userInput: '放首甲歌手的歌' });
+    { recommendation: { poolSongs, discoveryLane: 'main' }, chat: true, userInput: '放首甲歌手的歌' });
   assert.deepEqual(titles(ep), []);
   assert.equal(ep.say, '甲歌手的歌这会儿拿不到，先接着听这首。');
   assert.equal(resolved.some((t) => t.startsWith('池')), false);
   // 没点名歌手（只说换一首）时，发现池照旧补位
   const loose = await finalizeEpisode({ intent: 'recommend', say: '换一批。', play },
-    { recommendation: { poolSongs, discoveryLane: 'popular' }, chat: true, userInput: '换一首' });
+    { recommendation: { poolSongs, discoveryLane: 'main' }, chat: true, userInput: '换一首' });
   assert.equal(titles(loose).length > 0, true);
 });

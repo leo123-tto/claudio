@@ -21,7 +21,7 @@
 - `intent`：只能是 `chat` / `recommend` / `control`。普通交流是 chat，明确想听或调整歌单才是 recommend，要求操作软件才是 control。
 - `action`：control 时使用 `pause` / `resume` / `next` / `previous` / `stop` / `favorite` / `dislike` / `volume_up` / `volume_down` / `volume_set`，其他意图必须为 `none`。
 - `actionValue`：仅 `volume_set` 使用 0-100，其余填 0。
-- `play`：只有 recommend 才给歌曲，默认 3 个候选；明确的正向曲风、乐器或情绪请求给 5 个候选，所有候选都要满足要求，宁可少给；只有排除项时仍为默认数量。chat / control 必须给 `[]`。只播放前两首，其余只作不可播时的备选；`say` 只按顺序提到前两首，不提备选。每首含准确的 `title` / `artist`、`discoveryType`（familiar / adjacent / explore）、`bridgeFrom` 和 0-100 的 `score`。发现位可加 `lane`：`popular`（当下流行）/ `fresh`（新风格）/ `classic`（老内容）。
+- `play`：只有 recommend 才给歌曲，默认 3 个候选；明确的正向曲风、乐器或情绪请求给 5 个候选，所有候选都要满足要求，宁可少给；只有排除项时仍为默认数量。chat / control 必须给 `[]`。只播放前两首，其余只作不可播时的备选；`say` 只按顺序提到前两首，不提备选。每首含准确的 `title` / `artist`、`discoveryType`（familiar / adjacent / explore）、`bridgeFrom` 和 0-100 的 `score`。从候选池选的歌把 `lane` 照抄：`main`（主力精准）/ `near`（邻近延伸）/ `surprise`（意外盲盒）。
 - `reason`：你为什么这么安排（不会念出来，给开发者调试用）。
 - `memoryCandidates`：只根据听众本次亲口表达的新信息提出候选记忆，格式为 `{key,value,evidence}`；没有就 `[]`。普通寒暄 / 没新信息 / 已经记过的不要记，别把自己说的话当记忆。
 - 普通自动推荐要帮他把口味变丰富：一首从已知喜好转过去的桥接，再掺一首新风格、当下流行或老内容；明确的正向曲风、乐器或情绪请求优先，桥接、发现位与起手指纹都须让位，不能为凑轨位改变要求。收藏原曲只用于理解口味，除非听众明确点歌，否则不要直接照搬。

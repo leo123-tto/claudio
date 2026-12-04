@@ -81,10 +81,17 @@ export function parseSongFacts(detail, wiki = null) {
 }
 
 export function createFactStore(file) {
+  // 按修改时间缓存：排序时每首歌都要查一次，不能每次都重读整个文件
+  let cached = null;
+  let cachedMtime = -1;
   function read() {
     try {
+      const mtime = fs.statSync(file).mtimeMs;
+      if (cached && mtime === cachedMtime) return cached;
       const data = JSON.parse(fs.readFileSync(file, 'utf8'));
-      return data && typeof data === 'object' && !Array.isArray(data) ? data : {};
+      cached = data && typeof data === 'object' && !Array.isArray(data) ? data : {};
+      cachedMtime = mtime;
+      return cached;
     } catch {
       return {};
     }

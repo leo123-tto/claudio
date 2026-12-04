@@ -66,7 +66,8 @@ import {
   notebookIsSource,
 } from './notebook.js';
 import { filterCandidates, orderByPlayOrder, pickDiverse, rankCandidates, selectDiverseShortlist } from './recommendation.js';
-import { ensureDiscoveryPool } from './discovery.js';
+import { ensureDiscoveryPool, getDiscoveryPool, useNominator } from './discovery.js';
+import { createNominator, noteSongs, startTagging, tasteTagRouter } from './private-recs.js';
 import { episodeCandidates } from './episode-candidates.js';
 import { createFavoritesStore } from './favorites.js';
 import { renderTasteDigest } from './taste-digest.js';
@@ -195,7 +196,9 @@ function commitEpisode(ep, userInput = '') {
   if (!ep.muted && !ep.friendRec && ep.say) state.addMessage('claudio', ep.say);
   const recommendation = historyDetails.get(ep) || {};
   if (recommendation.fingerprint && ep.queue.some((item) => item.type === 'song')) {
-    const playedLane = ep.queue.map((item) => item.meta?.lane).find((lane) => ['popular', 'fresh', 'classic'].includes(lane));
+    // 发现位优先记邻近 / 意外（桥接那首也带 main，不能让它盖掉）
+    const lanes = ep.queue.map((item) => item.meta?.lane);
+    const playedLane = ['surprise', 'near', 'main'].find((lane) => lanes.includes(lane));
     logEvent({ type: 'recommendation', fingerprint: recommendation.fingerprint,
       source: recommendation.mode, lane: playedLane || recommendation.discoveryLane });
   }
@@ -500,6 +503,7 @@ export async function finalizeEpisode(result, {
   }
   let songs = await select(false);
   if (result.intent === 'recommend' && styleMode && !songs.length) songs = await select(true);
+  noteSongs(songs); // 要放的歌排进后台打标（包 2，已打过的跳过）
   const emptyRecommendation = result.intent === 'recommend' && !songs.length;
   if (emptyRecommendation) {
     // 不记录模型原文、提示词或解析错误，字段也防止夹带直链。
@@ -1299,6 +1303,9 @@ app.post('/api/friends/:action', (req, res) => {
   sendFriends(res, friendsLink.post(action, body));
 });
 
+// 包 2 / 包 3：标签偏好读写（GET / POST /api/taste/tags），手动调整后旧节目作废重备
+app.use(tasteTagRouter({ favorites: () => favoritesStore.list(), onChange: () => noteTasteChanged(), scene: () => currentScene().key }));
+
 app.get('/api/profile', (_req, res) => {
   const profile = currentProfile();
   res.json({
@@ -1820,12 +1827,22 @@ if (process.env.CLAUDIO_NO_LISTEN !== '1') server.listen(config.port, config.hos
   startWeather(); // 后台拉天气 + 每 30 分钟刷新（注入选歌 prompt）
   // 定期检查只更新发现池，新池从下一期生效。
   setInterval(() => {
-    ncm.withNcmSource('pool', () => ensureDiscoveryPool()).catch((error) => console.warn('[discovery]', error.message));
+    ncm.withNcmSource('pool', () => ensureDiscoveryPool()).catch((error) => console.warn('[discovery]', error.message))
+      .finally(() => noteSongs([...favoritesStore.list(), ...getDiscoveryPool(200)]));
   }, 60 * 60 * 1000).unref();
+  // 私有标签加权（包 2）：标签定向提名和后台打标都走家里盒子；前台点歌、后台在备节目时打标让路
+  const boxBusy = () => Boolean(activeChat) || episodeBuffer.snapshot().generating;
+  useNominator(createNominator({ favorites: () => favoritesStore.list(), busy: boxBusy }));
+  startTagging({
+    busy: boxBusy,
+    favorites: () => favoritesStore.list(),
+    pool: () => getDiscoveryPool(200),
+  });
   warmPc5090();
   ncm.withNcmSource('pool', () => ensureDiscoveryPool())
     .then((result) => {
       if (!result?.refreshed) return;
+      noteSongs(result.songs || []);
       episodeBuffer.invalidate();
       setTimeout(ensureNext, 20);
     })
