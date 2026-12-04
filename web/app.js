@@ -14,7 +14,7 @@ import { createCovers, createChatStrip, wireImmersive, BUBBLE_LINE, fmtTime, pai
 import { createQualityMenu } from './quality-menu.js';
 import { initSide } from './side.js';
 import { createListenLog } from './listen-meter.js';
-import { showToast } from './toast.js';
+import { showToast, setToastText, tagFeedback } from './toast.js';
 
 // Claudio · 点阵电台播放器
 // 两路音乐与独立口播混音；声音编排不依赖窗口绘制。
@@ -704,7 +704,8 @@ function reportListeningEvent(type, extra = {}, { beacon = false } = {}) {
   if (beacon && navigator.sendBeacon) {
     try { if (navigator.sendBeacon('/api/events', new Blob([body], { type: 'application/json' }))) return; } catch { /* 下面走 fetch */ }
   }
-  fetch('/api/events', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body, keepalive: true }).catch(() => {});
+  return fetch('/api/events', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body, keepalive: true })
+    .then((res) => res.json()).catch(() => null); // 要回话的（不喜欢报标签名）接着用，别的不管
 }
 
 // ── 实听秒表：每首歌一个 playId，只算真听到的秒数，每满 30 秒发一次心跳，切歌 / 停止 / 关页补交零头 ──
@@ -2564,15 +2565,17 @@ function dislikeCurrent() {
   if (item?.type !== 'song') return;
   const song = { title: item.meta.title, artist: item.meta.artist };
   const queued = idx; // 撤销时回到这首
-  reportListeningEvent('dislike', { song, discoveryType: item.meta.discoveryType, source: 'button' });
+  const reported = reportListeningEvent('dislike', { song, discoveryType: item.meta.discoveryType, source: 'button' });
   for (const session of songSessions.values()) session.forceReason = 'stopped'; // 已经明确表态，切走不再另算秒切
   el.dislikeBtn.classList.remove('btn-press'); void el.dislikeBtn.offsetWidth; el.dislikeBtn.classList.add('btn-press');
   try { navigator.vibrate?.(15); } catch { /* 不支持震动 */ }
   nextPlayback(); setState('记住了，以后不放这首。');
-  showToast({
+  const toast = showToast({
     text: '不再放这首', ms: 4500,
     action: { label: '撤销', onClick: () => undoDislike(song, queued) },
   });
+  // 服务端回来说这首的标签动了哪几枚，浮条换成「不再放这首 · 清澈女声 −，华语抒情 −」
+  reported?.then((data) => { const said = tagFeedback(data?.tags, '−'); if (said) setToastText(toast, `不再放这首 · ${said}`); });
 }
 function undoDislike(song, queued) {
   reportListeningEvent('undo_dislike', { song, source: 'button' });
@@ -2587,14 +2590,18 @@ function undoDislike(song, queued) {
 function favoriteCurrent({ toggle = false } = {}) {
   const item = currentSongItem();
   if (!item || item.type !== 'song') return false;
-  const on = favoriteMeta(item.meta, { toggle });
+  let toast = null;
+  const on = favoriteMeta(item.meta, { toggle, onResult: (data) => { // 服务端回来说这首的标签，浮条换成「已记下：清澈女声 +，华语抒情 +」
+    const said = on ? tagFeedback(data?.tags, '+') : '';
+    if (said) setToastText(toast, `已记下：${said}`);
+  } });
   paintHeart(el.favBtn, on, { pulse: true }); // 收藏瞬间心跳
   if (on) { try { navigator.vibrate?.(15); } catch { /* 不支持震动 */ } }
-  showToast({ text: on ? '已喜欢' : '已取消喜欢', ms: 2800 });
+  toast = showToast({ text: on ? '已喜欢' : '已取消喜欢', ms: 2800 });
   return true;
 }
 // 收藏 / 取消收藏一首（当前这首，或队列、最近听过里的）；返回现在是不是收藏着
-function favoriteMeta(meta, { toggle = false } = {}) {
+function favoriteMeta(meta, { toggle = false, onResult = null } = {}) {
   const k = songKey(meta);
   if (toggle && favs.has(k)) favs.delete(k); else favs.add(k);
   localStorage.setItem('claudio-favs', JSON.stringify([...favs]));
@@ -2602,7 +2609,7 @@ function favoriteMeta(meta, { toggle = false } = {}) {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ title: meta.title, artist: meta.artist, discoveryType: meta.discoveryType,
       ...(!favs.has(k) ? { remove: true } : meta.friendRec ? { friendRec: meta.friendRec } : {}) }),
-  }).catch(() => {});
+  }).then((res) => (onResult ? res.json().then(onResult) : null)).catch(() => {});
   const current = currentSongItem();
   if (current && songKey(current.meta) === k) { el.favBtn.classList.toggle('fav-on', favs.has(k)); paintHeart(el.favBtn, favs.has(k)); }
   return favs.has(k);

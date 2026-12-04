@@ -67,7 +67,7 @@ import {
 } from './notebook.js';
 import { filterCandidates, orderByPlayOrder, pickDiverse, rankCandidates, selectDiverseShortlist } from './recommendation.js';
 import { ensureDiscoveryPool, getDiscoveryPool, useNominator } from './discovery.js';
-import { createNominator, noteSongs, startTagging, tasteTagRouter } from './private-recs.js';
+import { createNominator, feedbackTags, noteSongs, startTagging, tasteTagRouter } from './private-recs.js';
 import { episodeCandidates } from './episode-candidates.js';
 import { createFavoritesStore } from './favorites.js';
 import { renderTasteDigest } from './taste-digest.js';
@@ -1304,7 +1304,15 @@ app.post('/api/friends/:action', (req, res) => {
 });
 
 // 包 2 / 包 3：标签偏好读写（GET / POST /api/taste/tags），手动调整后旧节目作废重备
-app.use(tasteTagRouter({ favorites: () => favoritesStore.list(), onChange: () => noteTasteChanged(), scene: () => currentScene().key }));
+// 连点几枚胶囊：旧节目立刻作废，重备等 1.2 秒没有新的调整再开始，免得每点一下重来一遍
+let tagRebuildTimer = null;
+function noteTagOverrideChanged() {
+  noteTasteChanged({ rebuild: false });
+  clearTimeout(tagRebuildTimer);
+  tagRebuildTimer = setTimeout(() => ensureNext(), 1200);
+  tagRebuildTimer.unref?.();
+}
+app.use(tasteTagRouter({ favorites: () => favoritesStore.list(), onChange: noteTagOverrideChanged, scene: () => currentScene().key }));
 
 app.get('/api/profile', (_req, res) => {
   const profile = currentProfile();
@@ -1356,15 +1364,17 @@ app.post('/api/events', (req, res) => {
     const event = logEvent(body);
     if (TIME_TYPES.has(event.type)) statsStore.ingest(event);
     if (event.type === 'skip') onSkipEvent();
+    let tags;
     if (['dislike', 'explicit_dislike'].includes(event.type)) {
       if (event.song?.title) banStore.add(event.song);
+      tags = feedbackTags(event.song);
       noteTasteChanged();
     }
     if (event.type === 'undo_dislike') {
       if (event.song?.title) banStore.remove(event.song);
       noteTasteChanged();
     }
-    res.json({ ok: true, event: { id: event.id, type: event.type, at: event.at } });
+    res.json({ ok: true, event: { id: event.id, type: event.type, at: event.at }, ...(tags ? { tags } : {}) });
   } catch (error) {
     res.status(400).json({ ok: false, error: String(error?.message ?? error) });
   }
@@ -1705,7 +1715,7 @@ app.post('/api/fav', (req, res) => {
   const remembered = artist ? favoritesStore.rememberSong({ title, artist }) : null;
   noteTasteChanged();
   console.log(`[收藏] ${title} — ${artist}（曲库 ${remembered?.total ?? count} 首，${remembered?.added ? '新记下' : '已在库里'}）`);
-  res.json({ ok: true, count, added: remembered?.added ?? 0 });
+  res.json({ ok: true, count, added: remembered?.added ?? 0, tags: feedbackTags({ title, artist }) });
 });
 
 app.get('/api/next', async (req, res) => {

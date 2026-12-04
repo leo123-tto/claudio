@@ -191,8 +191,9 @@ claudio/
    ├─ notebook-drawer.js     # 笔记本页内抽屉（两版共用）：点「笔记本」入口不跳页、歌不停；抽屉里是 /notebook 的主体，逻辑还是 notebook.js
    ├─ listen-meter.js        # 实听秒表（个人版）：按进度条位置增量记账，暂停 / 卡顿 / 往前拖 / 往回拖都不白赚；锁屏回来按墙钟核对；每满 30 秒一次心跳，切歌 / 停止 / 关页补交零头（sendBeacon）
    ├─ stats-view.js          # 统计页签的渲染：今天 / 本周 / 总共、7 天柱、新发现、喜欢率、前三歌手、常听时段；没数据的块不出现
-   ├─ toast.js               # 喜欢 / 不喜欢的回响条（不喜欢带 4.5 秒「撤销」）
-   ├─ side.js                # 个人版「队列 / 最近听过 / 统计」：≥1440 宽是右侧常驻栏，窄屏是顶栏历史键的面板；最近听过只存本机 localStorage（claudio-recent）；统计页签读 /api/stats
+   ├─ toast.js               # 喜欢 / 不喜欢的回响条（不喜欢带 4.5 秒「撤销」）；服务端回了 tags 就把文字换成「已记下：清澈女声 +，华语抒情 +」（不喜欢是「不再放这首 · … −」）
+   ├─ taste-view.js          # 口味标签卡（统计页底部：最偏爱 4 枚 / 躲开 3 枚）和「调整口味」面板（原位替换统计页，每枚标签四态胶囊：多来点 / 照旧 / 少来点 / 别推，点一下就 POST /api/taste/tags）
+   ├─ side.js                # 个人版「队列 / 最近听过 / 统计」：≥1440 宽是右侧常驻栏，窄屏是顶栏历史键的面板；最近听过只存本机 localStorage（claudio-recent）；统计页签读 /api/stats 和 /api/taste/tags
    ├─ viewport.js            # 开合 / 分屏适配（iPhone Duo 等，两版共用）：矮屏里对话条不占行、输入框左边一枚气泡键点开；口播小卡进矮屏默认收成一行
    ├─ window-mode.js         # 沉浸歌词（顶栏按钮 / F 进，Esc / 轻点空白退）：能网页全屏就全屏，iPhone Safari 等不给就页面内铺满；闲置隐藏控件
    └─ styles.css
@@ -290,7 +291,8 @@ MVP 4 条 → 全功能 6 条：
 | GET | `/media/:id` | 本地音频缓存里的歌（LRU 400 MB） | ✅ |
 | WS | `/stream` | `hello`（epoch / buffered）· `nextReady` · `voiceReady` · `episodesInvalidated`（换口味后旧节目作废）· `sayRevised`（开驾驶模式后备好的下一段口播改短了）· `scheduled`（定时节目，已替前端领取，带 `claimId`）· `sayDraft`（口播稿写完先出文字）· `sayReady` / `sayFailed` · `lyrics` · `ttsLane`（5090 语音档 starting / busy / ready / offline / error）· `handoff`（某台设备开始响，其他设备暂停） | ✅ |
 | GET | `/proxy` | 网易云直链同源代理（真频谱 + seek；白名单防 SSRF） | ✅ |
-| POST | `/api/fav` | 收藏当前歌（落库进品味）；`remove:true` 取消收藏 | ✅ |
+| POST | `/api/fav` | 收藏当前歌（落库进品味）；`remove:true` 取消收藏；回 `tags`（这首歌最有口味的 2 枚标签，浮条用，没打过标签就没有） | ✅ |
+| GET / POST | `/api/taste/tags` | 口味标签：GET 每枚标签的自动分 / 手动状态；POST `{tag, state: more\|less\|block\|auto}` 写 `cache/tag-overrides.json`，旧节目立刻作废、1.2 秒没有新调整再重备 | ✅ |
 | GET | `/api/favorites` | 当前本机口味曲库数量 | ✅ |
 | POST | `/api/favorites/import` | 网易云歌单链接 / ID 合并导入口味曲库 | ✅ |
 | GET | `/api/memory` | 读旧长期记忆（迁移后基本只作回滚） | ✅ |
@@ -318,7 +320,7 @@ MVP 4 条 → 全功能 6 条：
 | POST | `/api/playback` | `{deviceId, deviceName, playing, song, position, queue}`：设备上报；开始响时 WS 推 `handoff`，别的设备自己停 | ✅ |
 | GET | `/api/friends` | 好友互荐：自己的好友、收到的、发出的（发出的不给看被跳过）、今天还能推几首。个人版转给公用版内部口（`FRIENDS_URL`），没配回 404 | ✅ |
 | POST | `/api/friends/:action` | `code` 生成好友码（15 分钟、用一次）· `add {code}` · `remove / block / unblock {id}` · `profile {nick, accept}` · `recommend {to, song, note}`（附言 ≤30 字，本地规则不过整条不发）· `like {rec}` · `drop / recover {rec}`（推荐问了没听先存着 / 找回；个人版另有 `played {rec}`，歌真响了才报）。公用版另有 `GET /api/friends/dropped` | ✅ |
-| POST | `/api/events` | 网页上报行为。`play_heartbeat`（每 30 秒）和 `play_stopped`（点停止 / 点不喜欢）只进听歌账本、不进流水日志也不打分；`play_completed` / `skip` 带 `playId`、`deltaSec`、实听的 `listenedSec`；`undo_dislike` 解开禁播并撤掉那条不喜欢 | ✅ |
+| POST | `/api/events` | 网页上报行为。`play_heartbeat`（每 30 秒）和 `play_stopped`（点停止 / 点不喜欢）只进听歌账本、不进流水日志也不打分；`play_completed` / `skip` 带 `playId`、`deltaSec`、实听的 `listenedSec`；`undo_dislike` 解开禁播并撤掉那条不喜欢；`dislike` 回 `tags`（浮条报标签名用） | ✅ |
 | GET | `/api/stats` | 听歌统计：today / week（含 7 天柱）/ total / discoveries / likeRate / topArtists / busyHours | ✅ |
 | GET | `/api/taste` | 读用户口味档案（标签偏好见 `/api/taste/tags`） | 未实现 |
 | GET | `/api/plan/today` | 今日节目编排 | 未实现 |

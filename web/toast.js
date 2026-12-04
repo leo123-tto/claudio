@@ -27,3 +27,16 @@ export function showToast({ text, ms = 2800, action = null } = {}) {
   timer = setTimeout(hideToast, ms);
   return node;
 }
+
+// 回响条冒出来之后才拿到标签名：同一条还在就换字，不重置计时
+export function setToastText(target, text) {
+  if (!target || target !== node || !text) return;
+  const label = target.querySelector('span');
+  if (label) label.textContent = text;
+}
+
+// 点喜欢 / 不喜欢后服务端回的标签 → 「清澈女声 +，华语抒情 +」；还没打过标签就空
+export function tagFeedback(tags, sign) {
+  const words = (Array.isArray(tags) ? tags : []).map((t) => t?.word).filter(Boolean);
+  return words.length ? words.map((w) => `${w} ${sign}`).join('，') : '';
+}

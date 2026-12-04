@@ -27,7 +27,9 @@ const visualSource = [
   visualModule('quality-menu', 'createQualityMenu'),
   // 队列 / 最近听过只管界面，引擎测试里用空壳
   'const initSide = () => ({ noteSong() {}, refresh() {} });',
-  'const showToast = (options) => { (globalThis.__toasts ||= []).push(options); };',
+  'const showToast = (options) => { (globalThis.__toasts ||= []).push(options); return options; };',
+  'const setToastText = (toast, text) => { if (toast) toast.text = text; };',
+  visualModule('toast', 'tagFeedback'),
   visualModule('listen-meter', 'createListenLog'),
   visualModule('voice-stream', 'attachVoice'),
   visualModule('handoff', 'deviceIdentity'),

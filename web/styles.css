@@ -982,6 +982,32 @@ body.fullscreen .app { height: 100vh; height: 100dvh; margin-block: 0; }
 .stat-note { margin: 2px 2px 0; font-size: 12.5px; line-height: 1.6; color: var(--fg-2); }
 .stat-extra:empty { display: none; }
 
+/* 口味标签卡（统计页底部）和「调整口味」面板（原位替换统计页，返回键回统计） */
+.taste-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.taste-edit { min-height: 32px; padding: 0 2px; font-size: 12.5px; color: var(--fg-2); white-space: nowrap; }
+.taste-edit:hover { color: var(--fg); }
+.taste-line { display: flex; align-items: baseline; gap: 10px; margin-top: 10px; }
+.taste-tag { flex: none; width: 2.6em; font-size: 11.5px; color: var(--fg-3); }
+.taste-chips { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.taste-chip { padding: 3px 10px; border: 1px solid var(--line-strong); border-radius: 999px; font-size: 13px; line-height: 1.5; color: var(--fg); }
+.taste-chip.love { border-color: rgba(215, 25, 33, 0.55); }
+.taste-chip.avoid { border-style: dashed; color: var(--fg-2); }
+.taste-bar { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; gap: 12px; padding-bottom: 6px; background: var(--sheet); -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px); }
+.side-stats .taste-bar { background: var(--bg); }
+.taste-bar h3 { margin: 0; font-size: 14px; font-weight: 600; }
+.taste-group { display: flex; flex-direction: column; gap: 4px; padding-top: 6px; }
+.taste-row { display: grid; grid-template-columns: minmax(64px, 7.5em) minmax(0, 1fr); align-items: center; gap: 8px; }
+.taste-word { font-size: 13px; line-height: 1.3; overflow-wrap: anywhere; }
+.taste-seg { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 2px; padding: 2px; border: 1px solid var(--line); border-radius: 10px; background: var(--fill); }
+.taste-seg button { height: 30px; padding: 0; border-radius: 8px; font-size: 12px; color: var(--fg-3); white-space: nowrap; transition: background 0.15s, color 0.15s; }
+.taste-seg button:hover { color: var(--fg); }
+.taste-seg button[aria-checked="true"] { background: var(--fg); color: var(--bg); font-weight: 600; }
+.taste-seg[data-state="more"] button[aria-checked="true"] { background: var(--red); color: #fff; }
+.taste-seg[data-state="less"] button[aria-checked="true"] { background: var(--line-strong); color: var(--fg); }
+.taste-seg[data-state="block"] button[aria-checked="true"] { background: transparent; box-shadow: inset 0 0 0 1px var(--red); color: var(--red); }
+.taste-row:has(.taste-seg[data-state="block"]) .taste-word { color: var(--fg-3); text-decoration: line-through; }
+@media (pointer: coarse) { .taste-seg button { height: 38px; } .taste-edit { min-height: 44px; } }
+
 /* ════ iPhone Duo 四态（Safari 27.1 真实视口：合上竖 382×580、合上横 594×368、展开横 951×585、展开竖 669×867、分屏 385×571）════
    只按宽高范围分，不认机型。同一套 DOM，开合只换网格落位，歌和抽屉不动。 */
 

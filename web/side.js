@@ -2,6 +2,7 @@
 // 最近听过只存在这台设备（localStorage）；队列取自播放引擎已经排好的歌。
 import { paintHeart } from './ui.js';
 import { renderStats } from './stats-view.js';
+import { renderTasteCard, renderTasteEditor } from './taste-view.js';
 
 const KEY = 'claudio-recent';
 const LIMIT = 50;
@@ -58,18 +59,46 @@ export function initSide({ upcoming, replay, isFav, toggleFav, mascot = '/mascot
     return li;
   }
 
-  // 统计页：两处各一块容器，打开时取一次，之后最多每 20 秒再取
+  // 统计页：两处各一块容器，打开时取一次，之后最多每 20 秒再取。底部口味卡和「调整口味」面板也在这里
   let statsData = null;
+  let tasteData = null;
   let statsAt = 0;
+  let editing = false;
   async function loadStats() {
-    if (Date.now() - statsAt < STATS_EVERY) return;
+    if (Date.now() - statsAt < STATS_EVERY || editing) return;
     statsAt = Date.now();
-    try { statsData = await (await fetch('/api/stats', { cache: 'no-store' })).json(); } catch { statsData = { ok: false }; }
-    paintStats();
+    const get = async (url) => { try { return await (await fetch(url, { cache: 'no-store' })).json(); } catch { return { ok: false }; } };
+    [statsData, tasteData] = await Promise.all([get('/api/stats'), get('/api/taste/tags')]);
+    paintStats(true);
   }
-  function paintStats() {
+  async function setTaste(tag, state) {
+    try {
+      const res = await fetch('/api/taste/tags', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ tag, state }) });
+      return res.ok;
+    } catch { return false; }
+  }
+  function openEditor(on) {
+    editing = on;
+    statsAt = 0;
+    for (const node of [sideStats, sheetStats]) if (node) delete node.dataset.painted;
+    if (on) { statsAt = Date.now(); } // 刚取过，面板里用这份
+    paintStats(true);
+    if (!on) loadStats();
+    for (const node of [sideStats, sheetStats]) if (node && node.offsetParent) node.scrollTop = 0;
+  }
+  function paintStats(force = false) {
     if (tab !== 'stats') return;
-    for (const node of [sideStats, sheetStats]) if (node && node.offsetParent) renderStats(node, statsData || { ok: false });
+    for (const node of [sideStats, sheetStats]) {
+      if (!node || !node.offsetParent) continue;
+      const view = editing ? 'taste' : 'stats';
+      // 每 4 秒会走到这里：内容没变就不重画（免得滚动位置被重置、正在点的胶囊被打断）
+      if (!force && node.dataset.painted === view && node.dataset.src === String(statsAt)) continue;
+      node.dataset.painted = view; node.dataset.src = String(statsAt);
+      if (editing) { renderTasteEditor(node, tasteData, { onBack: () => openEditor(false), onSet: setTaste }); continue; }
+      renderStats(node, statsData || { ok: false });
+      const extra = node.querySelector('.stat-extra');
+      if (extra && tasteData) renderTasteCard(extra, tasteData, { onEdit: () => openEditor(true) });
+    }
   }
 
   function fill(list, empty, which) {
@@ -89,7 +118,7 @@ export function initSide({ upcoming, replay, isFav, toggleFav, mascot = '/mascot
       const btn = document.createElement('button');
       btn.type = 'button'; btn.dataset.value = key; btn.textContent = label;
       btn.setAttribute('role', 'radio');
-      btn.addEventListener('click', () => { tab = key; statsAt = 0; onPick(); refresh(); });
+      btn.addEventListener('click', () => { tab = key; statsAt = 0; editing = false; onPick(); refresh(); });
       bar.append(btn);
     }
     return bar;

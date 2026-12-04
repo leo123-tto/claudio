@@ -14,6 +14,14 @@ export const tagStore = createTagStore(undefined, { facts: (song) => factStore.l
 
 const tagsOf = (song) => tagStore.tagsOf(song);
 
+// 点喜欢 / 不喜欢时浮条要报的标签名：这首歌身上最有「口味」的 2 枚（人声编曲 > 曲风 > 情绪 > 节奏 > 语种 > 年代），还没打过标签就空
+const FEEDBACK_ORDER = ['vocal', 'genre', 'mood', 'energy', 'lang', 'era'];
+export function pickFeedbackTags(tags = [], limit = 2) {
+  const own = tags.map((tag) => ({ tag, ...splitTag(tag) }));
+  return FEEDBACK_ORDER.flatMap((dim) => own.filter((t) => t.dim === dim)).slice(0, limit).map(({ tag, word }) => ({ tag, word }));
+}
+export const feedbackTags = (song, limit = 2) => pickFeedbackTags(tagsOf(song), limit);
+
 export function currentTagProfile({ events = readEvents(), favorites = [], now = new Date() } = {}) {
   return deriveTagProfile(events, { favorites, tagsOf, now });
 }
