@@ -9,8 +9,12 @@
  *   songPace(lines) → 'slow' | 'mid' | 'fast'   按字密度：慢歌字像呼吸一样淡入，快歌字弹出来
  *   layoutLine(line, { motion, seed, base, maxW, maxH }) → { tokens, w, h }   同样输入同样输出（seek、换尺寸都能重算）
  * 界面：
- *   createCinema({ document, fetchLyric, button, defaultStyle }) → { setSong(song), setTime(t), setStyle(s), getStyle(), setScene({light, tempo, tint}), setSleep(msLeft), goodnight(ms), destroy() }
+ *   createCinema({ document, fetchLyric, pane, buttons, moodButtons, defaultStyle }) → { setSong(song), setTime(t), setStyle(s), getStyle(), getMood(), setScene({light, tempo, tint}), setSleep(msLeft), goodnight(ms), destroy() }
+ *   氛围（MOODS / resolveMood）：自动 / 明亮 / 睡前 / 极静，按钮循环，只改亮度、快慢、染色和默认预设。
  *   setTime 由播放引擎的歌词时钟每帧调（暂停、后台标签页时时钟本来就停），这里不另起常驻 RAF。
+ *   两处放：沉浸时铺满整屏（screen，挂在 .backdrop）；普通页挂进舞台栏（pane，传了 pane 才有），按栏宽排字，
+ *   不要黑边、颗粒、甩镜头拖影、烟雾、暗场底（CSS 按 data-place 关）。同一个实例来回挪，样式一处切两处一致。
+ *   fetchLyricFull(id)：逐字歌词按歌 id 缓存（连同在途请求），同一首在这一页只取一次；两个播放引擎的普通歌词也走它。
  */
 import { parseLrc, isCreditLine } from './lyrics.js';
 
@@ -28,6 +32,26 @@ export const STYLES = [...Object.keys(PRESETS), 'classic'];
 export const STYLE_NAMES = { ...Object.fromEntries(Object.entries(PRESETS).map(([k, v]) => [k, v.name])), classic: '经典' };
 export const DEFAULT_STYLE = 'float';
 const STORE_KEY = 'claudio-lyric-style';
+
+// 氛围（场景，方案见 docs/research/2026-12-04-歌词沉浸模式/场景配置_Gemini.md）：只改亮度、快慢、染色强度和默认预设。
+// 「自动」按老板本来就会做的动作猜：开了定时关 → 睡前；窗口拖窄（不是真全屏）→ 极静；22:30–06:00 进沉浸 → 柔暗兜底；其余明亮。不按设备判断。
+// 手动点过就这一次打开页面里一直用它（刷新、或关掉定时关后回到自动）。按钮按 MOODS 的顺序循环。
+export const MOODS = ['auto', 'bright', 'sleep', 'calm'];
+export const MOOD_NAMES = { auto: '自动', bright: '明亮', sleep: '睡前', calm: '极静', night: '夜间' };
+export const MOOD_SCENES = {
+  bright: {},
+  night: { light: 0.8, tempo: 0.9, tint: 0.6 }, // 只在「自动」里出现：夜里进沉浸先柔一点
+  sleep: { preset: 'float', light: 0.62, tempo: 0.72, tint: 0.25 },
+  calm: { preset: 'float', light: 0.9, tempo: 0.8, tint: 0.35 },
+};
+export const NARROW_WIDTH = 900;
+export function resolveMood({ manual = 'auto', sleepOn = false, narrow = false, immersive = false, minutes = 12 * 60 } = {}) {
+  if (manual !== 'auto' && MOOD_SCENES[manual]) return manual;
+  if (sleepOn) return 'sleep';
+  if (narrow) return 'calm';
+  if (immersive && (minutes >= 22 * 60 + 30 || minutes < 6 * 60)) return 'night';
+  return 'bright';
+}
 // 歌词时钟整体提前 0.25 秒（给滚动留余量）；逐词点亮只提前一点，入场动画刚好压在字头上
 const WORD_LEAD = 0.12;
 
@@ -395,20 +419,41 @@ function doodle(rand, lay, base, doc) {
 
 // ── 界面 ──
 
-async function defaultFetchLyric(id) {
+async function requestLyric(id) {
   const res = await fetch(`/api/lyric?id=${encodeURIComponent(id)}&full=1`, { credentials: 'same-origin' });
   if (!res.ok) throw new Error(`lyric ${res.status}`);
   const data = await res.json();
   // 个人版 {lyric, yrc, tlyric}，公用版 {lrc, yrc, tlrc}
   return { lrc: data.lyric ?? data.lrc ?? '', yrc: data.yrc || '', tlrc: data.tlyric ?? data.tlrc ?? '' };
 }
+// 按歌 id 记住（连同还在路上的请求）：换歌又切回来、口播插进来又回到这首、进出沉浸都不再打网易云；失败的不记
+const LYRIC_CACHE_MAX = 40;
+export function cachedLyric(request = requestLyric, cache = new Map()) {
+  return (id) => {
+    const key = String(id);
+    if (cache.has(key)) { const hit = cache.get(key); cache.delete(key); cache.set(key, hit); return hit; }
+    const job = Promise.resolve().then(() => request(key));
+    cache.set(key, job);
+    job.catch(() => { if (cache.get(key) === job) cache.delete(key); });
+    while (cache.size > LYRIC_CACHE_MAX) cache.delete(cache.keys().next().value);
+    return job;
+  };
+}
+export const fetchLyricFull = cachedLyric();
 
 function readStyle(win, fallback) {
   try { const v = win.localStorage.getItem(STORE_KEY); if (STYLES.includes(v)) return v; } catch { /* 隐私模式 */ }
   return fallback;
 }
 
-export function createCinema({ document: doc = globalThis.document, fetchLyric = defaultFetchLyric, host, button, defaultStyle = DEFAULT_STYLE } = {}) {
+// 舞台栏里的基准字号：跟栏宽走（浮现约 9.5%，运镜大一点），也不超过栏高的 18%；封顶 76px，免得窄栏挤、宽栏太大
+export function paneBase(motion, vw, vh) {
+  const k = motion === 'float' ? 0.095 : motion === 'column' ? 0.08 : 0.1;
+  const byH = motion === 'column' ? vh * 0.1 : vh * 0.18;
+  return Math.round(Math.max(18, Math.min(vw * k, byH, 76)));
+}
+
+export function createCinema({ document: doc = globalThis.document, fetchLyric = fetchLyricFull, host, pane, button, buttons = [], moodButtons = [], onStyle, defaultStyle = DEFAULT_STYLE } = {}) {
   const win = doc.defaultView;
   const root = doc.createElement('div');
   root.className = 'cine';
@@ -416,20 +461,35 @@ export function createCinema({ document: doc = globalThis.document, fetchLyric =
   root.innerHTML = '<canvas class="cine-fog" width="160" height="90"></canvas><div class="cine-smoke"></div>'
     + '<div class="cine-cam"><div class="cine-world"></div></div><div class="cine-card"><b></b><span></span><i><b></b><b></b><b></b></i></div>'
     + '<div class="cine-vignette"></div><div class="cine-grain"></div><div class="cine-bars"></div><div class="cine-night"></div>';
-  (host || doc.querySelector('.backdrop') || doc.body).append(root);
+  const screenHost = host || doc.querySelector('.backdrop') || doc.body;
+  const allButtons = [button, ...buttons].filter(Boolean);
+  // 现在挂在哪：沉浸 → screen；普通页有舞台栏 → pane；都不是就不干活
+  const place = () => (doc.body.classList.contains('fullscreen') ? 'screen' : pane ? 'pane' : null);
+  function mount() {
+    const p = place() || 'screen';
+    root.dataset.place = p;
+    const target = p === 'pane' ? pane : screenHost;
+    if (root.parentNode === target) return;
+    const stream = p === 'pane' ? target.querySelector(':scope > .stream') : null;
+    if (stream) stream.after(root); else target.append(root);
+  }
+  mount();
   const fog = root.querySelector('.cine-fog');
   const fogCtx = fog.getContext?.('2d');
   const cam = root.querySelector('.cine-cam');
   const world = root.querySelector('.cine-world');
   const card = root.querySelector('.cine-card');
-  let style = readStyle(win, STYLES.includes(defaultStyle) ? defaultStyle : DEFAULT_STYLE);
+  // chosen：自己选的样式（记在本机）；style：现在实际用的（氛围可以临时换默认预设，自己这次点过样式就听自己的）
+  let chosen = readStyle(win, STYLES.includes(defaultStyle) ? defaultStyle : DEFAULT_STYLE);
+  let style = chosen, pickedThisVisit = false;
+  let moodManual = 'auto', mood = 'bright', sleepOn = false, moodScene = {};
   const motion = () => PRESETS[style]?.motion || 'float';
   let song = null, timeline = { mode: 'none', lines: [] }, pace = 'mid', seed = 1;
   let token = 0, texturesMade = false;
   let current = -2, groups = new Map(), layouts = new Map(), anchors = new Map();
   let camX = 0, camY = 0, lastFrame = 0, lastFog = 0, slowFrames = 0, idleTimer = null;
   let colors = FALLBACK, tier = 'full', forcedLite = false, slow = 1, sleepSlow = 1, sleepDim = 1, scene = {};
-  const params = () => ({ ...SCENE_DEFAULTS, ...PRESETS[style], ...scene });
+  const params = () => ({ ...SCENE_DEFAULTS, ...PRESETS[style], ...moodScene, ...scene });
   // 亮度、快慢 = 预设 / 场景 × 睡眠定时（只有开了定时才会变）
   function applyMood() {
     const p = params();
@@ -448,6 +508,12 @@ export function createCinema({ document: doc = globalThis.document, fetchLyric =
     root.dataset.tier = tier;
   }
   function viewport() {
+    if (root.dataset.place === 'pane') {
+      // 舞台栏：按栏的实际大小排，字号跟栏宽走；栏藏着（量不到）就先不排
+      const vw = root.clientWidth, vh = root.clientHeight;
+      if (vw < 60 || vh < 60) return null;
+      return { vw, vh, bars: 0, base: paneBase(motion(), vw, vh) };
+    }
     const vw = win?.innerWidth || 1280, vh = win?.innerHeight || 720;
     // 宽屏全屏时上下留电影黑边（2.39:1），字排在画幅里
     const bars = PRESETS[style]?.bars && tier === 'full' && vw / vh > 1.5 ? Math.max(0, (vh - vw / 2.39) / 2) : 0;
@@ -464,21 +530,48 @@ export function createCinema({ document: doc = globalThis.document, fetchLyric =
     root.dataset.bg = preset?.bg || '';
     root.classList.toggle('grain', Boolean(preset?.grain));
     applyMood();
-    if (button) {
-      button.textContent = STYLE_NAMES[style];
-      button.title = `歌词样式：${STYLE_NAMES[style]}（L 切换）`;
+    for (const b of allButtons) {
+      b.textContent = STYLE_NAMES[style];
+      b.title = `歌词样式：${STYLE_NAMES[style]}`;
     }
   }
   function setStyle(next) {
-    if (!STYLES.includes(next) || next === style) return;
+    if (!STYLES.includes(next)) return;
+    chosen = next; pickedThisVisit = true;
+    try { win.localStorage.setItem(STORE_KEY, chosen); } catch { /* 记不住就算了 */ }
+    useStyle(next);
+  }
+  function useStyle(next) {
+    if (next === style) return;
     style = next;
-    try { win.localStorage.setItem(STORE_KEY, style); } catch { /* 记不住就算了 */ }
     applyStyle();
     wasActive = active();
     relayout();
     ensure();
+    onStyle?.(style);
   }
   function cycle() { setStyle(STYLES[(STYLES.indexOf(style) + 1) % STYLES.length]); }
+
+  function refreshMood() {
+    const minutes = new Date().getHours() * 60 + new Date().getMinutes();
+    const narrow = (win?.innerWidth || 1280) < NARROW_WIDTH && !doc.fullscreenElement;
+    mood = resolveMood({ manual: moodManual, sleepOn, narrow, immersive: doc.body.classList.contains('fullscreen'), minutes });
+    const { preset, ...rest } = MOOD_SCENES[mood] || {};
+    moodScene = rest;
+    root.dataset.mood = mood;
+    const label = moodManual === 'auto' ? MOOD_NAMES.auto : MOOD_NAMES[moodManual];
+    for (const b of moodButtons) {
+      b.textContent = label;
+      b.title = moodManual === 'auto' ? `氛围：自动（现在是${MOOD_NAMES[mood]}）` : `氛围：${label}`;
+      b.dataset.mood = mood;
+    }
+    applyMood();
+    useStyle(preset && !pickedThisVisit ? preset : chosen);
+  }
+  function cycleMood() {
+    moodManual = MOODS[(MOODS.indexOf(moodManual) + 1) % MOODS.length];
+    refreshMood();
+  }
 
   function makeTextures() {
     if (texturesMade) return;
@@ -524,8 +617,8 @@ export function createCinema({ document: doc = globalThis.document, fetchLyric =
     makeTextures();
   }
 
-  // 只在沉浸（body.fullscreen）且不是经典样式时干活：不沉浸时不取逐字歌词、不排版、不画烟雾
-  const active = () => style !== 'classic' && doc.body.classList.contains('fullscreen');
+  // 不是经典样式、而且有地方放（沉浸，或普通页的舞台栏）才干活：经典样式不取逐字歌词、不排版、不画烟雾
+  const active = () => style !== 'classic' && Boolean(place());
   let loadedFor = null;
   function ensure() {
     if (!active() || !song || loadedFor === song.id) return;
@@ -557,7 +650,8 @@ export function createCinema({ document: doc = globalThis.document, fetchLyric =
     pickTier();
     const keep = current;
     resetScene();
-    if (keep >= -1) render(keep, lastT, true);
+    const vp = viewport();
+    if (keep >= -1 && vp) render(keep, lastT, true, vp);
   }
 
   function layoutOf(i, vp) {
@@ -615,8 +709,7 @@ export function createCinema({ document: doc = globalThis.document, fetchLyric =
     return found;
   }
 
-  function render(i, t, instant = false) {
-    const vp = viewport();
+  function render(i, t, instant, vp) {
     root.style.setProperty('--bars', `${Math.round(vp.bars)}px`);
     if (i !== current) {
       current = i;
@@ -681,7 +774,7 @@ export function createCinema({ document: doc = globalThis.document, fetchLyric =
   }
 
   function drawFog(now) {
-    if (!fogCtx || PRESETS[style]?.bg !== 'fog') return;
+    if (!fogCtx || PRESETS[style]?.bg !== 'fog' || root.dataset.place === 'pane') return;
     const W = 160, H = 90, s = now / 1000;
     fogCtx.globalCompositeOperation = 'source-over';
     fogCtx.fillStyle = '#09090a';
@@ -716,6 +809,8 @@ export function createCinema({ document: doc = globalThis.document, fetchLyric =
     if (!active() || !timeline.lines.length) return;
     const t = (Number.isFinite(rawT) ? rawT : 0) - WORD_LEAD;
     lastT = t;
+    const vp = viewport();
+    if (!vp) return;
     const now = win?.performance?.now?.() ?? Date.now();
     const dt = lastFrame ? Math.min(100, now - lastFrame) : 16;
     lastFrame = now;
@@ -729,20 +824,21 @@ export function createCinema({ document: doc = globalThis.document, fetchLyric =
     idleTimer = setTimeout(() => root.classList.add('idle'), 400);
 
     const i = lineAt(t);
-    let { tx, ty } = render(i, t);
+    let { tx, ty } = render(i, t, false, vp);
     // 下一句快来了：镜头提前甩过去，字落下时镜头刚好到
     const next = timeline.lines[i + 1];
     const whipping = next && next.t - t < 0.32 && motion() !== 'float';
-    if (whipping) { const a = anchorOf(i + 1, viewport()); tx = a.x; ty = a.y; }
+    if (whipping) { const a = anchorOf(i + 1, vp); tx = a.x; ty = a.y; }
     // 跟焦：指数平滑；换句时快（甩镜头），句内慢慢跟字
     const k = 1 - Math.exp(-dt / ((whipping || Math.hypot(tx - camX, ty - camY) > 300 ? 120 : pace === 'slow' ? 700 : 450) * slow));
     const vx = (tx - camX) * k, vy = (ty - camY) * k;
     camX += vx; camY += vy;
     const speed = Math.hypot(vx, vy) / Math.max(dt, 1);
-    root.classList.toggle('whip', tier === 'full' && !reduced?.matches && speed > 1.1);
+    const inPane = root.dataset.place === 'pane';
+    root.classList.toggle('whip', !inPane && tier === 'full' && !reduced?.matches && speed > 1.1);
     // 手持感：几条慢正弦叠起来的轻微晃动
     const s = now / 1000;
-    const hand = tier === 'full' && !reduced?.matches ? 1 : 0.4;
+    const hand = (tier === 'full' && !reduced?.matches ? 1 : 0.4) * (inPane ? 0.35 : 1);
     const hx = (Math.sin(s * 0.7) * 5 + Math.sin(s * 1.9 + 1) * 2) * hand;
     const hy = (Math.cos(s * 0.55) * 4 + Math.sin(s * 1.3 + 2) * 1.5) * hand;
     const hr = Math.sin(s * 0.4) * 0.35 * hand;
@@ -754,34 +850,48 @@ export function createCinema({ document: doc = globalThis.document, fetchLyric =
   const onResize = () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(relayout, 150); };
   let resizeTimer = null;
   win?.addEventListener('resize', onResize);
-  const onKey = (event) => {
-    if (event.key?.toLowerCase() !== 'l' || event.ctrlKey || event.metaKey || event.altKey || event.repeat || event.isComposing) return;
-    if (!doc.body.classList.contains('fullscreen') || event.target?.closest?.('input, textarea, select, [contenteditable]')) return;
-    event.preventDefault();
-    cycle();
-  };
-  doc.addEventListener('keydown', onKey);
+  // 舞台栏的大小不只跟窗口变：口播小卡折叠、对话展开、侧栏出现都会改
+  const sizer = pane && win?.ResizeObserver ? new win.ResizeObserver(onResize) : null;
+  sizer?.observe(root);
   const onClick = (event) => { event.stopPropagation(); cycle(); };
-  button?.addEventListener('click', onClick);
-  // 进出沉浸：进来时补取歌词、镜头直接落位；出去时停掉背景动画
+  for (const b of allButtons) b.addEventListener('click', onClick);
+  const onMoodClick = (event) => { event.stopPropagation(); cycleMood(); };
+  for (const b of moodButtons) b.addEventListener('click', onMoodClick);
+  // 跨过 22:30 / 06:00、拖窄窗口时自动氛围跟着变
+  const moodTimer = setInterval(refreshMood, 60_000);
+  const onMoodResize = () => { clearTimeout(moodResize); moodResize = setTimeout(refreshMood, 200); };
+  let moodResize = null;
+  win?.addEventListener('resize', onMoodResize);
+  // 进出沉浸：根节点在整屏和舞台栏之间挪，补取歌词、镜头直接落位；没地方放时停掉背景动画
   const Observer = win?.MutationObserver;
-  let wasActive = false;
+  let wasActive = false, wasPlace = place();
   const watcher = Observer ? new Observer(() => {
-    const now = active();
-    if (now === wasActive) return; // 控制条藏 / 露也会改 body 的 class，只管进出沉浸
-    wasActive = now;
+    const now = active(), where = place();
+    if (now === wasActive && where === wasPlace) return; // 控制条藏 / 露也会改 body 的 class，只管进出沉浸
+    const placeChanged = where !== wasPlace;
+    wasActive = now; wasPlace = where;
+    mount();
+    if (placeChanged) refreshMood();
     if (now) { ensure(); relayout(); } else root.classList.add('idle');
   }) : null;
   watcher?.observe(doc.body, { attributes: true, attributeFilter: ['class'] });
   root.classList.add('idle');
   pickTier();
   applyStyle();
+  refreshMood();
   drawFog(0);
 
   // 睡眠定时最后 5 分钟：画面一点点压暗（到 35%）、动画放慢；到点停播时整页淡到全黑，碰一下再慢慢亮回来
   const SLEEP_WINDOW = 5 * 60_000;
+  // msLeft：剩多少毫秒；Infinity = 开着但不按时间（放完这首）；null = 关了
   function setSleep(msLeft) {
-    const k = msLeft >= 0 && msLeft <= SLEEP_WINDOW ? msLeft / SLEEP_WINDOW : 1;
+    const on = typeof msLeft === 'number' && msLeft >= 0;
+    const k = on && msLeft <= SLEEP_WINDOW ? msLeft / SLEEP_WINDOW : 1;
+    if (on !== sleepOn) {
+      sleepOn = on;
+      if (!on && moodManual !== 'auto') moodManual = 'auto'; // 关掉定时关，回到自动
+      refreshMood();
+    }
     sleepSlow = 1 + (1 - k) * 0.8;
     sleepDim = 0.35 + 0.65 * k;
     applyMood();
@@ -823,14 +933,18 @@ export function createCinema({ document: doc = globalThis.document, fetchLyric =
     setTime,
     setStyle,
     getStyle: () => style,
+    getMood: () => mood,
     root,
     destroy() {
       token += 1;
       clearTimeout(idleTimer); clearTimeout(resizeTimer);
       watcher?.disconnect();
+      sizer?.disconnect();
+      clearInterval(moodTimer); clearTimeout(moodResize);
+      win?.removeEventListener('resize', onMoodResize);
+      for (const b of moodButtons) b.removeEventListener('click', onMoodClick);
       win?.removeEventListener('resize', onResize);
-      doc.removeEventListener('keydown', onKey);
-      button?.removeEventListener('click', onClick);
+      for (const b of allButtons) b.removeEventListener('click', onClick);
       root.remove();
     },
   };

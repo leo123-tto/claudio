@@ -27,6 +27,7 @@ const visualSource = [
   visualModule('quality-menu', 'createQualityMenu'),
   // 银幕歌词、队列 / 最近听过只管界面，引擎测试里用空壳
   'const createCinema = () => ({ setSong() {}, setTime() {}, setStyle() {}, getStyle: () => "classic", setSleep() {}, setScene() {}, goodnight() {}, destroy() {} });',
+  'const fetchLyricFull = (id) => fetch(`/api/lyric?id=${encodeURIComponent(id)}`).then((r) => r.json()).then((d) => ({ lrc: d?.lyric || "" }));',
   'const initSide = () => ({ noteSong() {}, refresh() {} });',
   'const showToast = (options) => { (globalThis.__toasts ||= []).push(options); return options; };',
   'const setToastText = (toast, text) => { if (toast) toast.text = text; };',

@@ -12,7 +12,7 @@
 //   没绑定的人搜歌、取链接都走它（老板的 cookie 不进这个进程）；谁的网易云都放不了时，它再去备用音源找同一首。
 //   网易云没搜到的歌整首用备用音源的，id 是「字母前缀 + 数字」，没有封面，红心只记在这里。
 import crypto from 'node:crypto';
-import { rankHits, VERSION_RE } from '../ncm.js';
+import { rankHits, VERSION_RE, memoLyric } from '../ncm.js';
 import { createTimeoutSignal } from '../llm/openai-chat.js';
 import { requestSlot, reportCooldown } from '../ncm-shared.js';
 import { makeQuality as cleanQuality, ncmQuality, withFlacHeader } from '../audio-quality.js';
@@ -430,12 +430,14 @@ export function createNcmClient({
 
   async function lyric(id, options = {}) {
     if (!/^\d+$/.test(String(id))) return owner ? viaOwner(owner.lyric(String(id))) : '';
-    const data = await call('/lyric', { id }, options);
-    return data?.lrc?.lyric ?? '';
+    return memoLyric(`lrc:${id}`, async () => (await call('/lyric', { id }, options))?.lrc?.lyric ?? '');
   }
   // 银幕歌词：逐字 yrc + 翻译；接口不认就只回 LRC，经主实例取的备用音源也只有 LRC
   async function lyricFull(id, options = {}) {
     if (!/^\d+$/.test(String(id))) return { lrc: await lyric(id, options), yrc: '', tlrc: '' };
+    return memoLyric(`full:${id}`, () => fetchLyricFull(id, options));
+  }
+  async function fetchLyricFull(id, options) {
     const data = await call('/lyric/new', { id }, options).catch(() => null);
     if (!data?.lrc?.lyric && !data?.yrc?.lyric) return { lrc: await lyric(id, options), yrc: '', tlrc: '' };
     return { lrc: data?.lrc?.lyric ?? '', yrc: data?.yrc?.lyric ?? '', tlrc: data?.tlyric?.lyric ?? '' };

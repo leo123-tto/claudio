@@ -1,7 +1,7 @@
 // 公用版播放引擎：一个 <audio> 顺序放（口播和歌共用），队列空了就让 DJ 接着排。
 // 界面和个人版同一份（index.html / styles.css / ui.js）；这里只管公用版的播放、门口、绑定、配额、最近听过。
 import { parseLrc, createLyricView, startLyricClock, LYRIC_LEAD } from './lyrics.js';
-import { createCinema } from './lyric-cinema.js';
+import { createCinema, fetchLyricFull } from './lyric-cinema.js?v=3';
 import { createCovers, createChatStrip, wireImmersive, MASCOT, fmtTime, paintProgress, seekFraction, paintHeart, onEnter, createSayCard } from './ui.js';
 import { createQualityMenu, isLevel, minLevel, rank, stepDown } from './quality-menu.js';
 
@@ -214,7 +214,14 @@ const lyricClock = startLyricClock({
   onTick: (t) => { lyricView?.setTime(t); cinema.setTime(t); },
 });
 // 沉浸歌词的「银幕」样式（和个人版同一份）；默认悬浮，自己切过的选择记在本机
-const cinema = createCinema({ button: $('lyricStyleBtn') });
+// 普通页也放在舞台栏里；普通歌词和逐字歌词是同一个请求（同一首只取一次）
+const cinema = createCinema({
+  button: $('lyricStyleBtn'),
+  pane: document.querySelector('.stage'),
+  buttons: [$('lyricStylePane')],
+  moodButtons: [$('lyricMoodBtn'), $('lyricMoodPane')],
+  onStyle: () => requestAnimationFrame(() => lyricView?.recenter()),
+});
 function showStage(which) {
   const lyric = which === 'lyric';
   for (const [id, on] of [['lyricLine', lyric], ['djLine', which === 'dj']]) {
@@ -267,7 +274,7 @@ function bindLyrics(song) {
   cinema.setSong(song?.id ? { id: song.id, title: song.title, artist: song.artist, cover: sized(song.cover, 600) || '' } : null);
   $('lyricBox').className = 'lyric';
   $('lyricBox').textContent = [song.title, song.artist].filter(Boolean).join(' · ');
-  api(`/api/lyric?id=${encodeURIComponent(song.id)}`).then(({ lrc }) => {
+  fetchLyricFull(song.id).then(({ lrc }) => {
     const lines = parseLrc(lrc);
     if (current !== song || !lines) return;
     lyricView = createLyricView($('lyricBox'));

@@ -702,12 +702,12 @@ body.fullscreen .bd { filter: var(--bd-filter) blur(36px); animation: backdrop-d
 @keyframes backdrop-drift { from { transform: translate3d(-2%, -1%, 0) scale(1.08); } to { transform: translate3d(2%, 1%, 0) scale(1.16); } }
 
 /* ── 银幕歌词（沉浸歌词的另一种样式，web/lyric-cinema.js）：只在沉浸时、放歌（不是口播）时、这首有带时间的歌词时出现 ── */
-.lyric-style { display: none; }
-body.fullscreen .lyric-style {
+.lyric-style, .lyric-mood { display: none; }
+body.fullscreen :is(.lyric-style, .lyric-mood) {
   display: inline-flex; align-items: center; flex: none; height: 28px; padding: 0 11px; border: 1px solid var(--line); border-radius: 999px;
   font-size: 12px; line-height: 1; color: var(--fg-2); white-space: nowrap; background: transparent;
 }
-body.fullscreen .lyric-style:hover { color: var(--fg); border-color: var(--line-strong); }
+body.fullscreen :is(.lyric-style, .lyric-mood):hover { color: var(--fg); border-color: var(--line-strong); }
 .cine {
   --cine-ink: #edeae4; --cine-glow: 236, 240, 255; --cine-accent: #e6c48a; --cine-accent-glow: 255, 205, 130; --bars: 0px;
   position: absolute; inset: 0; overflow: hidden; background: #09090a;
@@ -826,6 +826,48 @@ body.fullscreen.lyric-cine:has(.cine.ready):has(.stage .line.song.active) .now {
 .cine[data-bg="dots"] .cine-line.vertical .tok.key.on::before { left: 12%; right: 12%; top: -0.28em; bottom: auto; width: auto; height: 2px; }
 .cine[data-tier="lite"] .cine-smoke { animation-duration: 120s; }
 .cine.idle .cine-smoke, .cine.idle .cine-grain { animation-play-state: paused; }
+/* ── 普通页：银幕歌词放在舞台栏里（data-place="pane"）。没有暗场底、黑边、颗粒、拖影、烟雾，字用页面的前景色；
+   放歌、这首有带时间的歌词时替掉旧的滚动歌词，口播和没歌词的歌照旧走原来的舞台 ── */
+.cine[data-place="pane"] {
+  --cine-ink: var(--fg); --cine-glow: 255, 255, 255;
+  position: relative; inset: auto; flex: 1 1 auto; min-height: 0; display: none;
+  background: none !important; opacity: 1; visibility: visible; pointer-events: none;
+  -webkit-mask-image: linear-gradient(to bottom, transparent, #000 9%, #000 91%, transparent);
+  mask-image: linear-gradient(to bottom, transparent, #000 9%, #000 91%, transparent);
+}
+body:not(.fullscreen).lyric-cine .stage:has(.line.song.active) > .cine.ready { display: block; }
+body:not(.fullscreen).lyric-cine .stage:has(.line.song.active):has(> .cine.ready) > .stream { display: none; }
+.cine[data-place="pane"] .cine-cam { opacity: var(--light, 1); transition: opacity 1.2s ease; }
+.cine[data-place="pane"] :is(.cine-fog, .cine-smoke, .cine-vignette, .cine-grain, .cine-bars, .cine-night, .cine-doodle) { display: none; }
+.cine[data-place="pane"] .tok { text-shadow: none; }
+.cine[data-place="pane"] .tok.sung { text-shadow: 0 0 0.4em rgba(var(--cine-glow), 0.28); }
+.cine[data-place="pane"] .tok.accent.sung { text-shadow: 0 0 0.4em rgba(var(--cine-accent-glow), 0.3); }
+.cine[data-place="pane"][data-tier="full"] .cine-line.past { filter: blur(3px); }
+.cine[data-place="pane"][data-motion="float"] .cine-line.past { transform: translate3d(0, -22cqh, 0) scale(0.62) !important; }
+.cine[data-place="pane"] .cine-trans { font-size: clamp(11px, 2.6cqw, 16px); }
+.cine[data-place="pane"] .cine-card > b { font-size: clamp(18px, 5cqw, 34px); text-shadow: none; }
+.cine[data-place="pane"] .cine-card span { font-size: clamp(11px, 2cqw, 13px); }
+.cine[data-place="pane"][data-bg="dots"] {
+  background: radial-gradient(circle, color-mix(in srgb, var(--fg) 12%, transparent) 1px, transparent 1.3px) 0 0 / 18px 18px !important;
+}
+[data-theme="light"] .cine[data-place="pane"] { --cine-accent: #9a6a1f; }
+[data-theme="light"] .cine[data-place="pane"] .tok.sung, [data-theme="light"] .cine[data-place="pane"] .tok.accent.sung { text-shadow: none; }
+/* 栏里切氛围 / 样式：右下角两枚小胶囊，平时淡淡的，鼠标进栏才亮 */
+.pane-pills { display: none; }
+body:not(.fullscreen) .stage:has(.line.song.active):has(.lyric-line, > .cine.ready) .pane-pills {
+  display: flex; gap: 6px; position: absolute; right: 0; bottom: 4px; z-index: 3; opacity: 0.45; transition: opacity 0.25s;
+}
+.stage:hover .pane-pills, .pane-pills:focus-within { opacity: 1; }
+.pane-pills button {
+  display: inline-flex; align-items: center; height: 24px; padding: 0 10px; border: 1px solid var(--line); border-radius: 999px;
+  background: var(--glass); font-size: 11.5px; line-height: 1; color: var(--fg-2); transition: color 0.2s, border-color 0.2s;
+}
+.pane-pills button:hover { color: var(--fg); border-color: var(--line-strong); }
+body.fullscreen .pane-pills { display: none !important; }
+/* 氛围：极静只淡入淡出（不缩放、不虚焦），不出翻译，间奏只留歌名；睡前、夜间只靠亮度 / 快慢 / 染色 */
+.cine[data-mood="calm"] .tok { --in: 1; filter: none !important; }
+.cine[data-mood="calm"] .cine-line.past { filter: none !important; }
+.cine[data-mood="calm"] .cine-trans, .cine[data-mood="calm"] .cine-card span, .cine[data-mood="calm"] .cine-card i { display: none; }
 /* 银幕样式下整页按暗场配色（浅色主题也一样）：控制条、口播气泡、没歌词时的大字歌名 */
 body.fullscreen.lyric-cine .app {
   --bg: #0a0a0a; --fg: #f2f2f2; --fg-2: rgba(255, 255, 255, 0.55); --fg-3: rgba(255, 255, 255, 0.32); --line: rgba(255, 255, 255, 0.14);

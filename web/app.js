@@ -8,7 +8,7 @@ import { isSystemPause, planOnReturn, rewindTarget } from './interruption.js';
 import { deviceIdentity } from './handoff.js';
 import { envelopeValue, equalPower, crossfadeDuration, mediaDeadline, waitForPlaying, waitForCanPlay } from './transitions.js';
 import { parseLrc, createLyricView, startLyricClock, LYRIC_LEAD } from './lyrics.js';
-import { createCinema } from './lyric-cinema.js';
+import { createCinema, fetchLyricFull } from './lyric-cinema.js?v=3';
 import { typewriter, renderStatic } from './subtitle.js';
 import { createCovers, createChatStrip, wireImmersive, BUBBLE_LINE, fmtTime, paintProgress, seekFraction, paintHeart, onEnter, createSayCard } from './ui.js';
 import { createQualityMenu } from './quality-menu.js';
@@ -854,8 +854,15 @@ const lyricClock = startLyricClock({
   },
   onTick: (t) => { lyricView?.setTime(t); cinema.setTime(t); },
 });
-// 沉浸歌词的「银幕」样式：自己按歌 id 取逐字歌词；时间跟着上面的歌词时钟走
-const cinema = createCinema({ button: document.getElementById('lyricStyleBtn') });
+// 银幕歌词：沉浸时铺满整屏，普通页放在舞台栏里；自己按歌 id 取逐字歌词（同一首只取一次），时间跟着上面的歌词时钟走
+// 切回经典时旧歌词刚露出来，要重新对一下中线
+const cinema = createCinema({
+  button: document.getElementById('lyricStyleBtn'),
+  pane: document.querySelector('.stage'),
+  buttons: [document.getElementById('lyricStylePane')],
+  moodButtons: [document.getElementById('lyricMoodBtn'), document.getElementById('lyricMoodPane')],
+  onStyle: () => requestAnimationFrame(() => lyricView?.recenter()),
+});
 function bindLyrics(host, song) {
   lyricView?.destroy();
   lyricView = null;
@@ -875,9 +882,9 @@ function fetchMissingLyric(host, song) {
   const meta = song?.meta;
   if (!meta?.id || meta.lyric || meta.lyricFetched) return;
   meta.lyricFetched = true;
-  fetch(`/api/lyric?id=${encodeURIComponent(meta.id)}`).then((r) => r.json()).then((data) => {
-    if (!data?.lyric || meta.lyric) return;
-    meta.lyric = data.lyric;
+  fetchLyricFull(meta.id).then((data) => {
+    if (!data?.lrc || meta.lyric) return;
+    meta.lyric = data.lrc;
     if (displayedSong === song && host.isConnected && !overlaying) bindLyrics(host, song);
   }).catch(() => {});
 }
@@ -3112,7 +3119,7 @@ function setupSleepMenu() {
       });
     }
     item('放完这首', () => {
-      clearSleep(); sleepAfterTrack = true; updateSleepBadge();
+      clearSleep(); sleepAfterTrack = true; updateSleepBadge(); cinema.setSleep(Infinity);
       setState('放完这首就停');
     }, sleepAfterTrack);
     if (sleepEnd || sleepAfterTrack) item('取消定时', () => { clearSleep(); setState('已取消睡眠定时'); });

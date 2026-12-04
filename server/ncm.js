@@ -128,7 +128,7 @@ export function flushNcmTally() {
   return line;
 }
 
-export function resetRateLimitsForTests() { rateLimits.clear(); searchCache.clear(); sentAt.length = 0; localWaiting = 0; }
+export function resetRateLimitsForTests() { rateLimits.clear(); searchCache.clear(); lyricMemo.clear(); sentAt.length = 0; localWaiting = 0; }
 // 搜索结果按关键词缓存 6 小时：模型常反复推同几首，少搜一次就少一次 405「操作频繁」
 const searchCache = new Map();
 const SEARCH_TTL = 6 * 3600_000;
@@ -294,15 +294,28 @@ export async function songFacts(id, options = {}) {
   return facts;
 }
 
+// 歌词不会变：按 id 记住最近 300 首（普通 / 逐字各一份；空的也记，免得没歌词的歌反复问），拿不到（报错）的不记
+const lyricMemo = new Map();
+export async function memoLyric(key, fetcher, options = {}) {
+  if (options.fetchFn) return fetcher(); // 测试注入的假网易云不走缓存
+  if (lyricMemo.has(key)) { const hit = lyricMemo.get(key); lyricMemo.delete(key); lyricMemo.set(key, hit); return hit; }
+  const value = await fetcher();
+  lyricMemo.set(key, value);
+  while (lyricMemo.size > 300) lyricMemo.delete(lyricMemo.keys().next().value);
+  return value;
+}
+
 export async function lyric(id, options = {}) {
   if (sources.isAltId(id)) return sources.lyric(id, options);
-  const data = await call('/lyric', { id }, options);
-  return data?.lrc?.lyric ?? '';
+  return memoLyric(`lrc:${id}`, async () => (await call('/lyric', { id }, options))?.lrc?.lyric ?? '', options);
 }
 
 // 银幕歌词用：逐字歌词 yrc 和翻译一起要（/lyric/new 一次拿全）；接口不认就退回只有 LRC。备用音源只有 LRC。
 export async function lyricFull(id, options = {}) {
   if (sources.isAltId(id)) return { lrc: await sources.lyric(id, options), yrc: '', tlrc: '' };
+  return memoLyric(`full:${id}`, () => fetchLyricFull(id, options), options);
+}
+async function fetchLyricFull(id, options) {
   const data = await call('/lyric/new', { id }, options).catch((error) => {
     rethrowAbort(error, options.signal);
     return null;

@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { parseYrc, splitPhrases, buildTimeline, songPace, layoutLine, lineAnchor, tame, PRESETS, STYLES, DEFAULT_STYLE } from '../web/lyric-cinema.js';
+import { parseYrc, splitPhrases, buildTimeline, songPace, layoutLine, lineAnchor, tame, PRESETS, STYLES, DEFAULT_STYLE, cachedLyric, paneBase, resolveMood, MOODS, MOOD_SCENES } from '../web/lyric-cinema.js';
 
 const YRC = [
   '{"t":0,"c":[{"tx":"作词: "},{"tx":"某人"}]}',
@@ -166,4 +166,41 @@ test('ncm.lyricFull：有逐字就一起回；/lyric/new 空着时退回 /lyric'
   } finally {
     globalThis.fetch = realFetch;
   }
+});
+
+test('cachedLyric：同一首只取一次（在途也共用），失败的不记', async () => {
+  const calls = [];
+  let fail = true;
+  const get = cachedLyric(async (id) => { calls.push(id); if (id === '9' && fail) throw new Error('x'); return { lrc: id, yrc: '', tlrc: '' }; });
+  const [a, b] = await Promise.all([get('1'), get(1)]);
+  assert.equal(a, b);
+  await get('1');
+  assert.deepEqual(calls, ['1']);
+  await assert.rejects(get('9'));
+  fail = false;
+  assert.equal((await get('9')).lrc, '9');
+  assert.deepEqual(calls, ['1', '9', '9']);
+});
+
+test('paneBase：字号跟栏宽走，窄栏不小于 18，宽栏封顶 76，矮栏按高度收', () => {
+  assert.equal(paneBase('float', 600, 700), 57);
+  assert.equal(paneBase('float', 150, 700), 18);
+  assert.equal(paneBase('drift', 2000, 2000), 76);
+  assert.ok(paneBase('float', 800, 200) <= 36);
+});
+
+
+test('resolveMood：手动优先；自动时 定时关 → 睡前，窄窗 → 极静，22:30–06:00 进沉浸 → 夜间，其余明亮', () => {
+  assert.deepEqual(MOODS, ['auto', 'bright', 'sleep', 'calm']);
+  assert.equal(resolveMood({ manual: 'calm', sleepOn: true }), 'calm');
+  assert.equal(resolveMood({ sleepOn: true, narrow: true }), 'sleep');
+  assert.equal(resolveMood({ narrow: true, immersive: true, minutes: 23 * 60 }), 'calm');
+  assert.equal(resolveMood({ immersive: true, minutes: 22 * 60 + 30 }), 'night');
+  assert.equal(resolveMood({ immersive: true, minutes: 5 * 60 + 59 }), 'night');
+  assert.equal(resolveMood({ immersive: true, minutes: 6 * 60 }), 'bright');
+  assert.equal(resolveMood({ immersive: false, minutes: 23 * 60 }), 'bright');
+  // 氛围只改亮度、快慢、染色和默认预设
+  for (const scene of Object.values(MOOD_SCENES)) for (const k of Object.keys(scene)) assert.ok(['preset', 'light', 'tempo', 'tint'].includes(k), k);
+  assert.equal(MOOD_SCENES.sleep.preset, 'float');
+  assert.ok(MOOD_SCENES.sleep.light < MOOD_SCENES.night.light);
 });
