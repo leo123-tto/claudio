@@ -43,6 +43,8 @@ export function createHubClient({ base, key, fetchFn = fetch, verifyTtlMs = 5000
   return {
     apply: (body) => call('POST', '/claudio/v1/apply', body),
     redeemLink: (token, label) => call('POST', '/claudio/v1/link/redeem', { token, label }),
+    // 申请凭据：还在等 / 没通过只回 status；批准了回 device_token（只换一次）
+    redeemClaim: (claim, label) => call('POST', '/claudio/v1/claim/redeem', { claim, label }),
     pairCreate: (deviceToken) => call('POST', '/claudio/v1/pair/create', { device_token: deviceToken }),
     pairRedeem: (code, label) => call('POST', '/claudio/v1/pair/redeem', { code, label }),
     async logout(deviceToken) {

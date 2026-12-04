@@ -155,7 +155,24 @@ function fakeHub() {
     members,
     addMember(id, extra = {}) { members.set(id, { id, name: id, daily_total: 3, used: 0, max_devices: 3, status: 'active', ...extra }); },
     link: new Map(),
-    async apply(body) { hub.applied.push(body); return { id: 'app_1' }; },
+    claims: new Map(), // claim -> { status, mid, used }
+    async apply(body) {
+      hub.applied.push(body);
+      const claim = `claim-${hub.applied.length}`;
+      hub.claims.set(claim, { status: 'pending' });
+      return { id: `app_${hub.applied.length}`, claim };
+    },
+    async redeemClaim(claim, label) {
+      const c = hub.claims.get(claim);
+      if (!c) throw new HubError(403, 'invalid');
+      if (c.status !== 'approved') return { status: c.status };
+      if (c.used) throw new HubError(403, 'claim_used');
+      if (c.expired) throw new HubError(403, 'claim_expired');
+      c.used = true;
+      const dt = `dev-token-${++seq}`;
+      devices.set(dt, { id: `dev_${seq}`, member: c.mid, label });
+      return { status: 'approved', device_token: dt, device_id: `dev_${seq}`, member: hub.view(members.get(c.mid)) };
+    },
     view(m) { return { id: m.id, name: m.name, remaining: m.daily_total - m.used, daily_total: m.daily_total, devices: [...devices.values()].filter((d) => d.member === m.id).length, max_devices: m.max_devices, expires: '' }; },
     async redeemLink(token) {
       const mid = hub.link.get(token);
@@ -403,6 +420,68 @@ test('app：申请只收白名单来源的跨域、校验人机、转给 hub 时
     assert.equal(ok.status, 200);
     assert.equal(t.hub.applied[0].ip, '5.6.7.8');
     assert.match(verify[1], /remoteip=5.6.7.8/);
+  } finally { t.close(); }
+});
+
+test('app：申请后同一浏览器凭 httpOnly 凭据等审核；批准后刷新自动进、凭据作废；没通过显示未通过', async () => {
+  const t = await startApp();
+  const cookieOf = (setCookie, name) => setCookie.split(/,(?=\s*\w+=)/).map((c) => c.trim()).find((c) => c.startsWith(`${name}=`)) || '';
+  try {
+    assert.deepEqual((await t.req('/api/claim', { method: 'POST' })).data, { status: 'none' });
+    const applied = await t.req('/api/apply', { method: 'POST', body: { name: '小王', note: '同学' }, headers: { Origin: 'http://127.0.0.1' } });
+    assert.equal(applied.status, 200);
+    assert.equal(applied.data.pending, true);
+    assert.equal(JSON.stringify(applied.data).includes('claim-1'), false); // 凭据不进响应体，网页脚本读不到
+    const claimSet = cookieOf(applied.setCookie, 'dj_claim');
+    assert.match(claimSet, /HttpOnly/);
+    assert.match(claimSet, /SameSite=Strict/);
+    assert.match(claimSet, /Path=\/api\/claim/);
+    const claim = claimSet.split(';')[0];
+    assert.equal(claim, 'dj_claim=claim-1');
+    // 批准前：只有状态，没有设备
+    const wait = await t.req('/api/claim', { method: 'POST', cookie: claim });
+    assert.deepEqual(wait.data, { status: 'pending' });
+    assert.equal(cookieOf(wait.setCookie, 'dj_dev'), '');
+    // 批准后：刷新即进，换成设备 cookie，凭据清掉
+    t.hub.addMember('mem_00000001', { name: '小王' });
+    Object.assign(t.hub.claims.get('claim-1'), { status: 'approved', mid: 'mem_00000001' });
+    const enter = await t.req('/api/claim', { method: 'POST', cookie: claim, headers: { 'User-Agent': 'Mozilla/5.0 (Macintosh) Chrome/140' } });
+    assert.deepEqual(enter.data, { status: 'entered', name: '小王' });
+    const dev = cookieOf(enter.setCookie, 'dj_dev').split(';')[0];
+    assert.match(dev, /^dj_dev=dev-token-/);
+    assert.match(cookieOf(enter.setCookie, 'dj_claim'), /Max-Age=0/);
+    const me = await t.req('/api/me', { cookie: dev });
+    assert.equal(me.status, 200);
+    assert.equal(me.data.devices, 1);
+    // 进去以后自己出配对码（绑别的设备）
+    assert.equal((await t.req('/api/pair/create', { method: 'POST', cookie: dev })).data.code, '123456');
+    // 另一个标签页拿同一凭据再来：凭据清掉，设备 cookie 不动
+    const twice = await t.req('/api/claim', { method: 'POST', cookie: `${claim}; ${dev}` });
+    assert.equal(twice.data.status, 'none');
+    assert.equal(cookieOf(twice.setCookie, 'dj_dev'), '');
+    assert.match(cookieOf(twice.setCookie, 'dj_claim'), /Max-Age=0/);
+    // 没通过
+    await t.req('/api/apply', { method: 'POST', body: { name: '小李', note: '路人' } });
+    t.hub.claims.get('claim-2').status = 'rejected';
+    assert.deepEqual((await t.req('/api/claim', { method: 'POST', cookie: 'dj_claim=claim-2' })).data, { status: 'rejected' });
+    // 过期：提示找站长
+    await t.req('/api/apply', { method: 'POST', body: { name: '小张', note: '同事' } });
+    Object.assign(t.hub.claims.get('claim-3'), { status: 'approved', mid: 'mem_00000001', expired: true });
+    const late = await t.req('/api/claim', { method: 'POST', cookie: 'dj_claim=claim-3' });
+    assert.equal(late.data.status, 'expired');
+    assert.match(late.data.message, /7 天/);
+    // 伪造凭据：什么也看不到，连错算进试错限流
+    for (let i = 0; i < 10; i += 1) assert.equal((await t.req('/api/claim', { method: 'POST', cookie: `dj_claim=fake-${i}` })).data.status, 'none');
+    assert.equal((await t.req('/api/claim', { method: 'POST', cookie: 'dj_claim=fake-x' })).status, 429);
+  } finally { t.close(); }
+});
+
+test('app：别的站点跨域提交的申请不发凭据（那边照旧等邀请链接）；/pair 是配对链接的落地页', async () => {
+  const t = await startApp();
+  try {
+    const cross = await t.req('/api/apply', { method: 'POST', body: { name: '小王', note: '同学' }, headers: { Origin: 'https://www.example.com' } });
+    assert.equal(cross.data.pending, false);
+    assert.equal((await fetch(`${t.base}/pair`)).status, 200);
   } finally { t.close(); }
 });
 

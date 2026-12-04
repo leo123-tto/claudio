@@ -21,6 +21,9 @@ import { config } from '../config.js';
 import { KIND_LABEL, NOTE_KINDS, buildNote, mergeInferredNotes, patchNote, pickMentionable, validateMemoryRef } from '../notebook.js';
 
 const COOKIE = 'dj_dev';
+// 申请凭据：申请时 hub 发的一次性凭据，只放在申请人这个浏览器的 httpOnly cookie 里；批准后换成设备
+const CLAIM_COOKIE = 'dj_claim';
+const CLAIM_MAX_AGE = 60 * 24 * 3600;
 const BEIJING = 8 * 3600_000;
 // 账号面板里的设置：清空记忆时留着（不算记忆）
 const SETTING_KEYS = ['quality', 'adult', 'talk'];
@@ -116,6 +119,7 @@ export function createFailLimiter({ max = 10, windowMs = 10 * 60_000, now = () =
 
 const REASONS = {
   link_used: '这个邀请链接已经用过了。换台设备的话，在已登录的设备上点「添加设备」拿配对码。',
+  claim_expired: '批准后 7 天内没来，自动进入已失效。找站长要一个邀请链接。',
   link_expired: '邀请链接过期了，找发链接的人要一个新的。',
   invalid: '链接或配对码不对。',
   device_limit: '设备数已满，先在已登录的设备上退出一台。',
@@ -199,6 +203,12 @@ export function createPublicApp({
   const clearDeviceCookie = (res) => {
     res.append('Set-Cookie', `${COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax${cookieSecure ? '; Secure' : ''}`);
   };
+  const setClaimCookie = (res, claim) => {
+    res.append('Set-Cookie', `${CLAIM_COOKIE}=${encodeURIComponent(claim)}; Path=/api/claim; Max-Age=${CLAIM_MAX_AGE}; HttpOnly; SameSite=Strict${cookieSecure ? '; Secure' : ''}`);
+  };
+  const clearClaimCookie = (res) => {
+    res.append('Set-Cookie', `${CLAIM_COOKIE}=; Path=/api/claim; Max-Age=0; HttpOnly; SameSite=Strict${cookieSecure ? '; Secure' : ''}`);
+  };
 
   // ---- 申请（也可以从 PUBLIC_APPLY_ORIGINS 里的站点跨域提交）----
   const corsApply = (req, res) => {
@@ -227,8 +237,35 @@ export function createPublicApp({
     try {
       const out = await hub.apply({ name, note, wechat, ip });
       log('apply', out.id);
-      res.json({ ok: true });
+      // 别的站点上的表单跨域提交存不进本站 cookie：那边照旧等邀请链接
+      const crossSite = applyOrigins.includes(String(req.headers.origin || ''));
+      if (out.claim && !crossSite) setClaimCookie(res, out.claim);
+      res.json({ ok: true, pending: Boolean(out.claim) && !crossSite });
     } catch (error) { sendError(res, error); }
+  });
+
+  // 申请人回来看：没凭据 none；还在等 pending；没通过 rejected；批准了就把这台绑成设备、凭据作废（entered）
+  app.post('/api/claim', async (req, res) => {
+    const claim = parseCookies(req.headers.cookie)[CLAIM_COOKIE];
+    if (!claim) return res.json({ status: 'none' });
+    const ip = clientIp(req);
+    if (failLimiter.blocked(ip)) return res.status(429).json({ error: 'rate_limit', message: '试错太多次了，10 分钟后再来' });
+    try {
+      const out = await hub.redeemClaim(claim, deviceLabel(req.headers['user-agent']));
+      if (out.status !== 'approved') return res.json({ status: out.status });
+      setDeviceCookie(res, out.device_token);
+      clearClaimCookie(res);
+      log('claim', out.member.id);
+      res.json({ status: 'entered', name: out.member.name });
+    } catch (error) {
+      if (error instanceof HubError && error.status === 403) {
+        // 凭据用过（另一个标签页已经进了）/ 过期 / 无效：只清凭据，设备 cookie 不动
+        clearClaimCookie(res);
+        if (error.reason === 'invalid') failLimiter.fail(ip);
+        return res.json({ status: error.reason === 'claim_expired' ? 'expired' : 'none', message: error.reason === 'claim_expired' ? REASONS.claim_expired : '' });
+      }
+      sendError(res, error);
+    }
   });
 
   // ---- 进门：邀请链接 / 配对码 ----
@@ -803,6 +840,7 @@ export function createPublicApp({
   // ---- 页面 ----
   app.use(express.static(webRoot, { index: 'index.html', maxAge: '5m' }));
   app.get('/join', (req, res) => res.sendFile(path.join(webRoot, 'index.html')));
+  app.get('/pair', (req, res) => res.sendFile(path.join(webRoot, 'index.html')));
   app.get('/apply', (req, res) => res.sendFile(path.join(webRoot, 'apply.html')));
   app.get('/notebook', (req, res) => res.sendFile(path.join(webRoot, 'notebook.html')));
   app.use('/api', (req, res) => res.status(404).json({ error: 'not_found' }));

@@ -83,9 +83,34 @@ function renderMe() {
   for (const b of $('adultSeg').querySelectorAll('button')) b.setAttribute('aria-checked', String(b.dataset.value === (me.adult ? 'on' : 'off')));
 }
 
+// 申请人回来：凭申请时存在这个浏览器里的凭据（httpOnly，脚本看不到）问审核结果；批准了服务端直接绑好这台
+async function checkClaim() {
+  const claim = await api('/api/claim', { method: 'POST' }).catch(() => ({ status: 'none' }));
+  if (claim.status === 'entered') return true;
+  const text = { pending: '已提交，等待审核', rejected: '未通过', expired: claim.message }[claim.status];
+  if (text) $('gateMsg').textContent = text;
+  $('gateApply').classList.toggle('hidden', claim.status === 'pending' || claim.status === 'rejected');
+  return false;
+}
+
 async function load() {
   show('loading');
   const hash = location.pathname === '/join' ? location.hash.slice(1) : '';
+  // 配对链接 /pair#123456：已经登录的这台不再占一个设备名额
+  const pairCode = location.pathname === '/pair' ? location.hash.slice(1).replace(/\D/g, '') : '';
+  if (location.pathname === '/pair') {
+    history.replaceState(null, '', '/');
+    const already = await api('/api/me').then(() => true, () => false);
+    if (!already && pairCode.length === 6) {
+      try {
+        await api('/api/pair/redeem', { method: 'POST', body: { code: pairCode } });
+      } catch (error) {
+        show('gate');
+        $('gateMsg').textContent = error.message;
+        return;
+      }
+    }
+  }
   // 邀请链接只能用一次：在微信里打开会把微信内置浏览器绑成这台设备，先提醒一下
   let wechatOk = false;
   try { wechatOk = sessionStorage.getItem('dj_wechat_ok') === '1'; } catch { /* 读不到当没确认 */ }
@@ -115,11 +140,13 @@ async function load() {
   try {
     me = await api('/api/me');
   } catch (error) {
-    show('gate');
     // 没加入、或旧设备失效（cookie 过期 / 被移除，回 invalid 等）都安静地等输入，不报「链接或配对码不对」；
     // 账号停用 / 到期、后台连不上这类才说。错的配对码和无效邀请链接在上面各自的地方报。
     const quiet = error.status === 401 && !['disabled', 'expired'].includes(error.code);
     $('gateMsg').textContent = quiet ? '' : error.message;
+    // 申请过的：先问完审核结果再露出门口，免得闪一下空门口
+    if (quiet && await checkClaim()) return load();
+    show('gate');
     return;
   }
   renderMe();
@@ -855,14 +882,30 @@ document.addEventListener('keydown', (event) => {
 });
 
 $('historyBtn').addEventListener('click', () => { openSheet('historyBackdrop'); renderHistory(); });
-$('accountBtn').addEventListener('click', () => { $('pairShow').classList.add('hidden'); openSheet('accountBackdrop'); });
+$('accountBtn').addEventListener('click', () => {
+  $('pairShow').classList.add('hidden');
+  $('pairLinkRow').classList.add('hidden');
+  openSheet('accountBackdrop');
+});
 
 $('pairBtn').addEventListener('click', async () => {
   try {
     const { code } = await api('/api/pair/create', { method: 'POST' });
     $('pairShow').textContent = code;
     $('pairShow').classList.remove('hidden');
+    // 同一个配对码的链接版（10 分钟、用一次），发到另一台设备上点开就绑
+    $('pairUrl').textContent = `${location.origin}/pair#${code}`;
+    $('pairCopy').textContent = '复制链接';
+    $('pairLinkRow').classList.remove('hidden');
   } catch (error) { setNotice(error.message); }
+});
+$('pairCopy').addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText($('pairUrl').textContent);
+    $('pairCopy').textContent = '已复制';
+  } catch {
+    getSelection()?.selectAllChildren($('pairUrl')); // 复制不了就选中，长按自己复制
+  }
 });
 
 // 聊天模式开关：记在这台设备上，默认开

@@ -28,7 +28,8 @@ $('apply-form').addEventListener('submit', async (event) => {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.message || '没提交成功');
     $('apply-form').classList.add('hidden');
-    $('msg').textContent = '收到了。通过后会把邀请链接发给你。';
+    // pending：凭据存在这个浏览器里，通过后刷新就能进；跨站提交的没有凭据，照旧等邀请链接
+    $('msg').textContent = data.pending ? '已提交，等待审核。通过后在这个浏览器刷新网页就能进。' : '收到了。通过后会把邀请链接发给你。';
   } catch (error) {
     $('msg').textContent = error.message;
     window.turnstile?.reset();
@@ -37,4 +38,17 @@ $('apply-form').addEventListener('submit', async (event) => {
   }
 });
 
+// 申请过的人回到申请页：按审核结果显示，批准了直接进
+async function checkClaim() {
+  if (window.CLAUDIO_APPLY_API) return; // 放在别的站点上的表单没有本站凭据
+  const claim = await fetch('/api/claim', { method: 'POST', credentials: 'same-origin' })
+    .then((r) => r.json()).catch(() => ({ status: 'none' }));
+  if (claim.status === 'entered') { location.replace('/'); return; }
+  const text = { pending: '已提交，等待审核。通过后在这个浏览器刷新网页就能进。', rejected: '未通过' }[claim.status];
+  if (!text) return;
+  $('apply-form').classList.add('hidden');
+  $('msg').textContent = text;
+}
+
+checkClaim();
 setupCaptcha();

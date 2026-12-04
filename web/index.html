@@ -12,7 +12,7 @@
     <meta name="apple-mobile-web-app-title" content="Claudio" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <script src="/theme.js"></script>
-    <link rel="stylesheet" href="/styles.css?v=24" />
+    <link rel="stylesheet" href="/styles.css?v=25" />
     <link rel="stylesheet" href="/friends.css?v=1" />
     <link rel="stylesheet" href="/notebook.css?v=2" />
   </head>
@@ -61,7 +61,7 @@
       </form>
       <p class="result" id="gateMsg"></p>
       <button class="btn-line hidden" id="wechatGo" type="button">就在微信里听</button>
-      <a class="btn-line gate-apply" href="/apply">申请邀请</a>
+      <a class="btn-line gate-apply" id="gateApply" href="/apply">申请邀请</a>
     </main>
 
     <div class="app hidden" id="app">
@@ -337,6 +337,7 @@
             <h3>设备<span class="count" id="devState"></span></h3>
             <div class="row"><span class="dim">在另一台设备上输入配对码</span><button class="btn-line" id="pairBtn" type="button">添加设备</button></div>
             <div class="pair hidden" id="pairShow"></div>
+            <div class="row hidden" id="pairLinkRow"><span class="dim pair-url" id="pairUrl"></span><button class="btn-line" id="pairCopy" type="button">复制链接</button></div>
           </section>
           <section class="group">
             <h3>记忆</h3>
@@ -423,6 +424,6 @@
       </section>
     </div>
 
-    <script src="/boot.js?v=16" type="module"></script>
+    <script src="/boot.js?v=17" type="module"></script>
   </body>
 </html>

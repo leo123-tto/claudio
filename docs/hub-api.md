@@ -15,6 +15,7 @@
 |---|---|
 | `invalid` | 链接或配对码不对 |
 | `link_used` / `link_expired` | 邀请链接已用过 / 过期 |
+| `claim_used` / `claim_expired` | 申请凭据已换过设备 / 批准后超过有效期 |
 | `device_limit` | 设备数已满 |
 | `disabled` / `expired` | 账号停用 / 到期 |
 | `quota` | 今天的次数用完 |
@@ -24,7 +25,7 @@
 
 ## 成员对象
 
-`verify`、`link/redeem`、`pair/redeem` 返回里的 `member`：
+`verify`、`link/redeem`、`claim/redeem`、`pair/redeem` 返回里的 `member`：
 
 ```json
 {
@@ -42,7 +43,8 @@
 
 | 方法 | 路径 | 请求 | 成功返回 | 用途 |
 |---|---|---|---|---|
-| POST | `/claudio/v1/apply` | `{name, note, wechat, ip}` | `{id}` | 申请页提交，等管理员审批 |
+| POST | `/claudio/v1/apply` | `{name, note, wechat, ip}` | `{id, claim}` | 申请页提交，等管理员审批。`claim` 是只属于这份申请的凭据（hub 只存哈希），公用版放进申请人浏览器的 httpOnly cookie；不返回 `claim` 的老 hub 照旧只靠邀请链接 |
+| POST | `/claudio/v1/claim/redeem` | `{claim, label}` | `{status}`；批准了是 `{status: "approved", device_token, device_id, member}` | 申请人回来看结果：`pending` / `rejected` 只回状态；批准了就把这台绑成第一台设备，凭据作废。凭据批准后 7 天内有效 |
 | POST | `/claudio/v1/link/redeem` | `{token, label}` | `{device_token, member}` | 用一次性邀请链接加入；`label` 是设备名（如 iPhone Safari） |
 | POST | `/claudio/v1/pair/create` | `{device_token}` | `{code, expires}` | 已登录设备生成 6 位配对码，给新设备用 |
 | POST | `/claudio/v1/pair/redeem` | `{code, label}` | `{device_token, member}` | 新设备用配对码加入 |
