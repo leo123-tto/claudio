@@ -805,7 +805,10 @@ export function createPublicApp({
   app.get('/api/lyric', auth, async (req, res) => {
     const id = String(req.query.id || '');
     if (!SONG_ID.test(id)) return res.status(400).json({ error: 'invalid' });
-    try { res.json({ lrc: await ncm.lyric(id, { memberId: req.member.id }) }); } catch (error) { sendError(res, error); }
+    try {
+      if (req.query.full === '1' && ncm.lyricFull) return res.json(await ncm.lyricFull(id, { memberId: req.member.id }));
+      res.json({ lrc: await ncm.lyric(id, { memberId: req.member.id }) });
+    } catch (error) { sendError(res, error); }
   });
 
   // ---- 网易云扫码绑定 ----

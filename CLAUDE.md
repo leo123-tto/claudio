@@ -179,6 +179,7 @@ claudio/
    ├─ quality-menu.js        # 音质菜单（两版共用）：点音质角标弹出档位，这首没有的标灰；自动降档时角标写「已自动降到 xx」；驾驶模式不弹
    ├─ transitions.js         # 音量包络（按绝对时间）、等功率曲线、按曲风定交叉淡入时长、等音频可播
    ├─ lyrics.js              # 歌词解析和平滑滚动（rAF，提前 0.25 秒）
+   ├─ lyric-cinema.js        # 沉浸歌词的「银幕」样式（两版共用）：网易云逐字歌词按词点亮（没有逐字就按行，一行分 2–3 个意群入场，不编逐字时间），镜头跟字走、旧句虚化；预设表 PRESETS（悬浮〔个人版默认〕/ 影院 / 点阵 / 竖排）+ 经典〔公用版默认〕，沉浸时右下角按钮或 L 键切换、记在 localStorage；预设带场景参数 light / tempo / tint，setScene 可临时覆盖；开了睡眠定时最后 5 分钟压暗放慢、到点整页淡到全黑；台式机全屏是 full 档（黑边、颗粒、甩镜头拖影），手机 / 掉帧自动降到 lite 档；只在沉浸时取逐字歌词、跟着歌词时钟走，暂停和后台标签页不跑
    ├─ subtitle.js            # 口播字幕按语音时长逐字出
    ├─ handoff.js             # 本机设备号（localStorage）和设备名（Mac Chrome / iPhone Safari…）
    ├─ lane-status.js         # 语音状态点：ttsLane 的 state / message / degraded → 顶栏小点的字、点开的原因、常驻还是几秒后藏
@@ -285,7 +286,7 @@ MVP 4 条 → 全功能 6 条：
 | GET | `/api/song-levels?id=` | 音质菜单：这首能要哪几档（拿不准回 null，网页不标灰）+ 现在的档 | ✅ |
 | POST | `/api/quality` | `{level}`：音质菜单选一档，只改 `playback.quality`，不作废已备好的节目（开播前按新档重取链接） | ✅ |
 | GET | `/api/song-url?id=` | 按现在的档重取一首的链接和实际音质（换档后正在放的接着放、后面几首换链）；本地缓存有这一档就给 `/media` | ✅ |
-| GET | `/api/lyric?id=` | 歌词补取（WS 推丢或点歌后现取时，前端按需来要） | ✅ |
+| GET | `/api/lyric?id=` | 歌词补取（WS 推丢或点歌后现取时，前端按需来要）。带 `full=1` 时走网易云 `/lyric/new`，回逐字歌词 `yrc` 和翻译（个人版 `{lyric, yrc, tlyric}`，公用版 `{lrc, yrc, tlrc}`）；接口不认或备用音源只回 LRC。只有银幕歌词用 | ✅ |
 | GET | `/media/:id` | 本地音频缓存里的歌（LRU 400 MB） | ✅ |
 | WS | `/stream` | `hello`（epoch / buffered）· `nextReady` · `voiceReady` · `episodesInvalidated`（换口味后旧节目作废）· `sayRevised`（开驾驶模式后备好的下一段口播改短了）· `scheduled`（定时节目，已替前端领取，带 `claimId`）· `sayDraft`（口播稿写完先出文字）· `sayReady` / `sayFailed` · `lyrics` · `ttsLane`（5090 语音档 starting / busy / ready / offline / error）· `handoff`（某台设备开始响，其他设备暂停） | ✅ |
 | GET | `/proxy` | 网易云直链同源代理（真频谱 + seek；白名单防 SSRF） | ✅ |

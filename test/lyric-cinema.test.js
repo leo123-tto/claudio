@@ -1,0 +1,169 @@
+// 银幕歌词：逐字歌词解析、拆短句、按词合时间（只用真实时间）、快慢、排版可重算；服务端 /lyric/new 取逐字歌词和回退。
+// 用的歌词都是编的。
+import test, { after } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { parseYrc, splitPhrases, buildTimeline, songPace, layoutLine, lineAnchor, tame, PRESETS, STYLES, DEFAULT_STYLE } from '../web/lyric-cinema.js';
+
+const YRC = [
+  '{"t":0,"c":[{"tx":"作词: "},{"tx":"某人"}]}',
+  '[1000,900](1000,300,0)作曲：(1300,600,0)某人',
+  '[5000,3200](5000,400,0)晚(5400,300,0)风(5700,500,0)吹(6200,200,0)过 (6400,700,0)旧(7100,300,0)站(7400,800,0)台',
+  '[9000,2000](9000,500,0)Hello (9500,500,0)old (10000,1000,0)friend',
+].join('\n');
+
+test('parseYrc：跳过 JSON 署名行和制作署名，时间换成秒', () => {
+  const lines = parseYrc(YRC);
+  assert.equal(lines.length, 2);
+  assert.equal(lines[0].t, 5);
+  assert.equal(lines[0].d, 3.2);
+  assert.deepEqual(lines[0].segs[0], { t: 5, d: 0.4, text: '晚' });
+  assert.equal(lines[1].segs[2].text, 'friend');
+  assert.deepEqual(parseYrc(''), []);
+});
+
+test('splitPhrases：中文按句中空格拆，各用自己第一个字的真实时间；英文不按空格拆', () => {
+  const [zh, en] = parseYrc(YRC);
+  const parts = splitPhrases(zh);
+  assert.equal(parts.length, 2);
+  assert.equal(parts[0].t, 5);
+  assert.equal(parts[1].t, 6.4);
+  assert.ok(Math.abs(parts[1].d - 1.8) < 1e-9);
+  assert.equal(parts[0].first, true);
+  assert.equal(parts[1].first, false);
+  assert.equal(splitPhrases(en).length, 1);
+  // 一两个字的碎片并回前一句
+  const tiny = parseYrc('[0,2000](0,500,0)一二三 (500,500,0)四')[0];
+  assert.equal(splitPhrases(tiny).length, 1);
+});
+
+test('buildTimeline 逐字：词的开始和长度都来自真实逐字时间，翻译挂在一行的第一个短句', () => {
+  const tl = buildTimeline({ yrc: YRC, tlrc: '[00:05.00]晚风的译文\n[00:09.00]//' });
+  assert.equal(tl.mode, 'word');
+  assert.equal(tl.lines.length, 3);
+  const first = tl.lines[0];
+  assert.equal(first.trans, '晚风的译文');
+  assert.equal(tl.lines[1].trans, '');
+  const times = new Set(parseYrc(YRC).flatMap((l) => l.segs.map((s) => s.t)));
+  for (const line of tl.lines) {
+    for (const w of line.words) {
+      assert.ok(times.has(w.t), `${w.text} 的开始时间 ${w.t} 不是某个字的真实时间`);
+      assert.ok(w.d >= 0);
+    }
+  }
+  const en = tl.lines[2];
+  assert.deepEqual(en.words.map((w) => w.text), ['Hello', 'old', 'friend']);
+  assert.deepEqual(en.words.map((w) => w.t), [9, 9.5, 10]);
+});
+
+test('buildTimeline 按行：没有逐字歌词时整行同一时刻出现，不编逐字时间', () => {
+  const tl = buildTimeline({ lrc: '[00:03.00]月光落在窗台上\n[00:07.50]我们都没说话' });
+  assert.equal(tl.mode, 'line');
+  assert.equal(tl.lines.length, 2);
+  for (const line of tl.lines) for (const w of line.words) assert.equal(w.t, line.t);
+  assert.equal(tl.lines[0].end, 7.5);
+  // 意群只是入场分组：0 起、不减、最多 3 组
+  const phrases = tl.lines[0].words.map((w) => w.phrase);
+  assert.equal(phrases[0], 0);
+  assert.ok(phrases.every((p, k) => p >= (phrases[k - 1] ?? 0) && p <= 3));
+  // 行尾封顶：后面是长间奏，最后一句也不一直挂着
+  const gap = buildTimeline({ lrc: '[00:03.00]一句\n[00:40.00]下一句' });
+  assert.equal(gap.lines[0].end, 7.5);
+  assert.equal(buildTimeline({ lrc: '没有时间轴的静态歌词' }).mode, 'none');
+  assert.equal(buildTimeline({}).mode, 'none');
+});
+
+test('songPace：按字密度分快慢', () => {
+  const line = (chars, secs) => ({ t: 0, end: secs, text: '字'.repeat(chars) });
+  assert.equal(songPace([line(6, 4)]), 'slow');
+  assert.equal(songPace([line(12, 4)]), 'mid');
+  assert.equal(songPace([line(24, 4)]), 'fast');
+  assert.equal(songPace([]), 'mid');
+});
+
+test('layoutLine：同样输入同样输出；整组居中；虚词小、最重的词大；竖排是一列', () => {
+  const tl = buildTimeline({ yrc: YRC });
+  const opts = { motion: 'drift', seed: 42, base: 80, maxW: 1280, maxH: 600 };
+  const a = layoutLine(tl.lines[0], opts);
+  const b = layoutLine(tl.lines[0], opts);
+  assert.deepEqual(a, b);
+  assert.equal(a.tokens.length, tl.lines[0].words.length);
+  const xs = a.tokens.map((t) => t.x);
+  assert.ok(Math.abs(Math.max(...xs) + Math.min(...xs)) < a.w, '整组大致居中');
+  assert.equal(a.tokens.filter((t) => t.key).length, 1);
+  const key = a.tokens.find((t) => t.key);
+  assert.ok(a.tokens.every((t) => t.size <= key.size + 1));
+  const col = layoutLine(tl.lines[0], { ...opts, motion: 'column' });
+  assert.equal(col.vertical, true);
+  assert.ok(col.h > col.w);
+});
+
+test('lineAnchor：浮现原地不动，竖排一列列往左，运镜每句换个位置', () => {
+  const vp = { seed: 7, vw: 1280, vh: 600 };
+  assert.deepEqual(lineAnchor(5, { ...vp, motion: 'float' }), { x: 0, y: 0 });
+  const widths = [100, 120, 90];
+  const xs = [0, 1, 2].map((i) => lineAnchor(i, { ...vp, motion: 'column', widths }).x);
+  assert.ok(xs[0] > xs[1] && xs[1] > xs[2]);
+  const d1 = lineAnchor(1, { ...vp, motion: 'drift' });
+  assert.ok(Math.hypot(d1.x, d1.y) > 300);
+  assert.deepEqual(lineAnchor(3, { ...vp, motion: 'drift' }), lineAnchor(3, { ...vp, motion: 'drift' }));
+});
+
+test('tame：封面取色压到低饱和、低亮度，亮色封面也是暗底', () => {
+  for (const rgb of [[255, 0, 200], [255, 255, 0], [250, 250, 240], [20, 160, 60]]) {
+    const [r, g, b] = tame(rgb);
+    const max = Math.max(r, g, b) / 255, min = Math.min(r, g, b) / 255, l = (max + min) / 2;
+    assert.ok(l <= 0.165, `${rgb} 亮度 ${l}`);
+    const sat = max === min ? 0 : (max - min) / (1 - Math.abs(2 * l - 1));
+    assert.ok(sat <= 0.3, `${rgb} 饱和度 ${sat}`);
+  }
+});
+
+test('预设表：每个预设都有动法和背景，默认样式在列表里，经典放最后', () => {
+  for (const p of Object.values(PRESETS)) {
+    assert.ok(['drift', 'float', 'column'].includes(p.motion));
+    assert.ok(['fog', 'glass', 'dots'].includes(p.bg));
+  }
+  assert.ok(STYLES.includes(DEFAULT_STYLE));
+  assert.equal(STYLES.at(-1), 'classic');
+});
+
+test('运镜：快歌镜头挪得比慢歌少', () => {
+  const at = (pace) => lineAnchor(1, { motion: 'drift', seed: 9, vw: 1280, vh: 600, pace });
+  const dist = ({ x, y }) => Math.hypot(x, y);
+  assert.ok(dist(at('fast')) < dist(at('slow')));
+});
+
+// ── 服务端：/lyric/new 一次拿逐字和翻译；接口不认就退回 /lyric；备用音源只有 LRC ──
+const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'claudio-lyric-full-'));
+process.env.CLAUDIO_DATA_DIR = fixture;
+process.env.CLAUDIO_RESOURCE_ROOT = fixture;
+after(() => fs.rmSync(fixture, { recursive: true, force: true }));
+
+test('ncm.lyricFull：有逐字就一起回；/lyric/new 空着时退回 /lyric', async () => {
+  const realFetch = globalThis.fetch;
+  const calls = [];
+  let routes = {};
+  globalThis.fetch = async (input, init = {}) => {
+    const url = new URL(String(input));
+    if (url.hostname === 'localhost' && url.port === '3000') {
+      calls.push(url.pathname);
+      const body = routes[url.pathname] ?? {};
+      return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return realFetch(input, init);
+  };
+  try {
+    const ncm = await import('../server/ncm.js');
+    routes = { '/lyric/new': { lrc: { lyric: '[00:01]行' }, yrc: { lyric: '[1000,500](1000,500,0)行' }, tlyric: { lyric: '[00:01]译' } } };
+    assert.deepEqual(await ncm.lyricFull('123'), { lrc: '[00:01]行', yrc: '[1000,500](1000,500,0)行', tlrc: '[00:01]译' });
+    routes = { '/lyric/new': {}, '/lyric': { lrc: { lyric: '[00:02]旧接口' } } };
+    calls.length = 0;
+    assert.deepEqual(await ncm.lyricFull('124'), { lrc: '[00:02]旧接口', yrc: '', tlrc: '' });
+    assert.deepEqual(calls, ['/lyric/new', '/lyric']);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});

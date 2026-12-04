@@ -300,6 +300,17 @@ export async function lyric(id, options = {}) {
   return data?.lrc?.lyric ?? '';
 }
 
+// 银幕歌词用：逐字歌词 yrc 和翻译一起要（/lyric/new 一次拿全）；接口不认就退回只有 LRC。备用音源只有 LRC。
+export async function lyricFull(id, options = {}) {
+  if (sources.isAltId(id)) return { lrc: await sources.lyric(id, options), yrc: '', tlrc: '' };
+  const data = await call('/lyric/new', { id }, options).catch((error) => {
+    rethrowAbort(error, options.signal);
+    return null;
+  });
+  if (!data?.lrc?.lyric && !data?.yrc?.lyric) return { lrc: await lyric(id, options), yrc: '', tlrc: '' };
+  return { lrc: data?.lrc?.lyric ?? '', yrc: data?.yrc?.lyric ?? '', tlrc: data?.tlyric?.lyric ?? '' };
+}
+
 export async function similarSongs(id, options = {}) {
   const data = await call('/simi/song', { id }, options);
   const songs = data?.songs ?? [];

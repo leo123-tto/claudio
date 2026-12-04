@@ -25,7 +25,8 @@ const visualSource = [
   visualModule('window-mode', 'startWindowMode, toggleFullscreen, onModeChange, createIdleHider'),
   visualModule('ui', 'createCovers, createChatStrip, wireImmersive, BUBBLE_LINE, fmtTime, paintProgress, seekFraction, paintHeart, onEnter, paintQuality, qualityLabel, createSayCard'),
   visualModule('quality-menu', 'createQualityMenu'),
-  // 队列 / 最近听过只管界面，引擎测试里用空壳
+  // 银幕歌词、队列 / 最近听过只管界面，引擎测试里用空壳
+  'const createCinema = () => ({ setSong() {}, setTime() {}, setStyle() {}, getStyle: () => "classic", setSleep() {}, setScene() {}, goodnight() {}, destroy() {} });',
   'const initSide = () => ({ noteSong() {}, refresh() {} });',
   'const showToast = (options) => { (globalThis.__toasts ||= []).push(options); return options; };',
   'const setToastText = (toast, text) => { if (toast) toast.text = text; };',

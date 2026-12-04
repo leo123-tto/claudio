@@ -3,6 +3,8 @@ const path = require('path')
 const MODULES = [
   ['search', 'search.js', '/search'],
   ['song_url_v1', 'song_url_v1.js', '/song/url/v1'],
+  // 银幕歌词的逐字歌词 + 翻译；要排在 /lyric 前面（网易云服务按前缀匹配，/lyric 在前会把 /lyric/new 吃掉、只回 LRC）
+  ['lyric_new', 'lyric_new.js', '/lyric/new'],
   ['lyric', 'lyric.js', '/lyric'],
   ['simi_song', 'simi_song.js', '/simi/song'],
   ['playlist_track_all', 'playlist_track_all.js', '/playlist/track/all'],

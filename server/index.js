@@ -1241,7 +1241,12 @@ app.get('/api/lyric', async (req, res) => {
   const id = String(req.query.id || '');
   if (!/^(\d{1,15}|[a-z]{2,4}\d{1,20})$/.test(id)) return res.status(400).json({ ok: false, error: 'bad id' });
   try {
-    const lyric = await services.ncm.lyric(id, { signal: AbortSignal.timeout(5000) });
+    const signal = AbortSignal.timeout(5000);
+    if (req.query.full === '1' && services.ncm.lyricFull) {
+      const { lrc, yrc, tlrc } = await services.ncm.lyricFull(id, { signal });
+      return res.json({ ok: true, lyric: lrc || '', yrc: yrc || '', tlyric: tlrc || '' });
+    }
+    const lyric = await services.ncm.lyric(id, { signal });
     res.json({ ok: true, lyric: lyric || '' });
   } catch {
     res.status(502).json({ ok: false, lyric: '' });

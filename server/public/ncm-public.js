@@ -433,6 +433,13 @@ export function createNcmClient({
     const data = await call('/lyric', { id }, options);
     return data?.lrc?.lyric ?? '';
   }
+  // 银幕歌词：逐字 yrc + 翻译；接口不认就只回 LRC，经主实例取的备用音源也只有 LRC
+  async function lyricFull(id, options = {}) {
+    if (!/^\d+$/.test(String(id))) return { lrc: await lyric(id, options), yrc: '', tlrc: '' };
+    const data = await call('/lyric/new', { id }, options).catch(() => null);
+    if (!data?.lrc?.lyric && !data?.yrc?.lyric) return { lrc: await lyric(id, options), yrc: '', tlrc: '' };
+    return { lrc: data?.lrc?.lyric ?? '', yrc: data?.yrc?.lyric ?? '', tlrc: data?.tlyric?.lyric ?? '' };
+  }
 
   // ---- 扫码登录 ----
   async function qrStart(options = {}) {
@@ -499,5 +506,5 @@ export function createNcmClient({
     return Number(data?.code) === 200;
   }
 
-  return { borrowsOwner: Boolean(owner), call, search, songUrl, levels, resolve, freeChart, playById, lyric, qrStart, qrCheck, account, taste, dailyRecommend, personalFm, simiSongs, like, paused };
+  return { borrowsOwner: Boolean(owner), call, search, songUrl, levels, resolve, freeChart, playById, lyric, lyricFull, qrStart, qrCheck, account, taste, dailyRecommend, personalFm, simiSongs, like, paused };
 }

@@ -1,6 +1,7 @@
 // 公用版播放引擎：一个 <audio> 顺序放（口播和歌共用），队列空了就让 DJ 接着排。
 // 界面和个人版同一份（index.html / styles.css / ui.js）；这里只管公用版的播放、门口、绑定、配额、最近听过。
 import { parseLrc, createLyricView, startLyricClock, LYRIC_LEAD } from './lyrics.js';
+import { createCinema } from './lyric-cinema.js';
 import { createCovers, createChatStrip, wireImmersive, MASCOT, fmtTime, paintProgress, seekFraction, paintHeart, onEnter, createSayCard } from './ui.js';
 import { createQualityMenu, isLevel, minLevel, rank, stepDown } from './quality-menu.js';
 
@@ -210,8 +211,10 @@ let djTimer = null;
 const lyricClock = startLyricClock({
   getTime: () => audio.currentTime || 0,
   isActive: () => Boolean(lyricView && mode === 'song' && current && !audio.paused),
-  onTick: (t) => lyricView?.setTime(t),
+  onTick: (t) => { lyricView?.setTime(t); cinema.setTime(t); },
 });
+// 沉浸歌词的「银幕」样式（和个人版同一份）；公用版默认还是经典滚动，自己点按钮切过去
+const cinema = createCinema({ button: $('lyricStyleBtn'), defaultStyle: 'classic' });
 function showStage(which) {
   const lyric = which === 'lyric';
   for (const [id, on] of [['lyricLine', lyric], ['djLine', which === 'dj']]) {
@@ -261,6 +264,7 @@ function showDj(text, hold = 0, ref = null) {
 function bindLyrics(song) {
   lyricView?.destroy();
   lyricView = null;
+  cinema.setSong(song?.id ? { id: song.id, title: song.title, artist: song.artist, cover: sized(song.cover, 600) || '' } : null);
   $('lyricBox').className = 'lyric';
   $('lyricBox').textContent = [song.title, song.artist].filter(Boolean).join(' · ');
   api(`/api/lyric?id=${encodeURIComponent(song.id)}`).then(({ lrc }) => {
@@ -697,7 +701,7 @@ audio.addEventListener('timeupdate', () => {
   if (mode !== 'song') return;
   paintProgress({ fill: $('barFill'), cur: $('curTime'), dur: $('durTime') }, audio.currentTime, audio.duration);
 });
-audio.addEventListener('seeked', () => { lyricView?.setTime(audio.currentTime + LYRIC_LEAD); lyricView?.recenter(); });
+audio.addEventListener('seeked', () => { lyricView?.setTime(audio.currentTime + LYRIC_LEAD); lyricView?.recenter(); cinema.setTime(audio.currentTime + LYRIC_LEAD); });
 $('bar').addEventListener('click', (event) => {
   if (mode !== 'song' || !audio.duration || !Number.isFinite(audio.duration)) return;
   audio.currentTime = seekFraction($('bar'), event) * audio.duration;

@@ -10,6 +10,8 @@ export const LYRIC_LEAD = 0.25;
 const creditWord = '(?:作词|作曲|词曲|填词|编曲|制作人?|制作统筹|监制|混音|母带|录音|和声|吉他|贝斯|鼓|弦乐|钢琴|键盘|乐器|配唱|出品|发行|封面|企划|统筹|音乐总监|音乐制作|录制|OP|SP)(?:\\s*[（(][^）)]*[）)])?(?:设计|指导|工程师|工作室|公司|人|师|团队|总监|制作)?';
 const credits = new RegExp(`^(?:${creditWord}(?:\\s*[/、&＆]\\s*${creditWord})*\\s*[:：]|(?:lyrics|composed|produced|arranged|mixed|mastered)\\s+by\\b|未经著作权人许可)`, 'i');
 
+export const isCreditLine = (text) => credits.test(String(text || '').trim());
+
 export function parseLrc(text) {
   if (!text) return null;
   const source = String(text);

@@ -8,6 +8,7 @@ import { isSystemPause, planOnReturn, rewindTarget } from './interruption.js';
 import { deviceIdentity } from './handoff.js';
 import { envelopeValue, equalPower, crossfadeDuration, mediaDeadline, waitForPlaying, waitForCanPlay } from './transitions.js';
 import { parseLrc, createLyricView, startLyricClock, LYRIC_LEAD } from './lyrics.js';
+import { createCinema } from './lyric-cinema.js';
 import { typewriter, renderStatic } from './subtitle.js';
 import { createCovers, createChatStrip, wireImmersive, BUBBLE_LINE, fmtTime, paintProgress, seekFraction, paintHeart, onEnter, createSayCard } from './ui.js';
 import { createQualityMenu } from './quality-menu.js';
@@ -851,12 +852,16 @@ const lyricClock = startLyricClock({
     const clock = displayedSongClock();
     return Boolean(displayedSong && lyricView && clock && !clock.paused && !overlaying && !paused && !stopped);
   },
-  onTick: (t) => lyricView?.setTime(t),
+  onTick: (t) => { lyricView?.setTime(t); cinema.setTime(t); },
 });
+// 沉浸歌词的「银幕」样式：自己按歌 id 取逐字歌词；时间跟着上面的歌词时钟走
+const cinema = createCinema({ button: document.getElementById('lyricStyleBtn') });
 function bindLyrics(host, song) {
   lyricView?.destroy();
   lyricView = null;
   displayedSong = song;
+  const meta = song?.type === 'song' ? song.meta : null;
+  cinema.setSong(meta?.id ? { id: meta.id, title: meta.title, artist: meta.artist, cover: meta.cover || '', lyric: meta.lyric || '' } : null);
   if (host) {
     lyricView = createLyricView(host);
     lyricView.render(parseLrc(song?.meta.lyric));
@@ -891,7 +896,11 @@ function clearStageView() {
   lyricClock.refresh();
 }
 function refreshLyrics() {
-  if (!overlaying) lyricView?.setTime((displayedSongClock()?.currentTime || 0) + LYRIC_LEAD);
+  if (!overlaying) {
+    const t = (displayedSongClock()?.currentTime || 0) + LYRIC_LEAD;
+    lyricView?.setTime(t);
+    cinema.setTime(t);
+  }
   lyricClock.refresh();
 }
 function recoverStage() {
@@ -3042,13 +3051,16 @@ function saveSleep() {
 function clearSleep() {
   sleepEnd = null; sleepAfterTrack = false;
   clearTimeout(sleepTimer); clearInterval(sleepBadgeTimer);
+  cinema.setSleep(null);
   saveSleep(); updateSleepBadge();
 }
 function armSleep(end) {
   clearSleep();
   sleepEnd = end; saveSleep();
   sleepTimer = setTimeout(checkSleep, Math.max(0, end - Date.now()));
-  sleepBadgeTimer = setInterval(() => { if (!checkSleep()) updateSleepBadge(); }, 30000);
+  // 沉浸歌词最后几分钟跟着变暗变慢（30 秒一档，CSS 里 30 秒线性过渡，看不出台阶）
+  sleepBadgeTimer = setInterval(() => { if (!checkSleep()) { updateSleepBadge(); cinema.setSleep(sleepEnd - Date.now()); } }, 30000);
+  cinema.setSleep(end - Date.now());
   updateSleepBadge();
 }
 function checkSleep() {
@@ -3059,6 +3071,7 @@ function checkSleep() {
 // 到点：淡出停播，退回已领的节目，并让后台别再备节目、别再合成口播。
 function fadeOutStop(ms = SLEEP_FADE_MS) {
   clearSleep();
+  cinema.goodnight(Math.max(ms, 4000)); // 沉浸时整页淡到全黑，不弹回亮界面
   fetch('/api/sleep', { method: 'POST' }).catch(() => {});
   if (stopped) return;
   newGeneration(); stopped = true; paused = false; started = false;
