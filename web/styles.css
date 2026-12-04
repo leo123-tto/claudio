@@ -715,9 +715,15 @@ body.fullscreen .lyric-style:hover { color: var(--fg); border-color: var(--line-
   font-family: "Noto Serif SC", "Songti SC", "STSongti-SC-Bold", "Source Han Serif SC", "Noto Serif CJK SC", "STSong", "SimSun", serif;
   font-weight: 700;
 }
-body.fullscreen.lyric-cine:has(.stage .line.song.active) .cine.ready { opacity: 1; visibility: visible; }
+.cine-cam { opacity: 0; transition: opacity 0.6s ease; }
+/* 暗场背景：沉浸 + 银幕样式时一直在（换歌、口播、没歌词的歌都不会闪回亮的封面）；字只在放歌且这首有带时间的歌词时出现 */
+body.fullscreen.lyric-cine .cine { opacity: 1; visibility: visible; }
+body.fullscreen.lyric-cine::before { opacity: 0; }
+body.fullscreen.lyric-cine .backdrop::after { opacity: 0; }
+body.fullscreen.lyric-cine:has(.stage .line.song.active) .cine.ready .cine-cam { opacity: 1; }
+body.fullscreen.lyric-cine:not(:has(.stage .line.song.active)) .cine-card, body.fullscreen.lyric-cine .cine:not(.ready) .cine-card { opacity: 0; }
 body.fullscreen.lyric-cine:has(.cine.ready):has(.stage .line.song.active) .stage .stream { visibility: hidden; }
-body.fullscreen.lyric-cine:has(.cine.ready):has(.stage .line.song.active)::before { opacity: 0; }
+body.fullscreen.lyric-cine:has(.cine.ready):has(.stage .line.song.active) .now { display: none !important; }
 .cine-fog { position: absolute; inset: -4%; width: 108%; height: 108%; filter: saturate(1.15); }
 .cine-smoke {
   position: absolute; inset: -30%; background-size: 70vmax 70vmax; mix-blend-mode: soft-light; opacity: 0.6;
@@ -820,9 +826,8 @@ body.fullscreen.lyric-cine:has(.cine.ready):has(.stage .line.song.active)::befor
 .cine[data-bg="dots"] .cine-line.vertical .tok.key.on::before { left: 12%; right: 12%; top: -0.28em; bottom: auto; width: auto; height: 2px; }
 .cine[data-tier="lite"] .cine-smoke { animation-duration: 120s; }
 .cine.idle .cine-smoke, .cine.idle .cine-grain { animation-play-state: paused; }
-/* 银幕亮着时：盖住封面糊底的遮罩；控制条按暗场配色（浅色主题也一样） */
-body.fullscreen.lyric-cine:has(.cine.ready):has(.stage .line.song.active) .backdrop::after { opacity: 0; }
-body.fullscreen.lyric-cine:has(.cine.ready):has(.stage .line.song.active) .transport {
+/* 银幕样式下整页按暗场配色（浅色主题也一样）：控制条、口播气泡、没歌词时的大字歌名 */
+body.fullscreen.lyric-cine .app {
   --bg: #0a0a0a; --fg: #f2f2f2; --fg-2: rgba(255, 255, 255, 0.55); --fg-3: rgba(255, 255, 255, 0.32); --line: rgba(255, 255, 255, 0.14);
   --line-strong: rgba(255, 255, 255, 0.24); --fill: rgba(255, 255, 255, 0.06); --fill-2: rgba(255, 255, 255, 0.11); color: var(--fg);
 }
