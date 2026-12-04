@@ -137,6 +137,7 @@ claudio/
 │  ├─ weather.js             # wttr.in 天气（注入选歌 prompt）
 │  ├─ memory.js              # 长期记忆 append → user/memory.md（迁移到笔记本后只当回滚备份，不再注入）
 │  ├─ notebook.js            # 「Vera 的笔记本」：人 / 习惯 / 歌 / 事 四栏结构化记忆，来源 / 时间 / 敏感级；挑可提往事、校验口播引用、真删除（连备份一起清）
+│  ├─ stats.js               # 听歌统计账本 cache/listening-stats.json：按北京时间切日、只增不截断；只认网页实听秒表发来的增量（playId + deltaSec，单次封顶 max(时长×3, 30 分钟)），算今天 / 本周 / 总共、本周 7 天柱、新发现、喜欢率、前三歌手、常听时段；backfillFromEvents 把老流水合成账本（scripts/backfill-stats.mjs，默认只预览、--apply 先备份）
 │  ├─ familiarity.js         # 隐性关系进度：第一次听 / 熟客 / 老友 / 只对你，只升不降，界面不出现数字；注入的只是「怎么说话」
 │  ├─ scheduler.js           # 节律调度（默认关；.env SCHEDULER_ENABLED=1 才开）
 │  ├─ state.js               # messages / plays / favs 持久化（cache/state.json）
@@ -183,7 +184,10 @@ claudio/
    ├─ rec-ask.js             # 朋友推荐问「要听吗」之后开麦听 5 秒、判断听 / 不听（公用版浏览器听写，个人版录音走 /api/voice 短句识别）
    ├─ notebook.html/.js/.css # 「Vera 的笔记本」页面（两版共用，/notebook）：四栏卡片，能看、能改、能删、能标别再提；她引用的那条点开看原话
    ├─ notebook-drawer.js     # 笔记本页内抽屉（两版共用）：点「笔记本」入口不跳页、歌不停；抽屉里是 /notebook 的主体，逻辑还是 notebook.js
-   ├─ side.js                # 个人版「队列 / 最近听过」：≥1440 宽是右侧常驻栏，窄屏是顶栏历史键的面板；最近听过只存本机 localStorage（claudio-recent）
+   ├─ listen-meter.js        # 实听秒表（个人版）：按进度条位置增量记账，暂停 / 卡顿 / 往前拖 / 往回拖都不白赚；锁屏回来按墙钟核对；每满 30 秒一次心跳，切歌 / 停止 / 关页补交零头（sendBeacon）
+   ├─ stats-view.js          # 统计页签的渲染：今天 / 本周 / 总共、7 天柱、新发现、喜欢率、前三歌手、常听时段；没数据的块不出现
+   ├─ toast.js               # 喜欢 / 不喜欢的回响条（不喜欢带 4.5 秒「撤销」）
+   ├─ side.js                # 个人版「队列 / 最近听过 / 统计」：≥1440 宽是右侧常驻栏，窄屏是顶栏历史键的面板；最近听过只存本机 localStorage（claudio-recent）；统计页签读 /api/stats
    ├─ window-mode.js         # 沉浸歌词（顶栏按钮 / F 进，Esc / 轻点空白退）：能网页全屏就全屏，iPhone Safari 等不给就页面内铺满；闲置隐藏控件
    └─ styles.css
 ```
@@ -308,6 +312,8 @@ MVP 4 条 → 全功能 6 条：
 | POST | `/api/playback` | `{deviceId, deviceName, playing, song, position, queue}`：设备上报；开始响时 WS 推 `handoff`，别的设备自己停 | ✅ |
 | GET | `/api/friends` | 好友互荐：自己的好友、收到的、发出的（发出的不给看被跳过）、今天还能推几首。个人版转给公用版内部口（`FRIENDS_URL`），没配回 404 | ✅ |
 | POST | `/api/friends/:action` | `code` 生成好友码（15 分钟、用一次）· `add {code}` · `remove / block / unblock {id}` · `profile {nick, accept}` · `recommend {to, song, note}`（附言 ≤30 字，本地规则不过整条不发）· `like {rec}` · `drop / recover {rec}`（推荐问了没听先存着 / 找回；个人版另有 `played {rec}`，歌真响了才报）。公用版另有 `GET /api/friends/dropped` | ✅ |
+| POST | `/api/events` | 网页上报行为。`play_heartbeat`（每 30 秒）和 `play_stopped`（点停止 / 点不喜欢）只进听歌账本、不进流水日志也不打分；`play_completed` / `skip` 带 `playId`、`deltaSec`、实听的 `listenedSec`；`undo_dislike` 解开禁播并撤掉那条不喜欢 | ✅ |
+| GET | `/api/stats` | 听歌统计：today / week（含 7 天柱）/ total / discoveries / likeRate / topArtists / busyHours | ✅ |
 | GET | `/api/taste` | 读用户口味档案 | 未实现 |
 | GET | `/api/plan/today` | 今日节目编排 | 未实现 |
 

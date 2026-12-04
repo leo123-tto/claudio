@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { config } from './config.js';
 import { readEvents } from './events.js';
+import { backfillFromEvents, statsStore } from './stats.js';
 
 // 顺序即等级；靠前的更低。阈值只在「升」的时候用。
 export const RELATION_STAGES = [
@@ -48,25 +49,15 @@ export function maxStage(a, b) {
   return (STAGE_INDEX.get(a) ?? 0) >= (STAGE_INDEX.get(b) ?? 0) ? a : b;
 }
 
-// 累计数据：只认 listen 类事件（点了播放、播到一半、播完），推荐和收藏不算「一起待过的时间」。
-export function measureListening(events = []) {
-  let seconds = 0;
-  const days = new Set();
-  let firstAt = null;
-  for (const event of Array.isArray(events) ? events : []) {
-    if (!['play_started', 'play_progress', 'play_completed'].includes(event?.type)) continue;
-    const at = Date.parse(event.at);
-    if (!Number.isFinite(at)) continue;
-    days.add(new Date(at).toISOString().slice(0, 10));
-    if (firstAt === null || at < firstAt) firstAt = at;
-    const listened = Number(event.listenedSec);
-    if (Number.isFinite(listened) && listened > 0) seconds += Math.min(listened, 4 * 3600);
-    else if (event.type === 'play_started') seconds += 45; // 只有起点时按半首估，宁少不多
-  }
-  const minutes = Math.round(seconds / 60);
-  const dayCount = days.size;
-  const sinceDays = firstAt ? Math.floor((Date.now() - firstAt) / 86400_000) : 0;
-  return { minutes, days: dayCount, sinceDays, firstAt: firstAt ? new Date(firstAt).toISOString() : null };
+// 累计数据：优先用听歌账本（实听秒数，北京时间切日）；没有账本时把老流水按同一个办法合并一遍。
+// 老写法把 started / progress / completed 三笔直接相加，还给只有起点的补 45 秒，会多算；这里不再这样。
+export function measureListening(events = [], { ledger = null } = {}) {
+  const book = ledger && ledger.total?.sec > 0 ? ledger : backfillFromEvents(Array.isArray(events) ? events : []);
+  const days = Object.values(book.days).filter((d) => d.sec > 0).length;
+  const firstDay = book.total.firstDay;
+  const firstAt = firstDay ? Date.parse(`${firstDay}T00:00:00+08:00`) : null;
+  const sinceDays = firstAt ? Math.max(0, Math.floor((Date.now() - firstAt) / 86400_000)) : 0;
+  return { minutes: Math.round(book.total.sec / 60), days, sinceDays, firstAt: firstAt ? new Date(firstAt).toISOString() : null };
 }
 
 // 个人版：听满 10 小时或跨两周 → 熟客；60 小时且满两个月 → 老友；150 小时、满半年、且笔记本里有 8 条以上 → 只对你。
@@ -96,8 +87,9 @@ function readJson(file) {
 }
 
 // 个人版：算一次、和已记住的最高档比、只升不降，升了才写盘。
-export function currentRelation({ events = readEvents(), notes = 0, file = defaultFile() } = {}) {
-  const metrics = measureListening(events);
+export function currentRelation({ events, notes = 0, file = defaultFile(), ledger } = {}) {
+  if (events === undefined) { events = readEvents(); ledger ??= statsStore.get(); } // 默认读本机真数据；测试传 events 就只看传进来的
+  const metrics = measureListening(events, { ledger });
   const computed = stageFromListening({ minutes: metrics.minutes, sinceDays: metrics.sinceDays, notes });
   const saved = readJson(file);
   const stage = maxStage(computed, saved?.stage || 'first');

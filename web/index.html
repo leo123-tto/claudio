@@ -12,7 +12,7 @@
     <meta name="apple-mobile-web-app-title" content="Claudio" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <script src="/theme.js"></script>
-    <link rel="stylesheet" href="/styles.css?v=20" />
+    <link rel="stylesheet" href="/styles.css?v=21" />
     <link rel="stylesheet" href="/friends.css?v=1" />
     <link rel="stylesheet" href="/notebook.css?v=2" />
   </head>
@@ -97,9 +97,7 @@
             </div>
           </div>
           <div class="now-actions">
-            <button class="icon-btn heart" id="favBtn" type="button" aria-label="收藏" title="收藏这首"><svg class="ico"><use href="#i-heart"/></svg></button>
             <button class="icon-btn hidden" id="recBtn" data-cap="friends" type="button" aria-label="推荐给好友" title="推荐给好友"><svg class="ico"><use href="#i-share"/></svg></button>
-            <button class="icon-btn ban hidden" id="dislikeBtn" data-cap="dislike" type="button" aria-label="以后不放" title="以后不放这首"><svg class="ico"><use href="#i-ban"/></svg></button>
           </div>
         </section>
 
@@ -110,12 +108,14 @@
             <span class="time" id="durTime">0:00</span>
           </div>
           <div class="main-row">
+            <button class="btn-side ban hidden" id="dislikeBtn" data-cap="dislike" type="button" aria-label="以后不放" title="以后不放这首"><svg class="ico"><use href="#i-ban"/></svg></button>
             <button class="btn-skip hidden" id="prevBtn" data-cap="prev" type="button" aria-label="上一段" title="上一段"><svg class="ico"><use href="#i-prev"/></svg></button>
             <button class="btn-play" id="playBtn" type="button" aria-label="播放/暂停" title="播放">
               <svg class="ico ico-play"><use href="#i-play"/></svg>
               <svg class="ico ico-pause"><use href="#i-pause"/></svg>
             </button>
             <button class="btn-skip" id="nextBtn" type="button" aria-label="下一首" title="下一首"><svg class="ico"><use href="#i-next"/></svg></button>
+            <button class="btn-side heart" id="favBtn" type="button" aria-label="收藏" title="收藏这首"><svg class="ico"><use href="#i-heart"/></svg></button>
           </div>
           <div class="sub-row">
             <div class="vol">
@@ -420,6 +420,6 @@
       </section>
     </div>
 
-    <script src="/boot.js?v=13" type="module"></script>
+    <script src="/boot.js?v=14" type="module"></script>
   </body>
 </html>

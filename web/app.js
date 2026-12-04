@@ -13,6 +13,8 @@ import { typewriter, renderStatic } from './subtitle.js';
 import { createCovers, createChatStrip, wireImmersive, BUBBLE_LINE, fmtTime, paintProgress, seekFraction, paintHeart, onEnter, createSayCard } from './ui.js';
 import { createQualityMenu } from './quality-menu.js';
 import { initSide } from './side.js';
+import { createListenLog } from './listen-meter.js';
+import { showToast } from './toast.js';
 
 // Claudio · 点阵电台播放器
 // 两路音乐与独立口播混音；声音编排不依赖窗口绘制。
@@ -691,26 +693,67 @@ const handledEpisodeActions = new Set();
 const songSessions = new Map();
 const lastSongStarts = new Map();
 
-function reportListeningEvent(type, extra = {}) {
-  fetch('/api/events', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ type, ...extra }),
-  }).catch(() => {});
+function reportListeningEvent(type, extra = {}, { beacon = false } = {}) {
+  const body = JSON.stringify({ type, ...extra });
+  if (beacon && navigator.sendBeacon) {
+    try { if (navigator.sendBeacon('/api/events', new Blob([body], { type: 'application/json' }))) return; } catch { /* 下面走 fetch */ }
+  }
+  fetch('/api/events', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body, keepalive: true }).catch(() => {});
 }
 
+// ── 实听秒表：每首歌一个 playId，只算真听到的秒数，每满 30 秒发一次心跳，切歌 / 停止 / 关页补交零头 ──
+const newPlayId = () => (crypto.randomUUID ? crypto.randomUUID() : `p${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`);
+function meterTick(session, now = Date.now()) {
+  const track = session.track;
+  const clock = exclusiveSink?.uid && track === active ? exclusiveClock : track; // 单独送音箱时看自己的钟
+  const playing = !clock.paused && !clock.ended && clock.readyState >= 2 && !clock.seeking;
+  const sec = session.log.meter.tick({ pos: clock.currentTime, playing, now });
+  if (sec > 0) session.log.add(sec);
+}
+function listenPayload(session, extra = {}) {
+  const duration = Number(session.track.duration || 0);
+  const actual = session.log.actualSec;
+  return {
+    song: session.song, playId: session.log.playId, actualSec: actual, durationSec: duration > 0 ? duration : undefined,
+    discoveryType: session.discoveryType, source: 'player', ...extra,
+  };
+}
+function flushHeartbeat(session, { beacon = false } = {}) {
+  meterTick(session);
+  const deltaSec = session.log.take();
+  if (deltaSec <= 0) return;
+  reportListeningEvent('play_heartbeat', listenPayload(session, { deltaSec }), { beacon });
+}
+setInterval(() => {
+  for (const session of songSessions.values()) {
+    meterTick(session);
+    if (session.log.due()) flushHeartbeat(session);
+  }
+}, 1000);
+// 切走、锁屏、关页：零头走 sendBeacon，最坏丢不到 30 秒
+const flushAllHeartbeats = () => { for (const session of songSessions.values()) flushHeartbeat(session, { beacon: true }); };
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flushAllHeartbeats(); });
+window.addEventListener('pagehide', flushAllHeartbeats);
+
+// reason：completed 听完 / skip 切走 / stopped 停止（含点了不喜欢，已另有明确表态）/ handoff 换设备 / failed 放不出来。
+// 后三种只结时长，不给口味打分。
 function closeSongSession(reason = 'skip', track = active) {
   const session = songSessions.get(track);
   if (!session) return;
   songSessions.delete(track);
-  const currentTime = Number(session.track.currentTime || 0);
+  meterTick(session);
+  const kind = session.forceReason || reason;
+  const deltaSec = session.log.take();
+  const actual = session.log.actualSec;
   const duration = Number(session.track.duration || 0);
-  if (reason !== 'skip' && reason !== 'completed') return;
-  reportListeningEvent(reason === 'completed' ? 'play_completed' : 'skip', {
-    song: session.song, listenedSec: currentTime, durationSec: duration,
-    listenRatio: duration > 0 ? Math.min(1, currentTime / duration) : (reason === 'completed' ? 1 : 0),
-    discoveryType: session.discoveryType,
-  });
+  if (kind !== 'skip' && kind !== 'completed') {
+    if (deltaSec > 0) reportListeningEvent(kind === 'stopped' ? 'play_stopped' : 'play_heartbeat', listenPayload(session, { deltaSec }));
+    return;
+  }
+  reportListeningEvent(kind === 'completed' ? 'play_completed' : 'skip', listenPayload(session, {
+    deltaSec, listenedSec: actual,
+    listenRatio: duration > 0 ? Math.min(1, actual / duration) : (kind === 'completed' ? 1 : 0),
+  }));
 }
 
 function startSongSession(item, track = active) {
@@ -721,7 +764,9 @@ function startSongSession(item, track = active) {
   // 换设备接着放的那首不算重听、也不算新开一首。
   if (!item.handoff && lastSongStarts.has(key)) reportListeningEvent('replay', { song, source: 'player', discoveryType });
   lastSongStarts.set(key, Date.now());
-  songSessions.set(track, { song, track, discoveryType, progressSent: false });
+  const log = createListenLog({ newId: newPlayId });
+  log.meter.tick({ pos: track.currentTime, playing: false, now: Date.now() });
+  songSessions.set(track, { song, track, discoveryType, progressSent: false, log });
   if (!item.handoff) reportListeningEvent('play_started', { song, discoveryType, source: 'player' });
 }
 
@@ -729,10 +774,14 @@ function reportProgress(track, clock = track) {
   const session = songSessions.get(track);
   const { currentTime, duration } = clock;
   if (!session || session.progressSent || !(duration > 0) || currentTime / duration < 0.35) return;
+  meterTick(session);
+  // 实听不到 35% 的（往后拖过去的）不算「听了一段」，等下次再看
+  if (session.log.actualSec / duration < 0.35) return;
   session.progressSent = true;
   reportListeningEvent('play_progress', {
-    song: session.song, listenedSec: currentTime, durationSec: duration,
-    listenRatio: currentTime / duration, discoveryType: session.discoveryType,
+    song: session.song, listenedSec: session.log.actualSec, durationSec: duration,
+    listenRatio: Math.min(1, session.log.actualSec / duration), discoveryType: session.discoveryType,
+    playId: session.log.playId,
   });
 }
 
@@ -2497,7 +2546,7 @@ function stopPlayback() {
   resumeTracks.clear(); resumeVolumes.clear();
   clearSleep();
   fetch('/api/sleep', { method: 'POST' }).catch(() => {}); // 停了就让后台别再备节目，下次开播自动恢复
-  for (const track of [musicA, musicB]) closeSongSession('skip', track);
+  for (const track of [musicA, musicB]) closeSongSession('stopped', track);
   if (exclusiveSink?.uid) stopExclusiveClient();
   fadeAll(400, () => { slots.clear(); setPlayIcon(false); setState('已停止'); });
   setPlayIcon(false); document.body.classList.remove('thinking');
@@ -2507,9 +2556,25 @@ function dislikeCurrent() {
   const item = currentSongItem();
   if (item?.type !== 'song') return;
   const song = { title: item.meta.title, artist: item.meta.artist };
+  const queued = idx; // 撤销时回到这首
   reportListeningEvent('dislike', { song, discoveryType: item.meta.discoveryType, source: 'button' });
-  el.dislikeBtn.classList.add('dislike-on');
+  for (const session of songSessions.values()) session.forceReason = 'stopped'; // 已经明确表态，切走不再另算秒切
+  el.dislikeBtn.classList.remove('btn-press'); void el.dislikeBtn.offsetWidth; el.dislikeBtn.classList.add('btn-press');
+  try { navigator.vibrate?.(15); } catch { /* 不支持震动 */ }
   nextPlayback(); setState('记住了，以后不放这首。');
+  showToast({
+    text: '不再放这首', ms: 4500,
+    action: { label: '撤销', onClick: () => undoDislike(song, queued) },
+  });
+}
+function undoDislike(song, queued) {
+  reportListeningEvent('undo_dislike', { song, source: 'button' });
+  el.dislikeBtn.classList.remove('dislike-on');
+  setState('已撤销');
+  if (queue[queued]?.meta && songKey(queue[queued].meta) === songKey(song)) {
+    for (const session of songSessions.values()) session.forceReason = 'stopped'; // 回到这首时刚开的那首只结时长，不算秒切
+    switchByUser(queued);
+  }
 }
 
 function favoriteCurrent({ toggle = false } = {}) {
@@ -2517,6 +2582,8 @@ function favoriteCurrent({ toggle = false } = {}) {
   if (!item || item.type !== 'song') return false;
   const on = favoriteMeta(item.meta, { toggle });
   paintHeart(el.favBtn, on, { pulse: true }); // 收藏瞬间心跳
+  if (on) { try { navigator.vibrate?.(15); } catch { /* 不支持震动 */ } }
+  showToast({ text: on ? '已喜欢' : '已取消喜欢', ms: 2800 });
   return true;
 }
 // 收藏 / 取消收藏一首（当前这首，或队列、最近听过里的）；返回现在是不是收藏着
@@ -3365,6 +3432,18 @@ document.addEventListener('keydown', (event) => {
   closeSettings();
   closeMemory();
   setChatOpen(false);
+});
+
+// 桌面快捷键：L 喜欢 / 取消喜欢，X 不喜欢；输入框、弹窗打开时不响应
+document.addEventListener('keydown', (event) => {
+  if (event.metaKey || event.ctrlKey || event.altKey || event.isComposing) return;
+  const key = event.key.toLowerCase();
+  if (key !== 'l' && key !== 'x') return;
+  if (event.target.closest?.('input, textarea, select, [contenteditable="true"]')) return;
+  if (document.querySelector('.sheet-backdrop:not(.hidden)') || document.body.classList.contains('drive-on')) return;
+  event.preventDefault();
+  if (key === 'l') favoriteCurrent({ toggle: true });
+  else if (!el.dislikeBtn.classList.contains('hidden')) dislikeCurrent();
 });
 
 // 窗口模式只管呈现，音乐仍由播放引擎持有。

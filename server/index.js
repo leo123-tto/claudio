@@ -76,6 +76,8 @@ import {
   logEvent,
   readEvents,
 } from './events.js';
+import { sanitize as sanitizeEvent } from './events.js';
+import { statsStore, TIME_TYPES, songKey } from './stats.js';
 import { watchParentFromEnv } from './parent-watch.js';
 import { listOutputs, selectOutput, openBluetoothSettings } from './audio-route-mac.js';
 import { banStore, songIdentity } from './bans.js';
@@ -135,6 +137,7 @@ const favoritesStore = createFavoritesStore({
   file: path.join(config.paths.user, 'favorites.md'),
   fetchPlaylistTracks: (...args) => services.ncm.playlistTracks(...args),
 });
+statsStore.setKnown((song) => { const key = songKey(song); return favoritesStore.list().some((item) => songKey(item) === key); });
 const tasteDigestFile = path.join(config.paths.cache, 'taste-digest.md');
 let currentEpisode = null;
 let activeChat = null;
@@ -1333,12 +1336,25 @@ app.post('/api/favorites/import', async (req, res) => {
   }
 });
 
+// 听歌统计：一首歌的时长靠网页的实听秒表按 playId 发增量；心跳和「停止」只进账本，不进流水日志（流水只留口味信号）
+const TIME_ONLY = new Set(['play_heartbeat', 'play_stopped']);
 app.post('/api/events', (req, res) => {
   try {
-    const event = logEvent(req.body ?? {});
+    const body = req.body ?? {};
+    if (TIME_ONLY.has(body.type)) {
+      const event = sanitizeEvent(body);
+      statsStore.ingest(event);
+      return res.json({ ok: true, event: { id: event.id, type: event.type, at: event.at } });
+    }
+    const event = logEvent(body);
+    if (TIME_TYPES.has(event.type)) statsStore.ingest(event);
     if (event.type === 'skip') onSkipEvent();
     if (['dislike', 'explicit_dislike'].includes(event.type)) {
       if (event.song?.title) banStore.add(event.song);
+      noteTasteChanged();
+    }
+    if (event.type === 'undo_dislike') {
+      if (event.song?.title) banStore.remove(event.song);
       noteTasteChanged();
     }
     res.json({ ok: true, event: { id: event.id, type: event.type, at: event.at } });
@@ -1661,6 +1677,8 @@ app.get('/api/status', (_req, res) => res.json({
   features: { outputs: process.platform === 'darwin' },
 }));
 
+app.get('/api/stats', (_req, res) => res.json({ ok: true, ...statsStore.summary() }));
+
 app.post('/api/fav', (req, res) => {
   const { title, artist, remove = false, discoveryType } = req.body ?? {};
   if (!title) return res.status(400).json({ ok: false, error: '缺少歌名' });
@@ -1668,11 +1686,13 @@ app.post('/api/fav', (req, res) => {
     const result = favoritesStore.forgetSong({ title, artist });
     state.removeFav({ title, artist });
     logEvent({ type: 'unfavorite', song: { title, artist }, source: 'button', discoveryType });
+    statsStore.noteLike({ title, artist }, false);
     noteTasteChanged();
     return res.json({ ok: true, removed: result.removed });
   }
   const count = state.addFav({ title, artist });
   logEvent({ type: 'favorite', song: { title, artist }, source: 'button', discoveryType });
+  statsStore.noteLike({ title, artist }, true);
   // 朋友推荐来的歌，红心也算「好听」，告诉推荐人
   if (req.body?.friendRec) friendsLink?.post('like', { rec: String(req.body.friendRec) }).catch(() => {});
   const remembered = artist ? favoritesStore.rememberSong({ title, artist }) : null;

@@ -9,6 +9,7 @@ const EVENT_TYPES = new Set([
   'play_started', 'play_progress', 'play_completed', 'skip', 'replay',
   'favorite', 'unfavorite', 'dislike', 'explicit_like', 'explicit_dislike', 'repeated_request',
   'memory_inferred', 'memory_cited', 'recommendation', 'play_failed',
+  'play_heartbeat', 'play_stopped', 'undo_dislike',
 ]);
 
 function clean(value, max = 200) {
@@ -20,7 +21,7 @@ function finiteNumber(value, { min = 0, max = Number.MAX_SAFE_INTEGER } = {}) {
   return Number.isFinite(number) ? Math.min(max, Math.max(min, number)) : undefined;
 }
 
-function sanitize(event) {
+export function sanitize(event) {
   const type = clean(event?.type, 40);
   if (!EVENT_TYPES.has(type)) throw new TypeError(`不支持的行为事件：${type || '空'}`);
   const songTitle = clean(event.song?.title);
@@ -37,6 +38,11 @@ function sanitize(event) {
   if (listenRatio !== undefined) output.listenRatio = listenRatio;
   if (listenedSec !== undefined) output.listenedSec = listenedSec;
   if (durationSec !== undefined) output.durationSec = durationSec;
+  const deltaSec = finiteNumber(event.deltaSec, { min: 0, max: 3600 });
+  const actualSec = finiteNumber(event.actualSec, { min: 0, max: 24 * 60 * 60 });
+  if (deltaSec !== undefined) output.deltaSec = Math.round(deltaSec * 10) / 10;
+  if (actualSec !== undefined) output.actualSec = Math.round(actualSec * 10) / 10;
+  if (clean(event.playId, 64)) output.playId = clean(event.playId, 64);
   if (clean(event.key, 80)) output.key = clean(event.key, 80);
   if (clean(event.value)) output.value = clean(event.value);
   if (clean(event.evidenceId, 100)) output.evidenceId = clean(event.evidenceId, 100);

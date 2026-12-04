@@ -60,10 +60,13 @@ function songKey(song) {
 // 爱心是当前状态。撤销只影响按钮，不会抹掉亲口表达或旧未知来源的喜欢。
 export function activeTasteEvents(events = []) {
   const seenButtons = new Set();
+  const undone = new Set(); // 撤销了的「不喜欢」：往回找时碰到同一首的上一条按钮不喜欢就跳过
   const active = [];
   for (let index = events.length - 1; index >= 0; index -= 1) {
     const event = events[index];
     if (!event || isFillerEvent(event)) continue;
+    if (event.type === 'undo_dislike') { undone.add(songKey(event.song)); continue; }
+    if (event.type === 'dislike' && event.source === 'button' && undone.delete(songKey(event.song))) continue;
     if (['favorite', 'unfavorite'].includes(event.type) && event.source === 'button') {
       const key = songKey(event.song);
       if (seenButtons.has(key)) continue;

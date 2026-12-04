@@ -16,19 +16,37 @@ import {
 } from '../server/familiarity.js';
 
 const day = (offset) => new Date(Date.UTC(2026, 0, 1) + offset * 86400_000).toISOString();
-const listen = (offset, minutes) => ({
-  type: 'play_completed', at: day(offset), song: { title: 'x', artist: 'y' }, listenedSec: minutes * 60,
+const listen = (offset, minutes, title = 'x') => ({
+  type: 'play_completed', at: day(offset), song: { title, artist: 'y' }, listenedSec: minutes * 60,
 });
 
 test('累计时长按 listen 类事件算，推荐和收藏不算一起待过的时间', () => {
   const metrics = measureListening([
-    listen(0, 30), listen(0, 20), listen(3, 10),
+    listen(0, 30, 'a'), listen(0, 20, 'b'), listen(3, 10, 'c'),
     { type: 'recommendation', at: day(2) },
     { type: 'favorite', at: day(2), song: { title: 'x', artist: 'y' } },
   ]);
   assert.equal(metrics.minutes, 60);
   assert.equal(metrics.days, 2);
   assert.ok(metrics.sinceDays >= 0);
+});
+
+test('同一首歌的 started / progress / completed 只算一次，只有起点的不再估 45 秒', () => {
+  const song = { title: 'Anchor', artist: 'Novo Amor' };
+  const at = (min) => new Date(Date.UTC(2026, 0, 1, 2, min)).toISOString();
+  const metrics = measureListening([
+    { type: 'play_started', at: at(0), song },
+    { type: 'play_progress', at: at(2), song, listenedSec: 90 },
+    { type: 'play_completed', at: at(4), song, listenedSec: 257 },
+    { type: 'play_started', at: at(30), song: { title: 'only-start', artist: 'z' } },
+  ]);
+  assert.equal(metrics.minutes, Math.round(257 / 60));
+});
+
+test('有听歌账本就以账本为准', () => {
+  const metrics = measureListening([], { ledger: { total: { sec: 7200, firstDay: '2026-01-01' }, days: { '2026-01-01': { sec: 7200 } } } });
+  assert.equal(metrics.minutes, 120);
+  assert.equal(metrics.days, 1);
 });
 
 test('四档阈值：熟客 / 老友 / 只对你，靠时间和天数一起走', () => {

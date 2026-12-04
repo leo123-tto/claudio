@@ -209,6 +209,32 @@ body.thinking .chip:not(.quality) { color: var(--red); border-color: rgba(215, 2
 .heart.fav-on { color: var(--red); }
 .heart.fav-on .ico { fill: currentColor; }
 .ban.dislike-on { color: var(--red); }
+/* 喜欢 / 不喜欢：播控行两翼的实心圆钮，48 见方，触控范围各向外多 3px */
+.btn-side {
+  position: relative; flex: none; width: 48px; height: 48px; border-radius: 50%; display: grid; place-items: center;
+  color: var(--fg-2); background: var(--fill-2); border: 1px solid var(--line);
+  transition: color 0.15s, background 0.15s, border-color 0.15s, transform 0.12s;
+}
+.btn-side::after { content: ""; position: absolute; inset: -3px; border-radius: 50%; }
+.btn-side .ico { width: 24px; height: 24px; }
+.btn-side:hover { color: var(--fg); }
+.btn-side:active { transform: scale(0.9); }
+.btn-side.heart.fav-on { color: var(--red); background: rgba(215, 25, 33, 0.14); border-color: rgba(215, 25, 33, 0.55); }
+.btn-side.btn-press { animation: btn-shake 0.32s ease; color: var(--red); border-color: rgba(215, 25, 33, 0.55); }
+@keyframes btn-shake { 0%, 100% { transform: translateX(0); } 25% { transform: translateX(-3px); } 55% { transform: translateX(3px); } 80% { transform: translateX(-1.5px); } }
+.btn-side.fav-pulse { box-shadow: 0 0 0 0 rgba(215, 25, 33, 0.5); animation: heartbeat 0.5s ease, ring 0.45s ease-out; }
+@keyframes ring { to { box-shadow: 0 0 0 12px rgba(215, 25, 33, 0); } }
+
+/* 操作回响条（喜欢 / 不喜欢，带撤销） */
+.toast {
+  position: fixed; z-index: 41; left: 16px; right: 16px; width: fit-content; max-width: 520px; margin: 0 auto;
+  bottom: calc(68px + env(safe-area-inset-bottom)); display: flex; align-items: center; gap: 12px;
+  padding: 4px 6px 4px 14px; border: 1px solid var(--line); border-radius: 14px; background: var(--sheet);
+  box-shadow: var(--shadow); font-size: 13px; line-height: 1.5; color: var(--fg);
+  -webkit-backdrop-filter: blur(16px); backdrop-filter: blur(16px); animation: sheet-in 0.25s var(--ease) both;
+}
+.toast button { min-height: 32px; padding: 0 12px; border-radius: 9px; background: var(--fg); color: var(--bg); font-size: 13px; font-weight: 600; }
+body.drive-on .toast { bottom: auto; top: calc(70px + env(safe-area-inset-top)); font-size: 15px; }
 .fav-pulse { animation: heartbeat 0.5s ease; }
 
 /* ── 舞台：歌词 / 口播 ── */
@@ -349,7 +375,7 @@ body.thinking .chip:not(.quality) { color: var(--red); border-color: rgba(215, 2
 }
 .bar:hover .bar-fill::after { transform: scale(1.25); }
 
-.main-row { display: flex; align-items: center; justify-content: center; gap: 28px; }
+.main-row { display: flex; align-items: center; justify-content: center; gap: 14px; }
 .btn-skip {
   width: 52px; height: 52px; border-radius: 50%; display: grid; place-items: center; color: var(--fg);
   transition: background 0.15s, transform 0.12s;
@@ -631,7 +657,7 @@ button.chip.quality:hover { color: var(--fg); border-color: var(--line-strong); 
   .app { gap: 6px; }
   .btn-play { width: 58px; height: 58px; }
   .btn-skip { width: 44px; height: 44px; }
-  .main-row { gap: 22px; }
+  .main-row { gap: 12px; }
   .cover-sm { width: 48px; height: 48px; }
 }
 @media (max-height: 580px) {
@@ -639,7 +665,7 @@ button.chip.quality:hover { color: var(--fg); border-color: var(--line-strong); 
 }
 @media (max-width: 380px) {
   .logo { font-size: 17px; }
-  .main-row { gap: 18px; }
+  .main-row { gap: 8px; }
 }
 
 /* 歌词自身平移，不再让整个页面滚动。旧引擎的布局保留到接线完成。 */
@@ -670,7 +696,7 @@ body.fullscreen .app {
 }
 body.fullscreen .deck { display: contents; }
 body.fullscreen .topbar, body.fullscreen .cover-lg, body.fullscreen .now, body.fullscreen .chat, body.fullscreen .composer,
-body.fullscreen .stage-head, body.fullscreen .memory, body.fullscreen .sub-row, body.fullscreen .btn-skip { display: none; }
+body.fullscreen .stage-head, body.fullscreen .memory, body.fullscreen .sub-row, body.fullscreen .btn-skip, body.fullscreen .btn-side { display: none; }
 body.fullscreen .stage { cursor: pointer; }
 body.fullscreen .stage-empty { inset: 0; }
 body.fullscreen .lyric { font-size: 30px; font-size: clamp(28px, min(6.4cqw, 9cqh), 76px); line-height: 1.38; }
@@ -953,3 +979,31 @@ body.ios .sub-row { justify-content: center; }
 }
 body.fullscreen .say-card, body.fullscreen .side, body.fullscreen .nb-pill { display: none !important; }
 body.fullscreen .app { height: 100vh; height: 100dvh; margin-block: 0; }
+
+/* ── 统计页签（队列 / 最近听过 / 统计，右栏和抽屉共用） ── */
+.stats { display: flex; flex-direction: column; gap: 10px; }
+.side-stats { flex: 1; min-height: 0; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--fg-3) transparent; }
+.stat-card { padding: 12px 14px; border: 1px solid var(--line); border-radius: 14px; background: var(--fill); }
+.stat-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.stat-label { font-size: 11.5px; color: var(--fg-3); }
+.stat-sub { margin-top: 2px; font-size: 11.5px; color: var(--fg-3); }
+.stat-value { margin-top: 4px; white-space: nowrap; color: var(--fg); }
+.stat-value b { font: 700 22px/1.1 var(--font-mono); letter-spacing: -0.02em; }
+.stat-value small { margin: 0 2px 0 1px; font-size: 11.5px; color: var(--fg-2); }
+.stat-row .stat:first-child .stat-value b { color: var(--red); }
+.stat-bars { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6px; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
+.stat-bar { display: flex; flex-direction: column; align-items: center; gap: 5px; }
+.stat-bar span { display: flex; align-items: flex-end; width: 100%; max-width: 22px; height: 44px; }
+.stat-bar i { display: block; width: 100%; min-height: 2px; border-radius: 4px; background: var(--fg-3); }
+.stat-bar.today i { background: var(--red); }
+.stat-bar.future i { opacity: 0.35; }
+.stat-bar em { font-style: normal; font-size: 11px; color: var(--fg-3); }
+.stat-bar.today em { color: var(--fg); }
+.stat-pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 10px; }
+.stat-mid { margin-top: 4px; font: 700 20px/1.2 var(--font-mono); }
+.stat-artist { display: grid; grid-template-columns: 26px minmax(0, 1fr) auto; align-items: baseline; gap: 6px; margin-top: 8px; font-size: 13.5px; }
+.stat-artist .rank { font: 400 11px var(--font-mono); color: var(--red); }
+.stat-artist .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.stat-artist .time { font-size: 12px; color: var(--fg-3); }
+.stat-note { margin: 2px 2px 0; font-size: 12.5px; line-height: 1.6; color: var(--fg-2); }
+.stat-extra:empty { display: none; }

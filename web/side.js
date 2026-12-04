@@ -1,10 +1,12 @@
 // 个人版的「队列 / 最近听过」：宽屏是右侧常驻栏，窄屏是顶栏历史键打开的面板，两处同一份渲染。
 // 最近听过只存在这台设备（localStorage）；队列取自播放引擎已经排好的歌。
 import { paintHeart } from './ui.js';
+import { renderStats } from './stats-view.js';
 
 const KEY = 'claudio-recent';
 const LIMIT = 50;
-const TABS = [['queue', '队列'], ['recent', '最近听过']];
+const TABS = [['queue', '队列'], ['recent', '最近听过'], ['stats', '统计']];
+const STATS_EVERY = 20_000;
 
 const read = () => { try { const list = JSON.parse(localStorage.getItem(KEY) || '[]'); return Array.isArray(list) ? list : []; } catch { return []; } };
 const write = (list) => { try { localStorage.setItem(KEY, JSON.stringify(list)); } catch { /* 存不下就只在这次打开里有 */ } };
@@ -56,7 +58,23 @@ export function initSide({ upcoming, replay, isFav, toggleFav, mascot = '/mascot
     return li;
   }
 
+  // 统计页：两处各一块容器，打开时取一次，之后最多每 20 秒再取
+  let statsData = null;
+  let statsAt = 0;
+  async function loadStats() {
+    if (Date.now() - statsAt < STATS_EVERY) return;
+    statsAt = Date.now();
+    try { statsData = await (await fetch('/api/stats', { cache: 'no-store' })).json(); } catch { statsData = { ok: false }; }
+    paintStats();
+  }
+  function paintStats() {
+    if (tab !== 'stats') return;
+    for (const node of [sideStats, sheetStats]) if (node && node.offsetParent) renderStats(node, statsData || { ok: false });
+  }
+
   function fill(list, empty, which) {
+    if (which === 'stats') { list.hidden = true; empty.classList.add('hidden'); return; }
+    list.hidden = false;
     const songs = which === 'queue' ? upcoming() : read();
     list.replaceChildren(...songs.map((song) => row(song, { playable: which === 'recent', heart: true })));
     empty.textContent = which === 'queue' ? '后面还没排歌' : '还没听过歌';
@@ -71,7 +89,7 @@ export function initSide({ upcoming, replay, isFav, toggleFav, mascot = '/mascot
       const btn = document.createElement('button');
       btn.type = 'button'; btn.dataset.value = key; btn.textContent = label;
       btn.setAttribute('role', 'radio');
-      btn.addEventListener('click', () => { tab = key; onPick(); refresh(); });
+      btn.addEventListener('click', () => { tab = key; statsAt = 0; onPick(); refresh(); });
       bar.append(btn);
     }
     return bar;
@@ -84,19 +102,31 @@ export function initSide({ upcoming, replay, isFav, toggleFav, mascot = '/mascot
   sideList.className = 'history side-list';
   const sideEmpty = document.createElement('p');
   sideEmpty.className = 'dim side-empty';
-  side?.append(sideTabs, sideList, sideEmpty);
+  const sideStats = document.createElement('div');
+  sideStats.className = 'stats side-stats hidden';
+  side?.append(sideTabs, sideList, sideEmpty, sideStats);
 
   // 窄屏面板：加一排同样的页签
   const sheetTabs = makeTabs(() => {});
   sheetTabs.classList.add('sheet-tabs');
   sheetList?.before(sheetTabs);
+  const sheetStats = document.createElement('div');
+  sheetStats.className = 'stats hidden';
+  sheetList?.after(sheetStats);
   const sheetTitle = sheetBackdrop?.querySelector('.sheet-head h2');
   if (sheetTitle) sheetTitle.textContent = '播放列表';
 
   function refresh() {
     paintTabs(sideTabs); paintTabs(sheetTabs);
+    const showStats = tab === 'stats';
+    sideStats.classList.toggle('hidden', !showStats);
+    sheetStats.classList.toggle('hidden', !showStats);
     if (side && side.offsetParent) fill(sideList, sideEmpty, tab);
     if (sheetBackdrop && !sheetBackdrop.classList.contains('hidden')) fill(sheetList, sheetEmpty, tab);
+    if (showStats && ((side && side.offsetParent) || (sheetBackdrop && !sheetBackdrop.classList.contains('hidden')))) {
+      if (statsData) paintStats();
+      loadStats();
+    }
   }
 
   // 面板开关（公用版自己的引擎处理，这里只管个人版）

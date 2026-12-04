@@ -27,6 +27,8 @@ const visualSource = [
   visualModule('quality-menu', 'createQualityMenu'),
   // 队列 / 最近听过只管界面，引擎测试里用空壳
   'const initSide = () => ({ noteSong() {}, refresh() {} });',
+  'const showToast = (options) => { (globalThis.__toasts ||= []).push(options); };',
+  visualModule('listen-meter', 'createListenLog'),
   visualModule('voice-stream', 'attachVoice'),
   visualModule('handoff', 'deviceIdentity'),
   visualModule('lane-status', 'laneView, shortText'),
@@ -46,6 +48,7 @@ globalThis.__engine = {
   setActive(track) { active = track; },
   setQueueIndex(i) { idx = i; },
   get heldClaims() { return [...heldClaims]; },
+  get toasts() { return globalThis.__toasts || []; },
   prepare() { stopped = false; started = true; paused = false; },
   get active() { return active; },
   get idle() { return idle; },
@@ -1852,4 +1855,88 @@ test('不是 iPhone：后台的 pause 不当成打断', async () => {
   const h = createHarness(), music = await playSong(h);
   music.paused = true; music.emit('pause'); await flush();
   assert.notEqual(h.element('nowState').textContent, '被别的声音打断，已暂停');
+});
+
+test('实听秒表：每满 30 秒一次心跳，听完时补交零头，玩的是真实秒数不是进度条位置', async () => {
+  const h = createHarness();
+  const track = await playSong(h, '心跳');
+  track.currentTime = 0;
+  await h.clock.advance(1000);
+  for (let i = 0; i < 65; i += 1) { track.currentTime += 1; await h.clock.advance(1000); }
+  const beats = listeningEvents(h).filter(event => event.type === 'play_heartbeat');
+  assert.equal(beats.length, 2);
+  assert.ok(beats.every(event => event.playId && event.deltaSec >= 30 && event.song.title === '心跳'));
+  // 往后一拖到 170 秒：位置跳了，不算
+  track.currentTime = 170;
+  await h.clock.advance(1000);
+  track.currentTime = 171;
+  await h.clock.advance(1000);
+  h.engine.nextPlayback();
+  await flush();
+  const all = listeningEvents(h).filter(event => event.song?.title === '心跳');
+  const total = all.filter(event => event.deltaSec).reduce((sum, event) => sum + event.deltaSec, 0);
+  assert.ok(total >= 64 && total <= 69, `实听秒数应约 66，实际 ${total}`);
+  assert.equal(new Set(all.filter(event => event.playId).map(event => event.playId)).size, 1);
+  const end = all.at(-1);
+  assert.equal(end.type, 'skip');
+  assert.ok(end.listenedSec < 100, '切走时的 listenedSec 是实听秒数，不是进度条位置 171');
+});
+
+test('点停止：只结时长（play_stopped），不当成秒切扣分', async () => {
+  const h = createHarness();
+  const track = await playSong(h, '停止的歌');
+  track.currentTime = 0;
+  await h.clock.advance(1000);
+  for (let i = 0; i < 8; i += 1) { track.currentTime += 1; await h.clock.advance(1000); }
+  h.engine.stopPlayback();
+  await flush();
+  const mine = listeningEvents(h).filter(event => event.song?.title === '停止的歌');
+  assert.equal(mine.filter(event => event.type === 'skip').length, 0);
+  const stopped = mine.filter(event => event.type === 'play_stopped');
+  assert.equal(stopped.length, 1);
+  assert.ok(stopped[0].deltaSec >= 6 && stopped[0].deltaSec <= 9);
+});
+
+test('关页（pagehide）把没发出去的零头补交', async () => {
+  const h = createHarness();
+  const track = await playSong(h, '关页的歌');
+  track.currentTime = 0;
+  await h.clock.advance(1000);
+  for (let i = 0; i < 12; i += 1) { track.currentTime += 1; await h.clock.advance(1000); }
+  assert.equal(listeningEvents(h).filter(event => event.type === 'play_heartbeat').length, 0);
+  h.window.emit('pagehide');
+  const beats = listeningEvents(h).filter(event => event.type === 'play_heartbeat');
+  assert.equal(beats.length, 1);
+  assert.ok(beats[0].deltaSec >= 10 && beats[0].deltaSec <= 13);
+});
+
+test('点不喜欢：记不喜欢、时长只算停止不再叠加秒切扣分，浮条带撤销，撤销发 undo_dislike', async () => {
+  const h = createHarness();
+  const track = await playSong(h, '不爱的歌');
+  track.currentTime = 0;
+  await h.clock.advance(1000);
+  for (let i = 0; i < 6; i += 1) { track.currentTime += 1; await h.clock.advance(1000); }
+  h.engine.dislikeCurrent();
+  await flush();
+  const mine = listeningEvents(h).filter(event => event.song?.title === '不爱的歌');
+  assert.equal(mine.filter(event => event.type === 'dislike').length, 1);
+  assert.equal(mine.filter(event => event.type === 'skip').length, 0);
+  assert.equal(mine.filter(event => event.type === 'play_stopped').length, 1);
+  const toast = h.engine.toasts.at(-1);
+  assert.equal(toast.ms, 4500);
+  assert.equal(toast.action.label, '撤销');
+  toast.action.onClick();
+  await flush();
+  const undo = listeningEvents(h).findLast(event => event.type === 'undo_dislike');
+  assert.equal(undo.song.title, '不爱的歌');
+  assert.equal(listeningEvents(h).filter(event => event.type === 'skip').length, 0, '撤销回到原曲时，刚开的那首不能被当秒切');
+});
+
+test('点喜欢：弹一条 2.8 秒的浮条', async () => {
+  const h = createHarness();
+  await playSong(h, '喜欢的歌');
+  h.engine.favoriteCurrent();
+  const toast = h.engine.toasts.at(-1);
+  assert.equal(toast.text, '已喜欢');
+  assert.equal(toast.ms, 2800);
 });

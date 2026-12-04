@@ -368,3 +368,23 @@ test('开驾驶模式把备好的口播改短后，领取时不算「依据过�
     episodeBuffer.invalidate();await settle();
   }
 });
+
+test('听歌统计：心跳进账本不进流水，/api/stats 读得到，撤销不喜欢把禁播解开', async()=>{
+  const song={title:'统计甲',artist:'统计乙'};
+  const sent=await request('/api/events',{type:'play_heartbeat',playId:'contract-1',deltaSec:90,song,durationSec:200});
+  assert.equal(sent.status,200);
+  await request('/api/events',{type:'play_completed',playId:'contract-1',deltaSec:30,listenedSec:120,durationSec:200,listenRatio:0.6,song});
+  const stats=await request('/api/stats');
+  assert.equal(stats.status,200);
+  assert.equal(stats.body.ok,true);
+  assert.equal(stats.body.today.sec,120);
+  assert.equal(stats.body.today.plays,1);
+  assert.equal(stats.body.week.bars.length,7);
+  const log=fs.readFileSync(path.join(directory,'cache','listening-events.jsonl'),'utf8');
+  assert.doesNotMatch(log,/play_heartbeat/);
+  assert.match(log,/play_completed/);
+  await request('/api/events',{type:'dislike',source:'button',song});
+  assert.ok((await request('/api/bans')).body.songs.some(item=>item.title==='统计甲'));
+  await request('/api/events',{type:'undo_dislike',source:'button',song});
+  assert.ok(!(await request('/api/bans')).body.songs.some(item=>item.title==='统计甲'));
+});
