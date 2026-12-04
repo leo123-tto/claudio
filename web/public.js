@@ -213,8 +213,8 @@ const lyricClock = startLyricClock({
   isActive: () => Boolean(lyricView && mode === 'song' && current && !audio.paused),
   onTick: (t) => { lyricView?.setTime(t); cinema.setTime(t); },
 });
-// 沉浸歌词的「银幕」样式（和个人版同一份）；公用版默认还是经典滚动，自己点按钮切过去
-const cinema = createCinema({ button: $('lyricStyleBtn'), defaultStyle: 'classic' });
+// 沉浸歌词的「银幕」样式（和个人版同一份）；默认悬浮，自己切过的选择记在本机
+const cinema = createCinema({ button: $('lyricStyleBtn') });
 function showStage(which) {
   const lyric = which === 'lyric';
   for (const [id, on] of [['lyricLine', lyric], ['djLine', which === 'dj']]) {
