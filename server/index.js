@@ -1243,8 +1243,8 @@ app.get('/api/lyric', async (req, res) => {
   try {
     const signal = AbortSignal.timeout(5000);
     if (req.query.full === '1' && services.ncm.lyricFull) {
-      const { lrc, yrc, tlrc } = await services.ncm.lyricFull(id, { signal });
-      return res.json({ ok: true, lyric: lrc || '', yrc: yrc || '', tlyric: tlrc || '' });
+      const { lrc, yrc, tlrc, partial } = await services.ncm.lyricFull(id, { signal });
+      return res.json({ ok: true, lyric: lrc || '', yrc: yrc || '', tlyric: tlrc || '', ...(partial ? { partial: true } : {}) });
     }
     const lyric = await services.ncm.lyric(id, { signal });
     res.json({ ok: true, lyric: lyric || '' });

@@ -163,6 +163,22 @@ test('ncm.lyricFull：有逐字就一起回；/lyric/new 空着时退回 /lyric'
     calls.length = 0;
     assert.deepEqual(await ncm.lyricFull('124'), { lrc: '[00:02]旧接口', yrc: '', tlrc: '' });
     assert.deepEqual(calls, ['/lyric/new', '/lyric']);
+    // 记住：同一首再问不打网易云
+    calls.length = 0;
+    routes = {};
+    assert.equal((await ncm.lyricFull('123')).yrc, '[1000,500](1000,500,0)行');
+    assert.deepEqual(calls, []);
+    // 逐字接口报错退回普通歌词：标 partial、不记，下次再问
+    let fail = true;
+      routes = { '/lyric': { lrc: { lyric: '[00:03]退回' } } };
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (input, init) => (fail && String(input).includes('/lyric/new') ? new Response('x', { status: 500 }) : origFetch(input, init));
+    const first = await ncm.lyricFull('125');
+    assert.equal(first.partial, true);
+    assert.equal(first.lrc, '[00:03]退回');
+    fail = false;
+    routes = { '/lyric/new': { lrc: { lyric: '[00:03]新' }, yrc: { lyric: '[3000,500](3000,500,0)新' } } };
+    assert.equal((await ncm.lyricFull('125')).yrc, '[3000,500](3000,500,0)新');
   } finally {
     globalThis.fetch = realFetch;
   }
@@ -180,6 +196,11 @@ test('cachedLyric：同一首只取一次（在途也共用），失败的不记
   fail = false;
   assert.equal((await get('9')).lrc, '9');
   assert.deepEqual(calls, ['1', '9', '9']);
+  // 服务端说只拿到一半的也不记
+  const seen = [];
+  const half = cachedLyric(async (id) => { seen.push(id); return { lrc: 'x', partial: seen.length === 1 }; });
+  await half('7'); await half('7'); await half('7');
+  assert.deepEqual(seen, ['7', '7']);
 });
 
 test('paneBase：字号跟栏宽走，窄栏不小于 18，宽栏封顶 76，矮栏按高度收', () => {

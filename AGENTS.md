@@ -286,7 +286,7 @@ MVP 4 条 → 全功能 6 条：
 | GET | `/api/song-levels?id=` | 音质菜单：这首能要哪几档（拿不准回 null，网页不标灰）+ 现在的档 | ✅ |
 | POST | `/api/quality` | `{level}`：音质菜单选一档，只改 `playback.quality`，不作废已备好的节目（开播前按新档重取链接） | ✅ |
 | GET | `/api/song-url?id=` | 按现在的档重取一首的链接和实际音质（换档后正在放的接着放、后面几首换链）；本地缓存有这一档就给 `/media` | ✅ |
-| GET | `/api/lyric?id=` | 歌词补取（WS 推丢或点歌后现取时，前端按需来要）。带 `full=1` 时走网易云 `/lyric/new`，回逐字歌词 `yrc` 和翻译（个人版 `{lyric, yrc, tlyric}`，公用版 `{lrc, yrc, tlrc}`）；接口不认或备用音源只回 LRC。只有银幕歌词用 | ✅ |
+| GET | `/api/lyric?id=` | 歌词补取（WS 推丢或点歌后现取时，前端按需来要）。带 `full=1` 时走网易云 `/lyric/new`，回逐字歌词 `yrc` 和翻译（个人版 `{lyric, yrc, tlyric}`，公用版 `{lrc, yrc, tlrc}`）；接口不认或备用音源只回 LRC。网页现在一律带 `full=1`（普通歌词也从这里拿，按歌 id 缓存一首一次），服务端按 id 记最近 300 首 | ✅ |
 | GET | `/media/:id` | 本地音频缓存里的歌（LRU 400 MB） | ✅ |
 | WS | `/stream` | `hello`（epoch / buffered）· `nextReady` · `voiceReady` · `episodesInvalidated`（换口味后旧节目作废）· `sayRevised`（开驾驶模式后备好的下一段口播改短了）· `scheduled`（定时节目，已替前端领取，带 `claimId`）· `sayDraft`（口播稿写完先出文字）· `sayReady` / `sayFailed` · `lyrics` · `ttsLane`（5090 语音档 starting / busy / ready / offline / error）· `handoff`（某台设备开始响，其他设备暂停） | ✅ |
 | GET | `/proxy` | 网易云直链同源代理（真频谱 + seek；白名单防 SSRF） | ✅ |

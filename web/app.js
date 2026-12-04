@@ -8,7 +8,7 @@ import { isSystemPause, planOnReturn, rewindTarget } from './interruption.js';
 import { deviceIdentity } from './handoff.js';
 import { envelopeValue, equalPower, crossfadeDuration, mediaDeadline, waitForPlaying, waitForCanPlay } from './transitions.js';
 import { parseLrc, createLyricView, startLyricClock, LYRIC_LEAD } from './lyrics.js';
-import { createCinema, fetchLyricFull } from './lyric-cinema.js?v=3';
+import { createCinema, fetchLyricFull } from './lyric-cinema.js?v=4';
 import { typewriter, renderStatic } from './subtitle.js';
 import { createCovers, createChatStrip, wireImmersive, BUBBLE_LINE, fmtTime, paintProgress, seekFraction, paintHeart, onEnter, createSayCard } from './ui.js';
 import { createQualityMenu } from './quality-menu.js';
@@ -3055,14 +3055,15 @@ function saveSleep() {
     else localStorage.removeItem(SLEEP_KEY);
   } catch {}
 }
-function clearSleep() {
+// rearm：马上要换一种定时，不告诉银幕「关了」（不然手动选的氛围会被清回自动）
+function clearSleep({ rearm = false } = {}) {
   sleepEnd = null; sleepAfterTrack = false;
   clearTimeout(sleepTimer); clearInterval(sleepBadgeTimer);
-  cinema.setSleep(null);
+  if (!rearm) cinema.setSleep(null);
   saveSleep(); updateSleepBadge();
 }
 function armSleep(end) {
-  clearSleep();
+  clearSleep({ rearm: true });
   sleepEnd = end; saveSleep();
   sleepTimer = setTimeout(checkSleep, Math.max(0, end - Date.now()));
   // 沉浸歌词最后几分钟跟着变暗变慢（30 秒一档，CSS 里 30 秒线性过渡，看不出台阶）
@@ -3077,8 +3078,8 @@ function checkSleep() {
 }
 // 到点：淡出停播，退回已领的节目，并让后台别再备节目、别再合成口播。
 function fadeOutStop(ms = SLEEP_FADE_MS) {
+  cinema.goodnight(Math.max(ms, 4000)); // 沉浸时整页淡到全黑，不弹回亮界面；先于 clearSleep，氛围停在睡前
   clearSleep();
-  cinema.goodnight(Math.max(ms, 4000)); // 沉浸时整页淡到全黑，不弹回亮界面
   fetch('/api/sleep', { method: 'POST' }).catch(() => {});
   if (stopped) return;
   newGeneration(); stopped = true; paused = false; started = false;
@@ -3119,7 +3120,7 @@ function setupSleepMenu() {
       });
     }
     item('放完这首', () => {
-      clearSleep(); sleepAfterTrack = true; updateSleepBadge(); cinema.setSleep(Infinity);
+      clearSleep({ rearm: true }); sleepAfterTrack = true; updateSleepBadge(); cinema.setSleep(Infinity);
       setState('放完这首就停');
     }, sleepAfterTrack);
     if (sleepEnd || sleepAfterTrack) item('取消定时', () => { clearSleep(); setState('已取消睡眠定时'); });

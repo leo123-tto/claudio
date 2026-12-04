@@ -296,10 +296,12 @@ export async function songFacts(id, options = {}) {
 
 // 歌词不会变：按 id 记住最近 300 首（普通 / 逐字各一份；空的也记，免得没歌词的歌反复问），拿不到（报错）的不记
 const lyricMemo = new Map();
+// 结果带 partial（逐字接口没答上来、退回了普通歌词）的不记
 export async function memoLyric(key, fetcher, options = {}) {
   if (options.fetchFn) return fetcher(); // 测试注入的假网易云不走缓存
   if (lyricMemo.has(key)) { const hit = lyricMemo.get(key); lyricMemo.delete(key); lyricMemo.set(key, hit); return hit; }
   const value = await fetcher();
+  if (value?.partial) return value;
   lyricMemo.set(key, value);
   while (lyricMemo.size > 300) lyricMemo.delete(lyricMemo.keys().next().value);
   return value;
@@ -316,11 +318,13 @@ export async function lyricFull(id, options = {}) {
   return memoLyric(`full:${id}`, () => fetchLyricFull(id, options), options);
 }
 async function fetchLyricFull(id, options) {
+  let failed = false;
   const data = await call('/lyric/new', { id }, options).catch((error) => {
     rethrowAbort(error, options.signal);
+    failed = true;
     return null;
   });
-  if (!data?.lrc?.lyric && !data?.yrc?.lyric) return { lrc: await lyric(id, options), yrc: '', tlrc: '' };
+  if (!data?.lrc?.lyric && !data?.yrc?.lyric) return { lrc: await lyric(id, options), yrc: '', tlrc: '', ...(failed ? { partial: true } : {}) };
   return { lrc: data?.lrc?.lyric ?? '', yrc: data?.yrc?.lyric ?? '', tlrc: data?.tlyric?.lyric ?? '' };
 }
 

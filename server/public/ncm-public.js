@@ -438,8 +438,9 @@ export function createNcmClient({
     return memoLyric(`full:${id}`, () => fetchLyricFull(id, options));
   }
   async function fetchLyricFull(id, options) {
-    const data = await call('/lyric/new', { id }, options).catch(() => null);
-    if (!data?.lrc?.lyric && !data?.yrc?.lyric) return { lrc: await lyric(id, options), yrc: '', tlrc: '' };
+    let failed = false;
+    const data = await call('/lyric/new', { id }, options).catch(() => { failed = true; return null; });
+    if (!data?.lrc?.lyric && !data?.yrc?.lyric) return { lrc: await lyric(id, options), yrc: '', tlrc: '', ...(failed ? { partial: true } : {}) };
     return { lrc: data?.lrc?.lyric ?? '', yrc: data?.yrc?.lyric ?? '', tlrc: data?.tlyric?.lyric ?? '' };
   }
 

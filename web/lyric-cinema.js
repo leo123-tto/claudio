@@ -42,7 +42,7 @@ export const MOOD_SCENES = {
   bright: {},
   night: { light: 0.8, tempo: 0.9, tint: 0.6 }, // 只在「自动」里出现：夜里进沉浸先柔一点
   sleep: { preset: 'float', light: 0.62, tempo: 0.72, tint: 0.25 },
-  calm: { preset: 'float', light: 0.9, tempo: 0.8, tint: 0.35 },
+  calm: { light: 0.9, tempo: 0.8, tint: 0.35 }, // 不换预设：窄窗、手机一打开就是极静，不能把自己存的样式顶掉
 };
 export const NARROW_WIDTH = 900;
 export function resolveMood({ manual = 'auto', sleepOn = false, narrow = false, immersive = false, minutes = 12 * 60 } = {}) {
@@ -424,7 +424,7 @@ async function requestLyric(id) {
   if (!res.ok) throw new Error(`lyric ${res.status}`);
   const data = await res.json();
   // 个人版 {lyric, yrc, tlyric}，公用版 {lrc, yrc, tlrc}
-  return { lrc: data.lyric ?? data.lrc ?? '', yrc: data.yrc || '', tlrc: data.tlyric ?? data.tlrc ?? '' };
+  return { lrc: data.lyric ?? data.lrc ?? '', yrc: data.yrc || '', tlrc: data.tlyric ?? data.tlrc ?? '', partial: Boolean(data.partial) };
 }
 // 按歌 id 记住（连同还在路上的请求）：换歌又切回来、口播插进来又回到这首、进出沉浸都不再打网易云；失败的不记
 const LYRIC_CACHE_MAX = 40;
@@ -434,7 +434,9 @@ export function cachedLyric(request = requestLyric, cache = new Map()) {
     if (cache.has(key)) { const hit = cache.get(key); cache.delete(key); cache.set(key, hit); return hit; }
     const job = Promise.resolve().then(() => request(key));
     cache.set(key, job);
-    job.catch(() => { if (cache.get(key) === job) cache.delete(key); });
+    // 失败的、服务端说只拿到一半（逐字接口没答上来，退回了普通歌词）的不记，下次再问
+    const drop = () => { if (cache.get(key) === job) cache.delete(key); };
+    job.then((data) => { if (data?.partial) drop(); }, drop);
     while (cache.size > LYRIC_CACHE_MAX) cache.delete(cache.keys().next().value);
     return job;
   };
@@ -482,7 +484,7 @@ export function createCinema({ document: doc = globalThis.document, fetchLyric =
   // chosen：自己选的样式（记在本机）；style：现在实际用的（氛围可以临时换默认预设，自己这次点过样式就听自己的）
   let chosen = readStyle(win, STYLES.includes(defaultStyle) ? defaultStyle : DEFAULT_STYLE);
   let style = chosen, pickedThisVisit = false;
-  let moodManual = 'auto', mood = 'bright', sleepOn = false, moodScene = {};
+  let moodManual = 'auto', mood = 'bright', sleepOn = false, nightHold = false, moodScene = {};
   const motion = () => PRESETS[style]?.motion || 'float';
   let song = null, timeline = { mode: 'none', lines: [] }, pace = 'mid', seed = 1;
   let token = 0, texturesMade = false;
@@ -555,7 +557,7 @@ export function createCinema({ document: doc = globalThis.document, fetchLyric =
   function refreshMood() {
     const minutes = new Date().getHours() * 60 + new Date().getMinutes();
     const narrow = (win?.innerWidth || 1280) < NARROW_WIDTH && !doc.fullscreenElement;
-    mood = resolveMood({ manual: moodManual, sleepOn, narrow, immersive: doc.body.classList.contains('fullscreen'), minutes });
+    mood = resolveMood({ manual: moodManual, sleepOn: sleepOn || nightHold, narrow, immersive: doc.body.classList.contains('fullscreen'), minutes });
     const { preset, ...rest } = MOOD_SCENES[mood] || {};
     moodScene = rest;
     root.dataset.mood = mood;
@@ -898,6 +900,10 @@ export function createCinema({ document: doc = globalThis.document, fetchLyric =
   }
   let veil = null;
   function goodnight(ms = 8000) {
+    // 到点停播：氛围停在睡前，直到下一次碰页面（不然样式、亮度会在淡出的那一刻弹回去）
+    nightHold = true;
+    const release = () => { for (const type of ['pointerdown', 'keydown']) doc.removeEventListener(type, release, true); nightHold = false; refreshMood(); };
+    for (const type of ['pointerdown', 'keydown']) doc.addEventListener(type, release, true);
     if (!doc.body.classList.contains('fullscreen')) return;
     veil?.remove();
     veil = doc.createElement('div');
