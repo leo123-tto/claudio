@@ -35,3 +35,34 @@ test('发现池不收翻唱、男女声版、DJ 版、Live：大脑会照抄池�
   });
   assert.deepEqual(songs.map((song) => song.title), ['专辑好歌', '好歌']);
 });
+
+test('「歌名-原唱」式翻唱认得出；歌手本人、带空格的副标题不误伤', async () => {
+  const { isCoverTitle } = await import('../server/ncm.js');
+  assert.equal(isCoverTitle('怎么了-周兴哲', 'Jason维维'), true);
+  assert.equal(isCoverTitle('十年－陈奕迅', '某翻唱'), true);
+  assert.equal(isCoverTitle('后来 (原唱：刘若英)', '某翻唱'), true);
+  assert.equal(isCoverTitle('怎么了-周兴哲', '周兴哲'), false);
+  assert.equal(isCoverTitle('Meant To Be - 命中注定', 'Arc North'), false);
+  assert.equal(isCoverTitle('夜空中最亮的星', '逃跑计划'), false);
+  assert.equal(isCoverTitle('Love Story', 'Taylor Swift'), false);
+});
+
+test('口水歌 / 同人改编 / 群像合唱不进池：主力位只留正经原唱', async () => {
+  const { isJunkSong } = await import('../server/discovery.js');
+  const junk = [
+    { title: '怎么了-周兴哲', artist: 'Jason维维' },
+    { title: '过情关《甄嬛传》原创后妃群像', artist: '甲 / 乙 / 丙 / 丁 / 戊' },
+    { title: '这一秒只想在爱里沉溺（治愈《恋愛の資格》日语念白-溯 (Reverse).feat', artist: '某人' },
+    { title: '薛桐角色曲--笼中狮-独白版 定稿', artist: '某工作室' },
+    { title: '晴天 (DJ版)', artist: '某DJ' },
+    { title: '起风了 抖音热门', artist: '某人' },
+    { title: '某歌 0.8x', artist: '某人' },
+    { title: '五人合唱', artist: 'A / B / C / D / E' },
+  ];
+  for (const song of junk) assert.equal(isJunkSong(song), true, song.title);
+  for (const song of [{ title: '贪图', artist: '蔡健雅' }, { title: '光年之外', artist: 'G.E.M.邓紫棋' }, { title: '이 별로부터', artist: 'IU' }, { title: 'Something Just Like This', artist: 'The Chainsmokers / Coldplay' }]) {
+    assert.equal(isJunkSong(song), false, song.title);
+  }
+  const songs = collectPoolSongs({ similar: [...junk, { title: '贪图', artist: '蔡健雅' }] });
+  assert.deepEqual(songs.map((s) => s.title), ['贪图']);
+});

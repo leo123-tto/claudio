@@ -341,6 +341,15 @@ export async function playlistTracks(id, { limit = 10000, ...options } = {}) {
 
 // 翻唱 / 男女声版 / 抖音版这类「不是原唱那一版」：没点名就一律不要（Live、伴奏之类只是往后排）
 export const COVER_RE = /翻自|翻唱|\bcover\b|男版|女版|男声版|女声版|抖音|加速/i;
+// 「歌名-原唱」式翻唱（2026-12-04 加）：中文歌名紧跟连字符和一个 2–5 字的中文名字，比如「怎么了-周兴哲」，
+// 而这个名字不是本首的歌手。歌名里有空格的（「Meant To Be - 命中注定」这种副标题）不算。
+const NAMED_ORIGINAL_RE = /^([^\s\-－—–]*[\u4e00-\u9fff][^\s\-－—–]*)\s?[-－—–]\s?([\u4e00-\u9fff·]{2,5})$/;
+export function isCoverTitle(title = '', artist = '') {
+  const text = String(title || '').trim();
+  if (COVER_RE.test(text) || /[(（【\[]\s*(原唱|原曲)/.test(text)) return true;
+  const match = text.match(NAMED_ORIGINAL_RE);
+  return Boolean(match && !String(artist || '').includes(match[2]));
+}
 export const VERSION_RE = /\blive\b|现场|伴奏|instrumental|off ?vocal|karaoke|\bdj\b|remix|翻自|原唱|\bcover\b|片段|铃声|加速|降调|升调|\d\.\d+x|抖音|钢琴版|女声版|男声版|[(（【\[][^)）】\]]*版[)）】\]]/i;
 
 function baseTitle(value) {

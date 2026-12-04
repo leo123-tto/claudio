@@ -66,7 +66,7 @@ ${combos.map((combo, i) => `${i + 1}. ${combo.join(' + ')}`).join('\n')}
 export function topCombos(profile, { overrides = {}, count = 3 } = {}) {
   const best = (dim) => [...profile.tags.keys()].filter((tag) => splitTag(tag).dim === dim)
     .map((tag) => ({ tag, score: tagScore(profile, tag, { overrides }) }))
-    .filter((item) => item.score !== null && item.score > 10)
+    .filter((item) => item.score !== null && item.score > 5)
     .sort((a, b) => b.score - a.score).map((item) => splitTag(item.tag).word);
   const lang = best('lang'); const mood = best('mood'); const vocal = best('vocal'); const genre = best('genre'); const era = best('era');
   const combos = [];

@@ -24,6 +24,9 @@ export const EXPLICIT_FLOOR = 0.25;
 // 维度配权：语种 ×0.6、年代 ×0.7，其余 ×1.0（防「华语」一枝独秀）
 export const DIM_WEIGHT = Object.freeze({ lang: 0.6, era: 0.7, genre: 1, mood: 1, energy: 1, vocal: 1 });
 export const OVERRIDE_BIAS = 45;
+// 语种、年代是大类：一次喜欢 / 不喜欢只记一半（2026-12-04 老板定：华语不该因为一次不喜欢掉 20 分），情绪、曲风、人声编曲照旧
+export const BROAD_DIMS = Object.freeze(new Set(['lang', 'era']));
+export const BROAD_EXPLICIT_RATE = 0.5;
 const OVERRIDE_STATES = new Set(['more', 'less', 'block']);
 const SAME_PLAY_MS = 10 * 60_000;
 
@@ -124,10 +127,11 @@ export function deriveTagProfile(events = [], { favorites = [], tagsOf = () => [
     for (const name of artistsOf(event.song)) bump(artists, name, w.artist * factor, scene);
     for (const tag of tagsOf(event.song)) {
       const item = tagItem(tags, tag);
-      addTagSignal(item, action, w.tag, factor);
+      const value = w.decay === 'explicit' && BROAD_DIMS.has(splitTag(tag).dim) ? w.tag * BROAD_EXPLICIT_RATE : w.tag;
+      addTagSignal(item, action, value, factor);
       if (scene) {
         item.scenes[scene] = item.scenes[scene] || { raw: 0, n: 0, num: 0, den: 0, exp: 0 };
-        addTagSignal(item.scenes[scene], action, w.tag, factor);
+        addTagSignal(item.scenes[scene], action, value, factor);
       }
     }
   }

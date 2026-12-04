@@ -219,3 +219,12 @@ test('主动刷新恢复后取消尚未执行的重试', async (t) => {
   assert.equal(r.timers.pending.size, 0);
   assert.equal(r.timers.scheduled.length, 1);
 });
+
+test('相似延伸只留每颗种子最像的前 20 首（相似接口后面的多是沾边的热门歌）', async (t) => {
+  const r = await setup(t, { favorites: ['种子'] });
+  r.client.similarSongs = async () => Array.from({ length: 50 }, (_, i) => ({ title: `相似${i}`, artist: `歌手${i}` }));
+  await r.ensureDiscoveryPool(r.options);
+  const seeded = r.read().songs.filter((song) => song.source === 'seeded').map((song) => song.title);
+  assert.equal(seeded.length, 20);
+  assert.ok(seeded.includes('相似0') && !seeded.includes('相似20'));
+});

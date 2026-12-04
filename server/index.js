@@ -436,7 +436,7 @@ export async function finalizeEpisode(result, {
   // 听众这句话里点名要翻唱 / Live / 「xx版」才放这类版本；候选池抄来的「翻自」不算点名
   const allowVersion = ncm.VERSION_RE.test(String(userInput || ''));
   const candidates = episodeCandidates(result, pool, recommendation.styleRequest).filter((song) => {
-    if (allowVersion || !ncm.COVER_RE.test(String(song.title || ''))) return true;
+    if (allowVersion || !ncm.isCoverTitle(song.title, song.artist)) return true;
     drop(song, 'cover');
     return false;
   });

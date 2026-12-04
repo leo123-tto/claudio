@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { config } from './config.js';
 import * as ncm from './ncm.js';
-import { VERSION_RE } from './ncm.js';
+import { VERSION_RE, isCoverTitle } from './ncm.js';
 import { DISCOVERY_LANES, parseFavoriteSongs } from './recommendation.js';
 import { readEvents } from './events.js';
 import { actionOf, artistsOf, deriveTagProfile, soft } from './tag-profile.js';
@@ -17,6 +17,8 @@ const MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const CACHE_VERSION = 3;
 const DEEP_ARTISTS = 2;
 const DEEP_KEEP = 4;
+// 相似接口按相似度排；只留每颗种子最像的前 20 首，后面的多是沾边的热门口水歌
+const SIMILAR_KEEP = 20;
 const RETRY_MIN_MS = 30 * 1000;
 const RETRY_MAX_MS = 10 * 60 * 1000;
 // 旧版本池子里的榜单歌（热歌榜、各语种榜），读出时一律丢掉
@@ -48,6 +50,18 @@ function readCache() {
 
 const isChart = (song) => CHART_SOURCES.has(song?.source);
 
+// 口水歌 / 翻唱 / 同人改编（2026-12-04 老板定：别让它们挤进主力位）：翻唱和「歌名-原唱」、Live / DJ / 抖音 / 各种「xx版」、
+// 角色曲 / 念白 / 群像 / 同人这类改编、五位以上歌手的群像合唱、超长的描述式歌名、带《》且写着原创 / 同人 / 改编的
+const JUNK_TITLE_RE = /角色曲|念白|群像|同人|定稿|demo|试听|广播剧|手书|剧情版|bgm|0\.\d+x|慢速|变速|治愈版|伤感版|热门|完整版/i;
+export function isJunkSong(song = {}) {
+  const title = String(song.title || '').trim();
+  if (!title) return true;
+  if (isCoverTitle(title, song.artist) || VERSION_RE.test(`${title} ${song.album || ''}`) || JUNK_TITLE_RE.test(title)) return true;
+  if (/《[^》]+》/.test(title) && /原创|同人|改编|填词|翻|群像|角色/.test(title)) return true;
+  if (artistsOf(song).length > 4) return true;
+  return [...title].length > 28;
+}
+
 export function collectPoolSongs({ deepCuts = [], guided = [], similar = [], favorites = [], existing = [], heard = [] } = {}) {
   const skip = new Set([...favorites, ...heard].map(songKey));
   const unique = new Map();
@@ -57,8 +71,8 @@ export function collectPoolSongs({ deepCuts = [], guided = [], similar = [], fav
     const key = songKey({ title, artist });
     if (!key || key === '|' || skip.has(key) || unique.has(key)) return;
     if (CHART_SOURCES.has(source)) return;
-    // 翻唱、Live、DJ 版、「xx版」不进池：大脑会照抄池里的歌名（带「翻自」），放出来是网友翻唱
-    if (VERSION_RE.test(`${title} ${song?.album || ''}`)) return;
+    // 翻唱、Live、DJ 版、「xx版」、同人改编不进池：大脑会照抄池里的歌名（带「翻自」），放出来是网友翻唱
+    if (isJunkSong({ title, artist, album: song?.album })) return;
     unique.set(key, { title, artist, source: source || 'seeded', ...(song?.seed ? { seed: song.seed } : {}) });
   };
   for (const song of deepCuts) add(song, 'deep-cut');
@@ -71,7 +85,7 @@ export function collectPoolSongs({ deepCuts = [], guided = [], similar = [], fav
 export function getDiscoveryPool(limit = 40) {
   // 旧池子里已经混进去的翻唱和榜单歌也滤掉（池子一天才刷一次）
   return readCache().songs
-    .filter((song) => !isChart(song) && !VERSION_RE.test(`${song.title} ${song.album || ''}`))
+    .filter((song) => !isChart(song) && !isJunkSong(song))
     .map(({ lane, ...song }) => (DISCOVERY_LANES.includes(lane) ? { ...song, lane } : song))
     .slice(0, limit);
 }
@@ -130,7 +144,7 @@ async function loadDeepCuts(taste, client, onSuccess, rng = Math.random) {
       if (!id) return [];
       const songs = await client.artistSongs(id, { limit: 100 });
       onSuccess();
-      return pickRandom(songs.filter((song) => !heard.has(songKey(song)) && !VERSION_RE.test(`${song.title} ${song.album || ''}`)), DEEP_KEEP, rng);
+      return pickRandom(songs.filter((song) => !heard.has(songKey(song)) && !isJunkSong(song)), DEEP_KEEP, rng);
     } catch (error) {
       console.warn(`[discovery] 深挖失败 ${name}:`, error.message);
       return [];
@@ -173,7 +187,7 @@ async function refresh(options) {
       if (!hit?.id) return [];
       const songs = await client.similarSongs(hit.id);
       onSuccess();
-      return songs.map((song) => ({ ...song, seed: `${seed.title} — ${seed.artist}` }));
+      return songs.slice(0, SIMILAR_KEEP).map((song) => ({ ...song, seed: `${seed.title} — ${seed.artist}` }));
     } catch (error) {
       console.warn(`[discovery] 种子失败 ${seed.title}:`, error.message);
       return [];

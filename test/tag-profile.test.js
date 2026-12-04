@@ -223,3 +223,15 @@ test('包 3 读写口：GET /api/taste/tags 给六维标签和打标进度；POS
   assert.equal((await post({ tag: 'mood:乱写', state: 'more' })).status, 400);
   assert.equal(changed, 1);
 });
+
+test('语种、年代这类大类：一次喜欢 / 不喜欢只记一半；情绪、曲风、人声编曲照旧', () => {
+  const disliked = deriveTagProfile([{ type: 'dislike', song: song('电音', '乙'), at: ago(0) }], { tagsOf, now: NOW });
+  assert.ok(Math.abs(tagScore(disliked, 'lang:英语') - soft(-11)) < 1e-9);
+  assert.ok(Math.abs(tagScore(disliked, 'mood:燃/推进感') - soft(-22)) < 1e-9);
+  const liked = deriveTagProfile([{ type: 'favorite', song: song('钢琴', '甲'), at: ago(0) }], { tagsOf, now: NOW });
+  assert.ok(Math.abs(tagScore(liked, 'lang:华语') - soft(10)) < 1e-9);
+  assert.ok(Math.abs(tagScore(liked, 'vocal:钢琴主导') - soft(20)) < 1e-9);
+  // 听完 / 秒切这类口碑不受影响
+  const heard = deriveTagProfile([{ type: 'play_completed', listenRatio: 1, song: song('钢琴', '甲'), at: ago(0) }], { tagsOf, now: NOW });
+  assert.equal(tagScore(heard, 'lang:华语'), tagScore(heard, 'vocal:钢琴主导'));
+});
