@@ -35,6 +35,7 @@ import {
   normalizeResult,
   callLlmRaw,
 } from './llm/index.js';
+import { gatewayReady } from './llm/gateway.js';
 import { AUDIO_QUALITIES, audioQuality, getSettings, updateSettings, toPublicSettings } from './settings.js';
 import { credentialStatus, getSecret, updateSecrets } from './secrets.js';
 import * as ncm from './ncm.js';
@@ -397,6 +398,7 @@ function providerAvailability() {
     local: Boolean(getSecret('localLlmApiKey')),
     claude: commandAvailable(config.claude.bin),
     deepseek: Boolean(getSecret('deepseekApiKey')),
+    gateway: gatewayReady(),
   };
 }
 

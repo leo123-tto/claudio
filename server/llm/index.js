@@ -5,6 +5,7 @@ import {
   callDeepSeekStream,
 } from '../claude.js';
 import { getSettings } from '../settings.js';
+import { callGatewayRaw, callGatewayStream } from './gateway.js';
 import { callLocalRaw, callLocalStream } from './local.js';
 import { extractJson, normalizeResult } from './normalize.js';
 
@@ -20,6 +21,7 @@ export async function callLlmRaw(prompt, { signal, timeout, ...options } = {}) {
   if (provider === 'local') return callLocalRaw(prompt, { ...options, model, signal, timeout });
   if (provider === 'claude') return callClaudeRaw(prompt, { ...options, model, signal, timeout });
   if (provider === 'deepseek') return callDeepSeekRaw(prompt, { ...options, model, signal, timeout });
+  if (provider === 'gateway') return callGatewayRaw(prompt, { ...options, model, signal, timeout });
   throw new Error(`未知模型供应商：${provider}`);
 }
 
@@ -29,6 +31,7 @@ export async function callLlmStream(prompt, { onText, signal, timeout, ...option
   if (provider === 'local') return callLocalStream(prompt, { ...options, model, onText, signal, timeout });
   if (provider === 'claude') return callClaudeStream(prompt, { ...options, model, onText, signal, timeout });
   if (provider === 'deepseek') return callDeepSeekStream(prompt, { ...options, model, onText, signal, timeout });
+  if (provider === 'gateway') return callGatewayStream(prompt, { ...options, model, onText, signal, timeout });
   throw new Error(`未知模型供应商：${provider}`);
 }
 

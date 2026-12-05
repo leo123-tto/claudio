@@ -80,6 +80,12 @@ export const config = {
       baseUrl: env.LOCAL_LLM_BASE_URL ?? 'http://127.0.0.1:8001/v1', // 本机 / 局域网的 OpenAI 兼容服务；真实地址写 .env
       model: env.LOCAL_LLM_MODEL ?? 'DeepSeek-V4.1-Flash-1017',
     },
+    // 自配的 OpenAI 兼容网关（只个人版用）：地址 / 模型名可在设置页填；key 只从文件读，路径写 .env，不进仓库
+    gateway: {
+      baseUrl: env.GATEWAY_LLM_BASE_URL ?? '',
+      model: env.GATEWAY_LLM_MODEL ?? '',
+      keyFile: env.GATEWAY_LLM_KEY_FILE ?? '',
+    },
   },
 
   claude: {

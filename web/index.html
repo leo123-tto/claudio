@@ -213,6 +213,7 @@
               <button type="button" role="radio" data-value="local" aria-checked="true">本地盒子</button>
               <button type="button" role="radio" data-value="claude" aria-checked="false">Claude</button>
               <button type="button" role="radio" data-value="deepseek" aria-checked="false">DeepSeek</button>
+              <button type="button" role="radio" data-value="gateway" aria-checked="false">网关</button>
             </div>
             <div class="pane" data-for="providerSeg" data-pane="local">
               <label class="field"><span>服务地址</span><input id="localBaseUrl" type="text" autocomplete="off" spellcheck="false" /></label>
@@ -226,6 +227,10 @@
               <label class="field"><span>模型</span><select id="deepseekModelSelect"></select></label>
               <label class="field"><span>API Key</span><input id="deepseekApiKey" type="password" autocomplete="off" spellcheck="false" /></label>
               <p class="risk">你说的话和口播稿会发送到 DeepSeek 云端。</p>
+            </div>
+            <div class="pane hidden" data-for="providerSeg" data-pane="gateway">
+              <label class="field"><span>服务地址</span><input id="gatewayBaseUrl" type="text" autocomplete="off" spellcheck="false" /></label>
+              <label class="field"><span>模型名</span><input id="gatewayModel" type="text" autocomplete="off" spellcheck="false" /></label>
             </div>
             <p class="warn hidden" id="llmWarn"></p>
             <div class="test-row">
@@ -448,6 +453,6 @@
       </section>
     </div>
 
-    <script src="/boot.js?v=24" type="module"></script>
+    <script src="/boot.js?v=25" type="module"></script>
   </body>
 </html>

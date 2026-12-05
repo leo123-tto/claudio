@@ -14,10 +14,10 @@ import {
   toPublicSettings,
 } from '../server/settings.js';
 
-test('默认用家里盒子，只保留本地 / Claude / DeepSeek 三家', () => {
-  assert.deepEqual(PROVIDERS, ['local', 'claude', 'deepseek']);
+test('默认用家里盒子，另有 Claude / DeepSeek / 自配网关', () => {
+  assert.deepEqual(PROVIDERS, ['local', 'claude', 'deepseek', 'gateway']);
   assert.equal(DEFAULT_SETTINGS.llm.provider, 'local');
-  assert.deepEqual(Object.keys(DEFAULT_SETTINGS.llm.models), ['local', 'claude', 'deepseek']);
+  assert.deepEqual(Object.keys(DEFAULT_SETTINGS.llm.models), ['local', 'claude', 'deepseek', 'gateway']);
   assert.deepEqual(DEFAULT_SETTINGS.recommendation.mix, {
     familiar: 10,
     adjacent: 65,
@@ -100,10 +100,10 @@ test('公开设置不包含任何密钥或环境变量值', () => {
 
   assert.equal(publicValue.llm.provider, 'local');
   assert.deepEqual(publicValue.playback, DEFAULT_SETTINGS.playback);
-  assert.deepEqual(publicValue.options.providers, ['local', 'claude', 'deepseek']);
+  assert.deepEqual(publicValue.options.providers, ['local', 'claude', 'deepseek', 'gateway']);
   assert.deepEqual(publicValue.options.audioQualities, ['standard', 'higher', 'exhigh', 'lossless', 'hires', 'jymaster']);
   assert.deepEqual(publicValue.tts, DEFAULT_SETTINGS.tts);
-  assert.deepEqual(publicValue.availability, { local: true, claude: false, deepseek: true });
+  assert.deepEqual(publicValue.availability, { local: true, claude: false, deepseek: true, gateway: false });
   assert.deepEqual(publicValue.credentials, {
     deepseek: true,
     fish: true,
@@ -152,6 +152,7 @@ test('旧 settings.json 里已下线的大脑迁到本地，其余字段保留',
     local: 'DeepSeek-V4.1-Flash-1017',
     claude: 'opus',
     deepseek: 'deepseek-flash',
+    gateway: DEFAULT_SETTINGS.llm.models.gateway,
   });
   assert.equal(reloaded.llm.ornith, undefined);
   assert.equal(reloaded.llm.reasoningEffort, undefined);

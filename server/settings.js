@@ -4,9 +4,9 @@ import { config } from './config.js';
 import { TALK_LEVELS } from './talk.js';
 import { LEVELS } from './quality-levels.js';
 
-// 大脑只留三家：家里盒子（本地）、Claude 订阅、DeepSeek 官方。
+// 大脑：家里盒子（本地）、Claude 订阅、DeepSeek 官方，外加一个自配的 OpenAI 兼容网关（gateway，只个人版）。
 // ChatGPT / Grok / Ornith / Agent2API 于 2026-10-31 下线；旧设置读进来时自动改到本地。
-export const PROVIDERS = ['local', 'claude', 'deepseek'];
+export const PROVIDERS = ['local', 'claude', 'deepseek', 'gateway'];
 const LEGACY_PROVIDERS = ['codex', 'grok', 'ornith', 'agent2api'];
 export const CLAUDE_MODELS = ['sonnet', 'opus'];
 export const DEEPSEEK_MODELS = ['deepseek-flash', 'deepseek-v4-pro'];
@@ -49,9 +49,13 @@ export const DEFAULT_SETTINGS = Object.freeze({
       deepseek: DEEPSEEK_MODELS.includes(config.llm.deepseek.model)
         ? config.llm.deepseek.model
         : 'deepseek-flash',
+      gateway: config.llm.gateway.model || '',
     }),
     local: Object.freeze({
       baseUrl: String(config.llm.local.baseUrl || DEFAULT_LOCAL_LLM_BASE).replace(/\/+$/, ''),
+    }),
+    gateway: Object.freeze({
+      baseUrl: String(config.llm.gateway.baseUrl || '').replace(/\/+$/, ''),
     }),
   }),
   tts: Object.freeze({
@@ -163,7 +167,7 @@ export function mergeSettings(current = DEFAULT_SETTINGS, rawPatch = {}) {
   }
 
   if (patch.llm !== undefined) {
-    assertKeys(patch.llm, ['provider', 'models', 'local'], '模型设置');
+    assertKeys(patch.llm, ['provider', 'models', 'local', 'gateway'], '模型设置');
     if (patch.llm.provider !== undefined) {
       if (!PROVIDERS.includes(patch.llm.provider)) throw new TypeError('不支持的模型供应商');
       next.llm.provider = patch.llm.provider;
@@ -174,10 +178,21 @@ export function mergeSettings(current = DEFAULT_SETTINGS, rawPatch = {}) {
         next.llm.local.baseUrl = assertHttpUrl(patch.llm.local.baseUrl, '本地模型服务地址');
       }
     }
+    if (patch.llm.gateway !== undefined) {
+      assertKeys(patch.llm.gateway, ['baseUrl'], '网关设置');
+      const url = patch.llm.gateway.baseUrl;
+      if (url !== undefined) {
+        next.llm.gateway = { ...(next.llm.gateway || {}), baseUrl: typeof url === 'string' && !url.trim() ? '' : assertHttpUrl(url, '网关服务地址') };
+      }
+    }
     if (patch.llm.models !== undefined) {
       assertKeys(patch.llm.models, PROVIDERS, '模型选择');
       if (patch.llm.models.local !== undefined) {
         next.llm.models.local = assertLocalModelName(patch.llm.models.local);
+      }
+      if (patch.llm.models.gateway !== undefined) {
+        const name = patch.llm.models.gateway;
+        next.llm.models.gateway = typeof name === 'string' && !name.trim() ? '' : assertLocalModelName(name, '网关模型名');
       }
       if (patch.llm.models.claude !== undefined) {
         if (!CLAUDE_MODELS.includes(patch.llm.models.claude)) throw new TypeError('不支持的 Claude 模型');

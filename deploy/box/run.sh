@@ -3,6 +3,9 @@
 set -eu
 BASE="${CLAUDIO_BASE:-$HOME/stacks/claudio}"
 NODE_DIR="${NODE_DIR:-$HOME/.nvm/versions/node/v22.23.2}"
+# 可选：GATEWAY_KEY_HOST=宿主机上网关 key 文件的路径 → 只读挂进容器 /run/secrets/gateway.key（data/.env 里 GATEWAY_LLM_KEY_FILE 指向它）
+KEYMOUNT=""
+[ -n "${GATEWAY_KEY_HOST:-}" ] && KEYMOUNT="-v $GATEWAY_KEY_HOST:/run/secrets/gateway.key:ro"
 docker build -t claudio-box:latest "$BASE/app/deploy/box"
 docker rm -f claudio 2>/dev/null || true
 docker run -d --name claudio \
@@ -16,4 +19,5 @@ docker run -d --name claudio \
   -v "$BASE/data:/data" \
   -v "$NODE_DIR:/opt/node:ro" \
   -v "$BASE/ssh:/home/claudio/.ssh:ro" \
+  $KEYMOUNT \
   claudio-box:latest

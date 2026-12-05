@@ -64,7 +64,7 @@ TTS 把稿子合成人声，网页播放器一边放歌一边念词，并能按�
 
 | 层 | 选型 | 说明 |
 |---|---|---|
-| 大脑 | 可插拔三家：本地 OpenAI 兼容服务（默认，DeepSeek V4.1 Flash）/ Claude 订阅（CLI）/ DeepSeek 官方 API | ChatGPT、Grok、Ornith、Agent2API 于 2026-10-31 下线，旧设置读进来自动迁到本地服务。不自动回退 |
+| 大脑 | 可插拔四家：本地 OpenAI 兼容服务（默认，DeepSeek V4.1 Flash）/ Claude 订阅（CLI）/ DeepSeek 官方 API / 自配 OpenAI 兼容网关（`gateway`：地址和模型名在设置里填，key 只从 `GATEWAY_LLM_KEY_FILE` 指的文件读；公用版不引用）。后台打标签和发现池提名仍固定走本地服务 | ChatGPT、Grok、Ornith、Agent2API 于 2026-10-31 下线，旧设置读进来自动迁到本地服务。不自动回退 |
 | 音乐 | NeteaseCloudMusicApi 4.32.0（本地实例，外部服务；**没有解灰**）；音源可用插件扩展（`server/sources.js`） | search / song_url / lyric / recommend。网易云拿不到（灰、无版权、只有试听、搜索限流）时问插件 |
 | TTS | 可插拔，默认 `pc5090`（自建 GPU 机上的 Fish Drama 3，经一层网关保持 Fish 原生 `/v1/tts`，音色 `claudio`），Fish 云端手动备用 | `server/tts/`：pc5090 / fish / say，失败不自动回退；语音服务不在时这期跳过口播只放歌。可经 ssh 隧道连到 WSL 上的服务（本机 `127.0.0.1:18081` → 远端），语音档没起来时经 ssh 叫 gpuctl 拉起（冷启动约 2 分钟）；主机名和地址都在 `.env`。网关支持 `stream_audio`（健康检查带这个字段）时整段一次要、边合成边念；不支持时退回首句先合成（`PC5090_STREAM=0` 也退回）。口播开头带时段语气提示、句内可带 Drama 3 演出标记（`server/tone.js`、`server/tts/tags.js`；只给 pc5090 念，Fish 云端和页面一律去掉），网页 0.9 倍播放。装在 GPU 机的 Windows 本机时不开隧道，直连 WSL，经 `wsl.exe` 调 gpuctl（`PC5090_GPUCTL=wsl`） |
 | 后端 | Node.js (ESM) + Express + ws | node ≥ 20 |
@@ -114,7 +114,7 @@ claudio/
 │  ├─ router.js              # 输入归一化（空=自动开一期 / 非空=交 claude 判断）
 │  ├─ context.js             # 多片拼 system prompt：按变化快慢排序、样本按小时固定，好命中模型服务的前缀缓存；点歌不给候选池（大脑会照抄）
 │  ├─ claude.js              # spawn claude -p；normalizeResult 解析 {say,play[],reason,memory}
-│  ├─ llm/                   # 按设置分发（local / claude / deepseek）；normalize.js 解析模型 JSON
+│  ├─ llm/                   # 按设置分发（local / claude / deepseek / gateway）；normalize.js 解析模型 JSON
 │  ├─ audio-route.js         # 设备菜单。已接上的音箱只送 Claudio；未接上的走控制中心
 │  ├─ exclusive-play.js      # 绑定某一路 CoreAudio，不改系统默认输出
 │  ├─ rooms.js               # 房间别名，以及「放到客厅」

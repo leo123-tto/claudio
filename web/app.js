@@ -29,7 +29,7 @@ const el = {};
   'fullscreenBtn', 'airplayBtn',
   'settingsBtn', 'settingsBackdrop', 'settingsClose', 'settingsResult', 'saveSettingsBtn',
   'providerSeg', 'ttsSeg', 'modeSeg', 'themeSeg', 'llmWarn',
-  'localBaseUrl', 'localModel', 'localLlmApiKey', 'claudeModelSelect', 'deepseekModelSelect', 'deepseekApiKey',
+  'localBaseUrl', 'localModel', 'gatewayBaseUrl', 'gatewayModel', 'localLlmApiKey', 'claudeModelSelect', 'deepseekModelSelect', 'deepseekApiKey',
   'testModelBtn', 'modelResult',
   'pc5090BaseUrl', 'pc5090Voice', 'fishApiKey', 'fishModelSelect', 'fishVoiceId', 'fishBalance', 'fishBalanceVal',
   'testTtsBtn', 'ttsResult', 'ttsPreview',
@@ -101,7 +101,7 @@ function reportVoiceSkip(reason, { soft = false } = {}) {
 }
 
 // ── 设置：大脑 / 语音 / 推荐 / 音质 / 曲库 / 记忆 ──
-const PROVIDER_NAMES = { local: '本地盒子', claude: 'Claude', deepseek: 'DeepSeek' };
+const PROVIDER_NAMES = { local: '本地盒子', claude: 'Claude', deepseek: 'DeepSeek', gateway: '网关' };
 const OPTION_LABELS = {
   sonnet: 'Sonnet', opus: 'Opus',
   'deepseek-flash': 'V4.1 Flash', 'deepseek-v4-pro': 'V4 Pro',
@@ -156,7 +156,8 @@ function syncSettingsPanes() {
   syncPanes(el.ttsSeg);
   const provider = segValue(el.providerSeg);
   el.llmWarn.classList.toggle('hidden', settingsPayload?.availability?.[provider] !== false);
-  el.llmWarn.textContent = provider === 'claude' ? '没找到 claude 命令' : '还没填 API Key';
+  el.llmWarn.textContent = provider === 'claude' ? '没找到 claude 命令'
+    : provider === 'gateway' ? '网关没配好（地址、模型名或 key 文件）' : '还没填 API Key';
 }
 function paintCredentials() {
   const { credentials } = settingsPayload;
@@ -174,6 +175,8 @@ function paintSettings() {
   segSelect(el.providerSeg, llm.provider);
   el.localBaseUrl.value = llm.local.baseUrl;
   el.localModel.value = llm.models.local;
+  el.gatewayBaseUrl.value = llm.gateway?.baseUrl || '';
+  el.gatewayModel.value = llm.models.gateway || '';
   fillSelect(el.claudeModelSelect, options.claudeModels, llm.models.claude);
   fillSelect(el.deepseekModelSelect, options.deepseekModels, llm.models.deepseek);
   segSelect(el.ttsSeg, tts.provider);
@@ -238,8 +241,10 @@ async function saveSettings({ quiet = false } = {}) {
           local: el.localModel.value,
           claude: el.claudeModelSelect.value,
           deepseek: el.deepseekModelSelect.value,
+          gateway: el.gatewayModel.value,
         },
         local: { baseUrl: el.localBaseUrl.value },
+        gateway: { baseUrl: el.gatewayBaseUrl.value },
       },
       tts: {
         provider: segValue(el.ttsSeg),
