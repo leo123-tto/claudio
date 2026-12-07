@@ -23,7 +23,7 @@ import { parseLrc, isCreditLine } from './lyrics.js';
 // 场景参数（每个预设都可以带，setScene 还能临时盖掉）：light 整体亮度 0–1、tempo 动画快慢（<1 更慢）、tint 封面染色强度 0–1。
 export const SCENE_DEFAULTS = { light: 1, tempo: 1, tint: 1 };
 export const PRESETS = {
-  cinema: { name: '影院', motion: 'drift', bg: 'fog', bars: true, grain: true, doodle: true },
+  cinema: { name: '影院', motion: 'drift', bg: 'fog', bars: true, grain: true, doodle: false },
   float: { name: '悬浮', motion: 'float', bg: 'glass', bars: false, grain: false, doodle: false },
   dots: { name: '点阵', motion: 'float', bg: 'dots', bars: false, grain: false, doodle: false },
   column: { name: '竖排', motion: 'column', bg: 'fog', bars: true, grain: true, doodle: false },
@@ -201,24 +201,24 @@ function textEm(text) {
   return em;
 }
 
-// 每个词的字号倍数：虚词小、拖得长的词大，一行里最重的词至少 1.3
+// 每个词的字号倍数：虚词轻盈、拖得长的重词沉稳突出，拉开克制而高级的电影排版层次
 function weights(line, rand, motion) {
   const timed = line.words.some((w, i) => i && w.t !== line.words[0].t);
   const ws = line.words.map((w) => {
     const n = Math.max(1, charCount(w.text));
     let score;
     if (isParticle(w)) score = 0;
-    else if (timed) score = Math.min(1, Math.max(0, (w.d / n - 0.14) / 0.4)) * 0.8 + (n >= 2 ? 0.2 : 0);
-    else score = n === 2 ? 0.6 : n === 1 ? 0.45 : 0.4;
+    else if (timed) score = Math.min(1, Math.max(0, (w.d / n - 0.14) / 0.42)) * 0.78 + (n >= 2 ? 0.22 : 0);
+    else score = n === 2 ? 0.62 : n === 1 ? 0.45 : 0.42;
     return score;
   });
   const top = ws.indexOf(Math.max(...ws));
-  const [lo, span] = motion === 'float' ? [0.6, 0.75] : motion === 'column' ? [0.55, 0.65] : [0.5, 1.15];
+  const [lo, span] = motion === 'float' ? [0.76, 0.36] : motion === 'column' ? [0.68, 0.46] : [0.66, 0.68];
   return ws.map((score, i) => {
-    let size = lo + score * span + rand() * 0.12;
-    if (isParticle(line.words[i])) size = lo * 0.82;
-    if (i === top && !isParticle(line.words[i])) size = Math.max(size, lo + span * 0.85);
-    if (LATIN.test(line.words[i].text)) size *= 0.82;
+    let size = lo + score * span + rand() * 0.08;
+    if (isParticle(line.words[i])) size = lo * 0.84;
+    if (i === top && !isParticle(line.words[i])) size = Math.max(size, lo + span * 0.86);
+    if (LATIN.test(line.words[i].text)) size *= 0.84;
     return size;
   });
 }
@@ -227,40 +227,35 @@ export function layoutLine(line, { motion = 'drift', seed = 1, base = 64, maxW =
   const rand = rng(seed);
   const sizes = weights(line, rand, motion);
   const top = sizes.indexOf(Math.max(...sizes));
-  // 运镜里短句偶尔竖排（约两成），不每句乱切
+  // 运镜里极短诗意句偶尔竖排，不频繁乱切
   const vertical = motion === 'column'
-    || (motion === 'drift' && charCount(line.text) <= 8 && !LATIN.test(line.text) && rand() < 0.22);
+    || (motion === 'drift' && charCount(line.text) <= 6 && !LATIN.test(line.text) && rand() < 0.15);
   const tokens = [];
-  const gap = base * 0.18;
-  const limit = vertical ? maxH * 0.86 : maxW * (motion === 'float' ? 0.84 : 0.72);
+  const gap = base * (motion === 'float' ? 0.12 : 0.16);
+  const limit = vertical ? maxH * 0.84 : maxW * (motion === 'float' ? 0.9 : 0.78);
   let main = 0, cross = 0, rowSize = 0, prev = null;
   line.words.forEach((w, i) => {
     const px = sizes[i] * base;
     const em = textEm(w.text);
     // 竖排一字一行，横排一词一块
-    const along = vertical ? px * charCount(w.text) * 1.04 : px * em;
-    const across = vertical ? px * (LATIN.test(w.text) ? em : 1) : px * 1.18;
+    const along = vertical ? px * charCount(w.text) * 1.06 : px * em;
+    const across = vertical ? px * (LATIN.test(w.text) ? em : 1) : px * 1.24;
     let a, c;
-    if (prev && isParticle(w) && motion === 'drift' && rand() < 0.55) {
-      // 小字贴在上一个大字的肩上（Muci 那种错落）
-      a = prev.a + prev.along / 2 + gap * 0.4 + along / 2;
-      c = prev.c + (rand() < 0.5 ? -1 : 1) * (prev.across / 2 - across / 2);
-      main = a + along / 2;
-    } else {
-      if (main > 0 && main + gap + along > limit) {
-        cross += (rowSize || across) * (vertical ? 1.15 : 1.02);
-        main = motion === 'float' ? 0 : rand() * base * 0.8;
-        rowSize = 0;
-      }
-      a = main + (main ? gap : 0) + along / 2;
-      c = cross + (motion === 'float' ? 0 : (rand() - 0.5) * base * 0.16);
-      main = a + along / 2;
+    if (main > 0 && main + gap + along > limit) {
+      cross += (rowSize || across) * (vertical ? 1.18 : 1.12);
+      main = motion === 'float' ? 0 : rand() * base * 0.45;
+      rowSize = 0;
     }
+    a = main + (main ? gap : 0) + along / 2;
+    // 保持光学基线工整：漂移模式仅做极克制的诗意错落，不把虚词甩成杂乱上标
+    c = cross + (motion === 'float' ? 0 : (isParticle(w) ? base * 0.06 : (rand() - 0.5) * base * 0.08));
+    main = a + along / 2;
     rowSize = Math.max(rowSize, across);
     const tok = {
       text: w.text, t: w.t, d: w.d, phrase: w.phrase || 0, size: Math.round(px), a, c, along, across,
-      rot: motion === 'float' ? 0 : (rand() - 0.5) * 3, // 大屏上转多了晕：单字 ±1.5°
-      key: i === top, accent: i === top && rand() < 0.5, // 每句最多一个暖色重词
+      // 焦平面零旋转，彻底避免 Windows DirectWrite/Skia 高分屏旋转插值发虚
+      rot: 0,
+      key: i === top, accent: i === top && rand() < 0.55, // 每句最多一个暖金重词
       vertical,
     };
     tokens.push(tok);
@@ -287,13 +282,12 @@ export function layoutLine(line, { motion = 'drift', seed = 1, base = 64, maxW =
   for (const tok of tokens) { tok.x = Math.round(tok.x - cx); tok.y = Math.round(tok.y - cy); }
   const w = box.x1 - box.x0, h = box.y1 - box.y0;
   // 一句太长放不下画面（多半是按行的长歌词）：整体缩小重排
-  const over = Math.max(w / (maxW * 0.9), h / (maxH * 0.8));
-  if (over > 1 && base > 20) return layoutLine(line, { motion, seed, base: Math.max(20, base / over * 0.97), maxW, maxH });
-  const tilt = motion === 'drift' && rand() < 0.15 ? (rand() - 0.5) * 5 : 0; // 整句最多 ±2.5°
-  return { tokens, w, h, vertical, tilt };
+  const over = Math.max(w / (maxW * 0.88), h / (maxH * 0.78));
+  if (over > 1 && base > 20) return layoutLine(line, { motion, seed, base: Math.max(20, base / over * 0.96), maxW, maxH });
+  return { tokens, w, h, vertical, tilt: 0 };
 }
 
-// 每行在「世界」里的落点：运镜每句换个方向甩过去；竖排一列列往左排；浮现原地不动
+// 每行在「世界」里的落点：运镜沿自然递进的电影轨迹推进（前句稳定退向后上方景深、下句从前下方入画，绝不来回撞在同一处）；竖排一列列往左排；浮现原地不动
 export function lineAnchor(i, { motion, seed, vw, vh, widths = [], pace = 'mid' }) {
   if (motion === 'float') return { x: 0, y: 0 };
   if (motion === 'column') {
@@ -302,13 +296,14 @@ export function lineAnchor(i, { motion, seed, vw, vh, widths = [], pace = 'mid' 
     return { x, y: 0 };
   }
   let x = 0, y = 0;
+  const scale = pace === 'fast' ? 0.66 : pace === 'slow' ? 1 : 0.84;
   for (let k = 1; k <= i; k += 1) {
     const r = rng(seed + k * 7919);
-    const ang = (k % 2 ? 0 : Math.PI) + (r() - 0.5) * 1.6;
-    // 快歌镜头挪得少（字换得快，大屏上大幅甩镜头会晕），慢歌挪得开
-    const dist = (0.55 + r() * 0.35) * (pace === 'fast' ? 0.55 : pace === 'slow' ? 1 : 0.8);
-    x += Math.cos(ang) * vw * dist;
-    y += Math.sin(ang) * vh * dist * 0.9;
+    // 持续向前推进的电影走位（横向在 +34% 左右与轻摆间递进，纵向缓步下行），确保 past-2 / past-1 / current / next-1 各自独立成层、绝不叠压
+    const dx = (0.28 + r() * 0.12) * (k % 2 ? 1 : 0.72) * vw * scale;
+    const dy = (0.24 + r() * 0.12) * vh * scale;
+    x += dx;
+    y += dy;
   }
   return { x, y };
 }
@@ -353,15 +348,15 @@ function palette(img, doc) {
   } catch { return FALLBACK; }
 }
 
-// 一张 128² 的柔和噪声，做烟雾纹理（只生成一次）
+// 一张 256² 的细腻柔和薄雾纹理，避免低分辨率拉伸发糊（只生成一次）
 function smokeTexture(doc) {
-  const N = 128, c = doc.createElement('canvas');
+  const N = 256, c = doc.createElement('canvas');
   c.width = c.height = N;
   const g = c.getContext('2d');
   const img = g.createImageData(N, N);
   const r = rng(20261204);
   const grid = (s) => Array.from({ length: s * s }, r);
-  const octaves = [[4, 0.5], [8, 0.28], [16, 0.14], [32, 0.08]].map(([s, amp]) => ({ s, amp, v: grid(s) }));
+  const octaves = [[4, 0.52], [8, 0.28], [16, 0.13], [32, 0.07]].map(([s, amp]) => ({ s, amp, v: grid(s) }));
   const smooth = (t) => t * t * (3 - 2 * t);
   for (let y = 0; y < N; y += 1) for (let x = 0; x < N; x += 1) {
     let v = 0;
@@ -373,19 +368,20 @@ function smokeTexture(doc) {
       const bot = at(ix, iy + 1) + (at(ix + 1, iy + 1) - at(ix, iy + 1)) * tx;
       v += (top + (bot - top) * ty) * amp;
     }
-    const o = (y * N + x) * 4, k = Math.round(Math.max(0, Math.min(1, (v - 0.32) * 1.9)) * 255);
+    const o = (y * N + x) * 4, k = Math.round(Math.max(0, Math.min(1, (v - 0.34) * 1.75)) * 255);
     img.data[o] = img.data[o + 1] = img.data[o + 2] = k; img.data[o + 3] = 255;
   }
   g.putImageData(img, 0, 0);
   return c.toDataURL();
 }
 function grainTexture(doc) {
-  const N = 96, c = doc.createElement('canvas');
+  const N = 160, c = doc.createElement('canvas');
   c.width = c.height = N;
   const g = c.getContext('2d');
   const img = g.createImageData(N, N);
+  const r = rng(20261207);
   for (let i = 0; i < img.data.length; i += 4) {
-    const k = Math.random() * 255;
+    const k = Math.round(112 + (r() - 0.5) * 90);
     img.data[i] = img.data[i + 1] = img.data[i + 2] = k; img.data[i + 3] = 255;
   }
   g.putImageData(img, 0, 0);
@@ -460,8 +456,10 @@ export function createCinema({ document: doc = globalThis.document, fetchLyric =
   const root = doc.createElement('div');
   root.className = 'cine';
   root.setAttribute('aria-hidden', 'true');
-  root.innerHTML = '<canvas class="cine-fog" width="160" height="90"></canvas><div class="cine-smoke"></div>'
-    + '<div class="cine-cam"><div class="cine-world"></div></div><div class="cine-card"><b></b><span></span><i><b></b><b></b><b></b></i></div>'
+  root.innerHTML = '<canvas class="cine-fog" width="640" height="360"></canvas><div class="cine-smoke"></div>'
+    + '<div class="cine-cam"><div class="cine-world"></div></div>'
+    + '<div class="cine-fore" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>'
+    + '<div class="cine-card"><b></b><span></span><i><b></b><b></b><b></b></i></div>'
     + '<div class="cine-vignette"></div><div class="cine-grain"></div><div class="cine-bars"></div><div class="cine-night"></div>';
   const screenHost = host || doc.querySelector('.backdrop') || doc.body;
   const allButtons = [button, ...buttons].filter(Boolean);
@@ -480,6 +478,7 @@ export function createCinema({ document: doc = globalThis.document, fetchLyric =
   const fogCtx = fog.getContext?.('2d');
   const cam = root.querySelector('.cine-cam');
   const world = root.querySelector('.cine-world');
+  const fore = root.querySelector('.cine-fore');
   const card = root.querySelector('.cine-card');
   // chosen：自己选的样式（记在本机）；style：现在实际用的（氛围可以临时换默认预设，自己这次点过样式就听自己的）
   let chosen = readStyle(win, STYLES.includes(defaultStyle) ? defaultStyle : DEFAULT_STYLE);
@@ -493,12 +492,19 @@ export function createCinema({ document: doc = globalThis.document, fetchLyric =
   let colors = FALLBACK, tier = 'full', forcedLite = false, slow = 1, sleepSlow = 1, sleepDim = 1, scene = {};
   const params = () => ({ ...SCENE_DEFAULTS, ...PRESETS[style], ...moodScene, ...scene });
   // 亮度、快慢 = 预设 / 场景 × 睡眠定时（只有开了定时才会变）
+  function applyPaletteVars() {
+    const [c0, c1] = [colors[0] || FALLBACK[0], colors[1] || FALLBACK[1]];
+    root.style.setProperty('--cine-c0', `${c0[0]}, ${c0[1]}, ${c0[2]}`);
+    root.style.setProperty('--cine-c1', `${c1[0]}, ${c1[1]}, ${c1[2]}`);
+  }
   function applyMood() {
     const p = params();
     slow = sleepSlow / Math.max(0.2, p.tempo);
     const light = Math.max(0, Math.min(1, p.light)) * sleepDim;
+    const tint = Math.max(0, Math.min(1, p.tint)) * sleepDim;
     if (light < 1) root.style.setProperty('--light', light.toFixed(3)); else root.style.removeProperty('--light');
     if (slow !== 1) root.style.setProperty('--slow', slow.toFixed(2)); else root.style.removeProperty('--slow');
+    root.style.setProperty('--cine-tint', tint.toFixed(3));
   }
   function setScene(next = {}) { scene = { ...next }; applyMood(); }
   const reduced = win?.matchMedia?.('(prefers-reduced-motion: reduce)');
@@ -521,7 +527,7 @@ export function createCinema({ document: doc = globalThis.document, fetchLyric =
     const bars = PRESETS[style]?.bars && tier === 'full' && vw / vh > 1.5 ? Math.max(0, (vh - vw / 2.39) / 2) : 0;
     const h = vh - bars * 2;
     const m = motion();
-    const base = Math.max(28, Math.min(vw * (m === 'float' ? 0.07 : 0.085), h * (m === 'column' ? 0.13 : 0.19), 190));
+    const base = Math.max(26, Math.min(vw * (m === 'float' ? 0.064 : 0.068), h * (m === 'column' ? 0.13 : 0.165), m === 'float' ? 128 : 138));
     return { vw, vh: h, bars, base };
   }
   function applyStyle() {
@@ -586,11 +592,12 @@ export function createCinema({ document: doc = globalThis.document, fetchLyric =
 
   function setCover(url) {
     colors = FALLBACK;
+    applyPaletteVars();
     if (!url || !win?.Image) return;
     const img = new win.Image();
     img.crossOrigin = 'anonymous';
     const mine = token;
-    img.onload = () => { if (mine === token) colors = palette(img, doc); };
+    img.onload = () => { if (mine === token) { colors = palette(img, doc); applyPaletteVars(); drawFog(win?.performance?.now?.() ?? 0); } };
     img.src = url.includes('?') || !/^https?:/.test(url) ? url : `${url}?param=64y64`;
   }
 
@@ -605,10 +612,16 @@ export function createCinema({ document: doc = globalThis.document, fetchLyric =
     if (mine !== token) return;
     if (!data || (!data.yrc && !data.lrc)) data = { lrc: target.lyric || '', yrc: '', tlrc: '' };
     const next = buildTimeline(data);
-    // 等这首要用的字（思源宋体分片）到了再亮，免得先出系统宋体、中途换字形；最多等 1.5 秒
+    // 等这首要用的字（思源宋体 600/700 分片）到了再亮，免得先出系统字体、中途换字形；最多等 1.5 秒
     const sample = [...new Set(next.lines.map((l) => l.text).join(''))].join('');
     if (sample && doc.fonts?.load) {
-      await Promise.race([doc.fonts.load('700 64px "Noto Serif SC"', sample).catch(() => {}), new Promise((r) => setTimeout(r, 1500))]);
+      await Promise.race([
+        Promise.all([
+          doc.fonts.load('700 64px "Noto Serif SC"', sample).catch(() => {}),
+          doc.fonts.load('600 48px "Noto Serif SC"', sample).catch(() => {}),
+        ]),
+        new Promise((r) => setTimeout(r, 1500)),
+      ]);
       if (mine !== token) return;
     }
     timeline = next;
@@ -647,13 +660,32 @@ export function createCinema({ document: doc = globalThis.document, fetchLyric =
     world.replaceChildren();
     groups = new Map(); layouts = new Map(); anchors = new Map();
     current = -2; camX = camY = 0;
+    world.style.transform = 'translate3d(0px, 0px, 0)';
+    if (fore) fore.style.transform = '';
+  }
+  function syncFogSize() {
+    if (!fog || root.dataset.place === 'pane') return;
+    const vw = win?.innerWidth || 1280, vh = win?.innerHeight || 720;
+    const dpr = Math.min(win?.devicePixelRatio || 1, 1.5);
+    // 按真实宽高比和 DPR 自适应高分辨率画布，彻底告别 160×90 拉伸发糊与色块感
+    const maxW = tier === 'full' ? 960 : 384;
+    const minW = tier === 'full' ? 540 : 280;
+    const cw = Math.min(maxW, Math.max(minW, Math.round(vw * dpr * 0.45)));
+    const ch = Math.max(180, Math.round(cw * (vh / Math.max(vw, 1))));
+    if (fog.width !== cw || fog.height !== ch) { fog.width = cw; fog.height = ch; }
   }
   function relayout() {
     pickTier();
+    syncFogSize();
     const keep = current;
     resetScene();
     const vp = viewport();
-    if (keep >= -1 && vp) render(keep, lastT, true, vp);
+    if (keep >= -1 && vp) {
+      render(keep, lastT, true, vp);
+      const m = motion();
+      world.style.transform = `translate3d(${m === 'float' ? 0 : Math.round(-camX)}px, ${m === 'float' ? 0 : Math.round(-camY)}px, 0)`;
+    }
+    drawFog(win?.performance?.now?.() ?? 0);
   }
 
   function layoutOf(i, vp) {
@@ -676,7 +708,8 @@ export function createCinema({ document: doc = globalThis.document, fetchLyric =
     const at = anchorOf(i, vp);
     const g = doc.createElement('div');
     g.className = `cine-line${lay.vertical ? ' vertical' : ''}`;
-    g.style.transform = `translate3d(${Math.round(at.x)}px, ${Math.round(at.y)}px, 0) rotate(${lay.tilt.toFixed(2)}deg)`;
+    g.style.setProperty('--lx', `${Math.round(at.x)}px`);
+    g.style.setProperty('--ly', `${Math.round(at.y)}px`);
     const nodes = lay.tokens.map((tok) => {
       const s = doc.createElement('span');
       s.className = `tok${tok.key ? ' key' : ''}${tok.accent ? ' accent' : ''}`;
@@ -693,7 +726,7 @@ export function createCinema({ document: doc = globalThis.document, fetchLyric =
       const tr = doc.createElement('div');
       tr.className = 'cine-trans';
       tr.textContent = line.trans;
-      tr.style.setProperty('--y', `${Math.round(lay.h / 2 + vp.base * 0.5)}px`);
+      tr.style.setProperty('--y', `${Math.round(lay.h / 2 + Math.max(16, vp.base * 0.28))}px`);
       g.append(tr);
     }
     world.append(g);
@@ -713,30 +746,84 @@ export function createCinema({ document: doc = globalThis.document, fetchLyric =
 
   function render(i, t, instant, vp) {
     root.style.setProperty('--bars', `${Math.round(vp.bars)}px`);
+    const m = motion();
     if (i !== current) {
       current = i;
-      // 新句入场；上一句变成虚化的旧句；再早的清掉
-      const keepPast = motion() === 'column' ? 4 : 1;
+      // 多层 3D 景深：保留前 2 句（中景回声 / 远景记忆，竖排留 4 句）+ 后 1 句（远景预告），构建立体前后纵深
+      const keepPast = m === 'column' ? 4 : 2;
+      const keepFuture = 1;
       for (const [k, g] of groups) {
-        if (k === i) continue;
-        const age = i - k;
-        if (k > i || age > keepPast + 1) { g.el.remove(); groups.delete(k); continue; }
-        g.el.classList.add('past');
-        g.el.classList.toggle('old', age > 1);
+        if (k < i - keepPast || k > i + keepFuture) { g.el.remove(); groups.delete(k); }
       }
-      if (i >= 0 && !groups.has(i)) groups.set(i, buildGroup(i, vp));
-      groups.get(i)?.el.classList.remove('past', 'old');
+      // 预建可见窗口里的前后句（避免快进 / 首次进入时没有上一句景深）
+      const minK = Math.max(0, i - keepPast);
+      const maxK = Math.min(timeline.lines.length - 1, i + keepFuture);
+      for (let k = minK; k <= maxK; k += 1) {
+        if (!groups.has(k)) {
+          const built = buildGroup(k, vp);
+          if (k < i) {
+            built.nodes.forEach((n) => n.classList.add('on'));
+            built.el.classList.add('lit');
+          }
+          groups.set(k, built);
+        }
+      }
+      for (const [k, g] of groups) {
+        const rel = k - i;
+        g.el.dataset.depth = String(Math.max(-2, Math.min(1, rel)));
+        g.el.classList.toggle('past', rel < 0);
+        g.el.classList.toggle('old', rel < -1);
+        g.el.classList.toggle('upcoming', rel > 0);
+        if (rel < 0) {
+          g.nodes.forEach((n) => { n.classList.add('on'); n.classList.remove('sung'); });
+          g.trans?.classList.remove('on');
+        } else if (rel > 0) {
+          g.nodes.forEach((n) => n.classList.remove('on', 'sung'));
+          g.trans?.classList.remove('on');
+        }
+      }
+      // 悬浮 / 点阵：按每句真实排版高度（含双行换行与译文高度）动态计算 --dy，彻底杜绝前后句或译文叠压
+      if (m === 'float' && i >= 0) {
+        const curG = groups.get(i);
+        const curH = curG?.lay?.h || vp.base * 1.2;
+        const hasTrans = Boolean(curG?.trans && mood !== 'calm');
+        const transExtra = hasTrans ? Math.round(Math.max(16, vp.base * 0.28) + 26) : 0;
+        const gap = Math.round(Math.max(22, Math.min(56, vp.base * 0.48)));
+        curG?.el.style.setProperty('--dy', '0px');
+        const p1 = groups.get(i - 1);
+        let p1Y = 0;
+        if (p1) {
+          p1Y = -Math.round(curH / 2 + (p1.lay.h * 0.82) / 2 + gap);
+          p1.el.style.setProperty('--dy', `${p1Y}px`);
+        }
+        const p2 = groups.get(i - 2);
+        if (p2) {
+          const baseY = p1 ? p1Y - (p1.lay.h * 0.82) / 2 : -curH / 2 - gap;
+          const p2Y = Math.round(baseY - (p2.lay.h * 0.7) / 2 - gap * 0.78);
+          p2.el.style.setProperty('--dy', `${p2Y}px`);
+        }
+        const n1 = groups.get(i + 1);
+        if (n1) {
+          const n1Y = Math.round(curH / 2 + transExtra + (n1.lay.h * 0.84) / 2 + gap * 1.05);
+          n1.el.style.setProperty('--dy', `${n1Y}px`);
+        }
+      }
       if (instant) { const a = i >= 0 ? anchorOf(i, vp) : { x: 0, y: 0 }; camX = a.x; camY = a.y; }
     }
     const line = timeline.lines[i];
     const nextT = timeline.lines[i + 1]?.t ?? Infinity;
-    // 唱完一句后过一会儿它也退成旧句；间奏超过 5 秒回到歌名卡片
-    // 浮现是原地换句：下一句快来时先把这一句送走，免得两句叠在一起
-    const resting = line && (t > line.end + 0.8 || (motion() === 'float' && nextT - t < 0.35));
+    // 唱完一句后过一会儿柔和退入中景；长间奏超过 5 秒回到歌名卡片
+    const resting = line && (t > line.end + 0.9 || (m === 'float' && nextT - t < 0.25));
     const interlude = !line ? t < (timeline.lines[0]?.t ?? 0) - 0.6 : resting && nextT - line.end > 5 && nextT - t > 1.2;
     card.classList.toggle('on', timeline.lines.length > 0 && interlude);
     const g = groups.get(i);
-    g?.el.classList.toggle('past', Boolean(resting));
+    if (g) {
+      g.el.classList.toggle('past', Boolean(resting));
+      g.el.dataset.depth = resting ? '-1' : '0';
+    }
+    // 预告句在长间奏时隐藏，避免和片头歌名卡叠在一起
+    const nextG = groups.get(i + 1);
+    if (nextG) nextG.el.classList.toggle('hidden-depth', Boolean(interlude || (line && nextT - line.end > 6 && nextT - t > 3)));
     // 按行的歌词：意群依次浮现（每组隔一小会儿，最多 0.4 秒），只是入场动画，不当逐字时间用
     const step = timeline.mode === 'line' && line ? Math.min(0.4, (line.end - line.t) * 0.12) : 0;
     let fx = 0, fy = 0, lit = 0;
@@ -744,22 +831,22 @@ export function createCinema({ document: doc = globalThis.document, fetchLyric =
       g.nodes.forEach((node, k) => {
         const tok = g.lay.tokens[k];
         const on = t >= tok.t + tok.phrase * step;
-        const now = on && t < tok.t + Math.max(tok.d, 0.25);
+        const now = on && t < tok.t + Math.max(tok.d, 0.28);
         if (node.classList.contains('on') !== on) node.classList.toggle('on', on);
         if (node.classList.contains('sung') !== now) node.classList.toggle('sung', now); // 不叫 now：页面上 .now 是正在播放卡片，沉浸时整个藏起来
         if (on) { fx += tok.x; fy += tok.y; lit += 1; }
       });
-      g.trans?.classList.toggle('on', lit > 0);
+      g.trans?.classList.toggle('on', lit > 0 && !resting);
       g.el.classList.toggle('lit', lit > 0);
     }
-    // 镜头：落在这句的位置，跟着最新亮起的字挪一点
+    // 镜头：落在这句的位置，轻微跟焦
     const a = i >= 0 ? anchorOf(i, vp) : { x: 0, y: 0 };
-    const follow = motion() === 'drift' ? 0.45 : motion() === 'column' ? 0.15 : 0;
+    const follow = m === 'drift' ? 0.28 : m === 'column' ? 0.15 : 0;
     let tx = a.x + (lit ? (fx / lit) * follow : 0);
     let ty = a.y + (lit ? (fy / lit) * follow : 0);
     // 已经亮起的字都要在画里：快出框就把镜头往那边推
-    if (g && lit && motion() !== 'float') {
-      const mx = vp.vw * 0.44, my = vp.vh * 0.42;
+    if (g && lit && m !== 'float') {
+      const mx = vp.vw * 0.42, my = vp.vh * 0.4;
       const box = { x0: Infinity, x1: -Infinity, y0: Infinity, y1: -Infinity };
       g.lay.tokens.forEach((tok, k) => {
         if (!g.nodes[k].classList.contains('on')) return;
@@ -767,8 +854,7 @@ export function createCinema({ document: doc = globalThis.document, fetchLyric =
         box.x0 = Math.min(box.x0, a.x + tok.x - half); box.x1 = Math.max(box.x1, a.x + tok.x + half);
         box.y0 = Math.min(box.y0, a.y + tok.y - half); box.y1 = Math.max(box.y1, a.y + tok.y + half);
       });
-      // 放得下就推进画里，放不下就对准中间
-      const fit = (lo, hi, c, m) => (hi - lo > 2 * m ? (lo + hi) / 2 : Math.min(Math.max(c, hi - m), lo + m));
+      const fit = (lo, hi, c, margin) => (hi - lo > 2 * margin ? (lo + hi) / 2 : Math.min(Math.max(c, hi - margin), lo + margin));
       tx = fit(box.x0, box.x1, tx, mx);
       ty = fit(box.y0, box.y1, ty, my);
     }
@@ -777,32 +863,66 @@ export function createCinema({ document: doc = globalThis.document, fetchLyric =
 
   function drawFog(now) {
     if (!fogCtx || PRESETS[style]?.bg !== 'fog' || root.dataset.place === 'pane') return;
-    const W = 160, H = 90, s = now / 1000;
+    syncFogSize();
+    const W = fog.width, H = fog.height, s = now / 1000;
+    const tint = Math.max(0, Math.min(1, params().tint));
     fogCtx.globalCompositeOperation = 'source-over';
-    fogCtx.fillStyle = '#09090a';
+    fogCtx.fillStyle = '#06070a';
     fogCtx.fillRect(0, 0, W, H);
-    const blobs = [[0.3, 0.4, 0.07, 0], [0.72, 0.55, 0.05, 1], [0.5, 0.2, 0.04, 2], [0.2, 0.8, 0.06, 1]];
-    for (const [bx, by, sp, ci] of blobs) {
+    // 宽幅丝滑电影氛围光幕（基于封面低饱和主色，绝不刺眼、绝无低分块感）
+    const blobs = [
+      [0.26, 0.34, 0.055, 0, 0.56, 0.92],
+      [0.76, 0.56, 0.042, 1, 0.52, 0.84],
+      [0.52, 0.18, 0.036, 2, 0.44, 0.68],
+      [0.22, 0.78, 0.048, 1, 0.46, 0.72],
+    ];
+    for (const [bx, by, sp, ci, rad, alpha] of blobs) {
       const [r, g, b] = colors[ci % colors.length];
-      const x = (bx + Math.sin(s * sp + ci * 2.1) * 0.12) * W;
-      const y = (by + Math.cos(s * sp * 1.3 + ci) * 0.1) * H;
-      const grad = fogCtx.createRadialGradient(x, y, 0, x, y, W * 0.5);
-      grad.addColorStop(0, `rgba(${r},${g},${b},${(0.9 * Math.max(0, Math.min(1, params().tint))).toFixed(2)})`);
+      const x = (bx + Math.sin(s * sp + ci * 2.1) * 0.09) * W;
+      const y = (by + Math.cos(s * sp * 1.25 + ci) * 0.08) * H;
+      const radius = Math.max(W, H) * rad;
+      const grad = fogCtx.createRadialGradient(x, y, 0, x, y, radius);
+      const a0 = (alpha * tint).toFixed(3);
+      const a1 = (alpha * 0.35 * tint).toFixed(3);
+      grad.addColorStop(0, `rgba(${r},${g},${b},${a0})`);
+      grad.addColorStop(0.48, `rgba(${r},${g},${b},${a1})`);
       grad.addColorStop(1, `rgba(${r},${g},${b},0)`);
       fogCtx.fillStyle = grad;
       fogCtx.fillRect(0, 0, W, H);
     }
-    // 镜头虚化的光斑
-    if (tier === 'full') {
-      fogCtx.globalCompositeOperation = 'lighter';
-      for (let k = 0; k < 6; k += 1) {
-        const x = ((k * 37.7 + s * (2 + k)) % (W + 20)) - 10;
-        const y = (H * (0.2 + ((k * 0.13) % 0.6))) + Math.sin(s * 0.3 + k) * 6;
-        const grad = fogCtx.createRadialGradient(x, y, 0, x, y, 2.5 + (k % 3));
-        grad.addColorStop(0, 'rgba(255,236,200,0.22)');
-        grad.addColorStop(1, 'rgba(255,236,200,0)');
+    // 电影宽银幕水平柔光束（极克制的变形镜头空气感）
+    if (tint > 0.08) {
+      const [r0, g0, b0] = colors[0];
+      const beamY = H * (0.48 + Math.sin(s * 0.08) * 0.04);
+      const beam = fogCtx.createLinearGradient(0, beamY - H * 0.24, 0, beamY + H * 0.24);
+      beam.addColorStop(0, 'rgba(0,0,0,0)');
+      beam.addColorStop(0.5, `rgba(${Math.min(255, r0 + 36)},${Math.min(255, g0 + 32)},${Math.min(255, b0 + 28)},${(0.16 * tint).toFixed(3)})`);
+      beam.addColorStop(1, 'rgba(0,0,0,0)');
+      fogCtx.globalCompositeOperation = 'screen';
+      fogCtx.fillStyle = beam;
+      fogCtx.fillRect(0, 0, W, H);
+    }
+    // 多层次远景散景光斑（高分辨率光滑圆形，柔和光学边缘，非粗糙马赛克圆块）
+    if (tier === 'full' && mood !== 'calm') {
+      fogCtx.globalCompositeOperation = 'screen';
+      const minDim = Math.min(W, H);
+      for (let k = 0; k < 9; k += 1) {
+        const depth = 0.4 + (k % 3) * 0.35; // 远 / 中 / 近三档速度与大小
+        const x = (((k * 0.137 + s * 0.004 * depth) % 1.16) - 0.08) * W;
+        const y = (0.16 + ((k * 0.23) % 0.68)) * H + Math.sin(s * 0.22 * depth + k * 1.7) * (minDim * 0.035);
+        const r = minDim * (0.018 + (k % 4) * 0.014) * depth;
+        const warm = k % 2 === 0;
+        const rgb = warm ? '248,228,194' : '196,216,246';
+        const op = (0.065 + (k % 3) * 0.028) * Math.max(0.35, tint);
+        const grad = fogCtx.createRadialGradient(x, y, 0, x, y, r);
+        grad.addColorStop(0, `rgba(${rgb},${(op * 0.85).toFixed(3)})`);
+        grad.addColorStop(0.62, `rgba(${rgb},${(op * 0.55).toFixed(3)})`);
+        grad.addColorStop(0.84, `rgba(${rgb},${(op * 0.22).toFixed(3)})`);
+        grad.addColorStop(1, `rgba(${rgb},0)`);
         fogCtx.fillStyle = grad;
-        fogCtx.fillRect(x - 6, y - 6, 12, 12);
+        fogCtx.beginPath();
+        fogCtx.arc(x, y, r, 0, Math.PI * 2);
+        fogCtx.fill();
       }
     }
   }
@@ -816,7 +936,7 @@ export function createCinema({ document: doc = globalThis.document, fetchLyric =
     const now = win?.performance?.now?.() ?? Date.now();
     const dt = lastFrame ? Math.min(100, now - lastFrame) : 16;
     lastFrame = now;
-    // 帧太慢就自动降一档（去掉拖影、颗粒、旧句虚化）
+    // 帧太慢就自动降一档（去掉颗粒、景深虚化）
     if (tier === 'full') {
       slowFrames = dt > 30 ? slowFrames + 1 : Math.max(0, slowFrames - 2);
       if (slowFrames > 90) { forcedLite = true; pickTier(); }
@@ -827,25 +947,31 @@ export function createCinema({ document: doc = globalThis.document, fetchLyric =
 
     const i = lineAt(t);
     let { tx, ty } = render(i, t, false, vp);
-    // 下一句快来了：镜头提前甩过去，字落下时镜头刚好到
+    const m = motion();
+    // 下一句快来了：运镜提前平滑推焦过去，字落下时镜头刚好到位
     const next = timeline.lines[i + 1];
-    const whipping = next && next.t - t < 0.32 && motion() !== 'float';
+    const whipping = next && next.t - t < 0.36 && m !== 'float';
     if (whipping) { const a = anchorOf(i + 1, vp); tx = a.x; ty = a.y; }
-    // 跟焦：指数平滑；换句时快（甩镜头），句内慢慢跟字
-    const k = 1 - Math.exp(-dt / ((whipping || Math.hypot(tx - camX, ty - camY) > 300 ? 120 : pace === 'slow' ? 700 : 450) * slow));
-    const vx = (tx - camX) * k, vy = (ty - camY) * k;
-    camX += vx; camY += vy;
-    const speed = Math.hypot(vx, vy) / Math.max(dt, 1);
+    // 跟焦：丝滑指数缓动；接近静止时对齐整像素，防止高分屏亚像素发虚
+    const tau = (whipping || Math.hypot(tx - camX, ty - camY) > 260 ? 190 : pace === 'slow' ? 760 : 500) * slow;
+    const k = 1 - Math.exp(-dt / tau);
+    camX += (tx - camX) * k;
+    camY += (ty - camY) * k;
     const inPane = root.dataset.place === 'pane';
-    root.classList.toggle('whip', !inPane && tier === 'full' && !reduced?.matches && speed > 1.1);
-    // 手持感：几条慢正弦叠起来的轻微晃动
+    // 悬浮模式保持零抖动整像素定焦；影院全屏仅保留极轻缓呼吸视差（绝不旋转镜头，确保 Windows 字体刀锋清晰）
     const s = now / 1000;
-    const hand = (tier === 'full' && !reduced?.matches ? 1 : 0.4) * (inPane ? 0.35 : 1);
-    const hx = (Math.sin(s * 0.7) * 5 + Math.sin(s * 1.9 + 1) * 2) * hand;
-    const hy = (Math.cos(s * 0.55) * 4 + Math.sin(s * 1.3 + 2) * 1.5) * hand;
-    const hr = Math.sin(s * 0.4) * 0.35 * hand;
-    world.style.transform = `translate3d(${(-camX + hx).toFixed(1)}px, ${(-camY + hy).toFixed(1)}px, 0)`;
-    cam.style.transform = `rotate(${hr.toFixed(3)}deg)`;
+    const driftAmp = m === 'drift' && !inPane && tier === 'full' && !reduced?.matches && mood !== 'calm' ? 1 : 0;
+    const hx = driftAmp ? Math.sin(s * 0.42) * 3.5 : 0;
+    const hy = driftAmp ? Math.cos(s * 0.34) * 2.5 : 0;
+    const wx = m === 'float' ? 0 : Math.round(-camX + hx);
+    const wy = m === 'float' ? 0 : Math.round(-camY + hy);
+    world.style.transform = `translate3d(${wx}px, ${wy}px, 0)`;
+    if (cam.style.transform) cam.style.transform = '';
+    if (fore && driftAmp) {
+      const fx = Math.round(camX * 0.06 - hx * 2.2);
+      const fy = Math.round(camY * 0.06 - hy * 2.2);
+      fore.style.transform = `translate3d(${fx}px, ${fy}px, 0)`;
+    }
     if (now - lastFog > (tier === 'full' ? 50 : 120)) { lastFog = now; drawFog(now); }
   }
 
@@ -879,6 +1005,7 @@ export function createCinema({ document: doc = globalThis.document, fetchLyric =
   watcher?.observe(doc.body, { attributes: true, attributeFilter: ['class'] });
   root.classList.add('idle');
   pickTier();
+  applyPaletteVars();
   applyStyle();
   refreshMood();
   drawFog(0);

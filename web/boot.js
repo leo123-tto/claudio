@@ -2,7 +2,7 @@
 // 界面（index.html / styles.css / ui.js / lyrics.js / window-mode.js）两版同一份；播放引擎两个：
 // 个人版 app.js（后台备节目、两路交叉淡入、口播、接力）、公用版 public.js（单个 <audio> 顺序放）。
 // 带 data-cap 的控件默认藏着，对应功能开着才露出来，没有的功能不会先闪一下。
-const VERSION = 60;
+const VERSION = 61;
 // 只有服务明确回 404（老的个人版服务，还没有这个接口）才按个人版全开。别的失败（隧道 502、超时、断网）
 // 不猜：停在启动画面，退避重试——猜错了会让公用版的朋友看到老板的设置和按钮。
 const PERSONAL = {
@@ -38,11 +38,18 @@ for (const node of document.querySelectorAll('[data-version]')) {
   node.classList.toggle('hidden', !cfg.version);
 }
 
-// 点阵字体从 Google Fonts 拉；公用版不拉（国内常连不上，CSP 也不放行），退回等宽字体
+// 点阵 / 歌词衬线字体从 Google Fonts 拉（带 preconnect 和多字重）；公用版不拉（国内常连不上，CSP 也不放行），走高质量系统字体回落
 if (features.webFonts) {
+  for (const [href, cross] of [['https://fonts.googleapis.com', false], ['https://fonts.gstatic.com', true]]) {
+    const pre = document.createElement('link');
+    pre.rel = 'preconnect';
+    pre.href = href;
+    if (cross) pre.crossOrigin = 'anonymous';
+    document.head.append(pre);
+  }
   const link = document.createElement('link');
   link.rel = 'stylesheet';
-  link.href = 'https://fonts.googleapis.com/css2?family=Doto:wght@400;600;800&family=Space+Mono:wght@400;700&family=Noto+Serif+SC:wght@700&display=swap';
+  link.href = 'https://fonts.googleapis.com/css2?family=Doto:wght@400;600;800&family=Space+Mono:wght@400;700&family=Noto+Serif+SC:wght@400;600;700&family=Noto+Sans+SC:wght@400;500;600&display=swap';
   document.head.append(link);
 }
 

@@ -225,3 +225,34 @@ test('resolveMood：手动优先；自动时 定时关 → 睡前，窄窗 → �
   assert.equal(MOOD_SCENES.sleep.preset, 'float');
   assert.ok(MOOD_SCENES.sleep.light < MOOD_SCENES.night.light);
 });
+
+test('高分屏锐利排版与 3D 纵深轨迹：焦平面零旋转、运镜前向推进不重叠', () => {
+  const tl = buildTimeline({ yrc: YRC });
+  for (const motion of ['drift', 'float', 'column']) {
+    const lay = layoutLine(tl.lines[0], { motion, seed: 99, base: 72, maxW: 1280, maxH: 600 });
+    assert.equal(lay.tilt, 0, `${motion} 焦平面整句零旋转`);
+    assert.ok(lay.tokens.every((t) => t.rot === 0), `${motion} 焦平面单字零旋转`);
+  }
+  const pts = [0, 1, 2, 3].map((i) => lineAnchor(i, { motion: 'drift', seed: 11, vw: 1280, vh: 600, pace: 'mid' }));
+  for (let i = 1; i < pts.length; i += 1) {
+    assert.ok(pts[i].x > pts[i - 1].x, 'drift 锚点单向递进，前后句不会来回撞在同一位置');
+    assert.ok(pts[i].y > pts[i - 1].y, 'drift 锚点纵向缓步推进，前后句自然错层');
+  }
+});
+
+test('样式防回归：无全局 body::before 点阵污染、含 3D 景深层、Windows 字体与细滚动条', () => {
+  const css = fs.readFileSync(new URL('../web/styles.css', import.meta.url), 'utf8');
+  assert.ok(!/body::before\s*\{[^}]*radial-gradient/i.test(css), '普通页不再全局叠点阵背景');
+  assert.ok(/\.cine\[data-bg="dots"\]/.test(css), '点阵仅在专属 dots 样式中生效');
+  assert.ok(/perspective:\s*\d+px/.test(css) && /preserve-3d/.test(css), '银幕歌词启用真实 3D 透视舞台');
+  for (const depth of ['-2', '-1', '0', '1']) {
+    assert.ok(css.includes(`[data-depth="${depth}"]`), `缺少景深层 data-depth="${depth}"`);
+  }
+  assert.ok(!/"SimSun"/.test(css), 'Windows 衬线字体栈不再回落锯齿 SimSun');
+  assert.ok(css.includes('::-webkit-scrollbar-thumb'), '包含自定义深浅色细滚动条，消除 Windows 白色粗滚动条');
+});
+
+test('公用版静态 html/js/css 响应带 Cache-Control: no-cache, no-store，避免浏览器或 CDN 吃旧版缓存', () => {
+  const src = fs.readFileSync(new URL('../server/public/app.js', import.meta.url), 'utf8');
+  assert.ok(/\\.\(html\|js\|css\)/.test(src) && src.includes("'Cache-Control', 'no-cache, no-store, must-revalidate'"), '公用版静态 html/js/css 必须强制 no-cache, no-store 防止 CDN 覆盖');
+});

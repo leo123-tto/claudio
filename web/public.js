@@ -1,7 +1,7 @@
 // 公用版播放引擎：一个 <audio> 顺序放（口播和歌共用），队列空了就让 DJ 接着排。
 // 界面和个人版同一份（index.html / styles.css / ui.js）；这里只管公用版的播放、门口、绑定、配额、最近听过。
 import { parseLrc, createLyricView, startLyricClock, LYRIC_LEAD } from './lyrics.js';
-import { createCinema, fetchLyricFull } from './lyric-cinema.js?v=4';
+import { createCinema, fetchLyricFull } from './lyric-cinema.js?v=5';
 import { createCovers, createChatStrip, wireImmersive, MASCOT, fmtTime, paintProgress, seekFraction, paintHeart, onEnter, createSayCard } from './ui.js';
 import { createQualityMenu, isLevel, minLevel, rank, stepDown } from './quality-menu.js';
 

@@ -870,11 +870,20 @@ export function createPublicApp({
   });
 
   // ---- 页面 ----
-  app.use(express.static(webRoot, { index: 'index.html', maxAge: '5m' }));
-  app.get('/join', (req, res) => res.sendFile(path.join(webRoot, 'index.html')));
-  app.get('/pair', (req, res) => res.sendFile(path.join(webRoot, 'index.html')));
-  app.get('/apply', (req, res) => res.sendFile(path.join(webRoot, 'apply.html')));
-  app.get('/notebook', (req, res) => res.sendFile(path.join(webRoot, 'notebook.html')));
+  // html / js / css 强制 no-cache, no-store（同时防止 CDN 的默认 Browser Cache TTL 覆盖成 4 小时缓存）；图片图标照旧短缓存
+  const sendHtml = (file) => (_req, res) => {
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.sendFile(path.join(webRoot, file));
+  };
+  app.use(express.static(webRoot, {
+    index: 'index.html',
+    maxAge: '5m',
+    setHeaders: (res, p) => { if (/\.(html|js|css)$/.test(p)) res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate'); },
+  }));
+  app.get('/join', sendHtml('index.html'));
+  app.get('/pair', sendHtml('index.html'));
+  app.get('/apply', sendHtml('apply.html'));
+  app.get('/notebook', sendHtml('notebook.html'));
   app.use('/api', (req, res) => res.status(404).json({ error: 'not_found' }));
   app.use((req, res) => res.status(404).send('not found'));
 

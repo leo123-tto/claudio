@@ -8,7 +8,7 @@ import { isSystemPause, planOnReturn, rewindTarget } from './interruption.js';
 import { deviceIdentity } from './handoff.js';
 import { envelopeValue, equalPower, crossfadeDuration, mediaDeadline, waitForPlaying, waitForCanPlay } from './transitions.js';
 import { parseLrc, createLyricView, startLyricClock, LYRIC_LEAD } from './lyrics.js';
-import { createCinema, fetchLyricFull } from './lyric-cinema.js?v=4';
+import { createCinema, fetchLyricFull } from './lyric-cinema.js?v=5';
 import { typewriter, renderStatic } from './subtitle.js';
 import { createCovers, createChatStrip, wireImmersive, BUBBLE_LINE, fmtTime, paintProgress, seekFraction, paintHeart, onEnter, createSayCard } from './ui.js';
 import { createQualityMenu } from './quality-menu.js';

@@ -5,7 +5,7 @@ try {
   const paint = () => {
     let meta = document.querySelector('meta[name="theme-color"]');
     if (!meta) { meta = document.createElement('meta'); meta.name = 'theme-color'; document.head.append(meta); }
-    meta.content = document.documentElement.dataset.theme === 'light' ? '#f2f2ef' : '#0a0a0a';
+    meta.content = document.documentElement.dataset.theme === 'light' ? '#f3f2ee' : '#08090c';
   };
   paint();
   new MutationObserver(paint).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
