@@ -31,6 +31,7 @@ export function resolvePaths({ resourceRoot: resources, dataRoot: data }) {
     cacheTts: path.join(cache, 'tts'),
     logs: path.join(cache, 'logs'),
     state: path.join(cache, 'state.json'),
+    podcasts: path.join(writable, 'podcasts'),
   };
 }
 

@@ -30,5 +30,8 @@ runtime/
 # 私有音源插件（server/sources.js 按目录加载；不进仓库、不进公开快照）
 /plugins
 
+# 每周听讲数据（音频、结构化 JSON、预算与费用日志，存数据目录 podcasts/，不进仓库）
+/podcasts/
+
 # 部署时写的版本戳（scripts/stamp-version.mjs）
 /server/version.json

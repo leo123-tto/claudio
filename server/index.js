@@ -109,6 +109,7 @@ import { createPromptLog } from './prompt-log.js';
 import { stripTags } from './tts/tags.js';
 import { readToneExtension, toneFor, toneKey, ttsText } from './tone.js';
 import { applyTalk, createTalkTracker, createTodayFile, effectiveTalk, hourKeyOf, speakReasons, talkAck, talkFromText } from './talk.js';
+import { createPodcastStore, mountPodcastRoutes } from './podcasts.js';
 
 // CLAUDIO_PROMPT_LOG=1 才记提示词和回复（只在数据目录、0600、留 3 天），见 server/prompt-log.js
 const promptLog = createPromptLog();
@@ -1734,10 +1735,12 @@ app.post('/api/outputs', async (req, res) => {
 // 网页（web/，两版同一份）先问这个，决定露出哪些控件、加载哪个播放引擎（web/boot.js）
 app.get('/api/mode', (_req, res) => res.json({
   mode: 'personal',
-  features: { settings: true, dislike: true, prev: true, stop: true, outputs: true, sleep: true, voice: true, meter: true, webFonts: true, drive: true, driveSync: true, notebook: true, ...(friendsLink ? { friends: true, plaza: true } : {}), ...(config.chat.enabled ? { chatMode: true } : {}) },
+  features: { settings: true, dislike: true, prev: true, stop: true, outputs: true, sleep: true, voice: true, meter: true, webFonts: true, drive: true, driveSync: true, notebook: true, podcasts: true, ...(friendsLink ? { friends: true, plaza: true } : {}), ...(config.chat.enabled ? { chatMode: true } : {}) },
   chat: { bed: config.chat.bed, idleMs: config.chat.idleMs },
   version: appVersion(),
 }));
+const podcastStore = createPodcastStore();
+mountPodcastRoutes(app, { store: podcastStore });
 app.get('/api/status', (_req, res) => res.json({
   ok: true, nextReady: Boolean(episodeBuffer.snapshot().buffered), buffered: episodeBuffer.snapshot().buffered, epoch: episodeBuffer.snapshot().epoch, generating: episodeBuffer.snapshot().generating, weather: getWeather(),
   next: slimEp(episodeBuffer.snapshot().next), current: slimEp(currentEpisode),

@@ -2351,6 +2351,8 @@ function fadeAll(ms, done) {
 }
 
 function resumePlayback() {
+  try { window.dispatchEvent(new CustomEvent('claudio:dj-play')); } catch { /* 测试环境无 CustomEvent */ }
+  installDjMediaSession();
   emptyStreak = 0;
   initAudio();
   // 刚打开、停过，或被别的设备接走过：先看服务端记的进度，有就接着放。
@@ -2766,12 +2768,18 @@ function updatePositionState(track) {
   try { navigator.mediaSession.setPositionState({ duration, playbackRate: track.playbackRate || 1, position: Math.min(duration, Math.max(0, track.currentTime)) }); } catch { /* 进度不合法时跳过 */ }
 }
 
-if (navigator.mediaSession?.setActionHandler) {
+function installDjMediaSession() {
+  if (!navigator.mediaSession?.setActionHandler) return;
   for (const [action, handler] of Object.entries({ play: resumePlayback, pause: pausePlayback,
     nexttrack: nextPlayback, previoustrack: previousPlayback, stop: stopPlayback })) {
     try { navigator.mediaSession.setActionHandler(action, handler); } catch { /* 旧 WebKit 只支持部分动作 */ }
   }
 }
+installDjMediaSession();
+// 放每周听讲时暂停 DJ 节目（听完不自动接歌）
+window.addEventListener('claudio:podcast-play', () => {
+  if (started && !stopped && !paused) pausePlayback();
+});
 el.prevBtn.addEventListener('click', previousPlayback);
 el.nextBtn.addEventListener('click', nextPlayback);
 el.stopBtn.addEventListener('click', stopPlayback);

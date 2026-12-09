@@ -13,7 +13,9 @@
     "start": "node server/index.js",
     "ncm": "npx --yes NeteaseCloudMusicApi",
     "spike:tts": "node scripts/spike-tts.mjs",
-    "login:ncm": "node scripts/ncm-login.mjs"
+    "login:ncm": "node scripts/ncm-login.mjs",
+    "podcast": "node scripts/generate-podcast.mjs",
+    "podcast:topics": "node scripts/podcast-topics.mjs"
   },
   "dependencies": {
     "dotenv": "^16.4.5",
