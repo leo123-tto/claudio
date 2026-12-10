@@ -143,12 +143,13 @@ claudio/
 │  ├─ song-tags.js           # 歌曲标签 cache/song-tags.json：6 维受控词表（语种 / 年代 / 曲风 / 情绪 / 节奏 / 人声编曲）；语种年代曲风先按网易云规则直出，其余交盒子本地模型后台按批打（一次一批、前台在忙就让、去重、失败重试），词表外的词丢掉
 │  ├─ tag-profile.js         # 私有加权：喜欢 / 不喜欢 / 听完 / 秒切 / 重播 / 收藏给歌、歌手、标签打分（从事件现算，隐性 30 天半衰期、明确表态 120 天留 25% 底），场景分桶 70/30；标签分 = 收藏先验 0–30 + 收听口碑 ±50 + 明确表态（每次 +20 / −22，语种 / 年代这类大类减半，平滑封顶 ±100），语种 ×0.6 年代 ×0.7；私人匹配分排出给大脑的 12 首（主力 8 / 邻近 3 / 意外 1，每位歌手最多 2 首，约 12% 换进一首 14 天没放的收藏）；手动偏置 cache/tag-overrides.json（多推 / 少推 / 屏蔽）
 │  ├─ private-recs.js        # 上面三件的接线（只在个人版）：buildPromptBundle 用的私有候选、后台打标的启动和排队、标签定向提名、GET / POST /api/taste/tags
-│  ├─ podcasts.js            # 每周听讲：数据目录 podcasts/ 读写（含完整台词 script.json）、JSON 校验、下两期预告、进度与音频流；个人版与公用版共用一套节目，公用版只读已通过内容检查（publicPublish=true 且实时复检通过）的脱敏期数
-│  ├─ podcast-content-guard.js # 每周听讲上线前内容检查（内置通用规则 + 外置 podcasts/content-blocklist.txt，不进仓库）：命中敏感词时拦截公用版发布并写告警日志
-│  ├─ podcast-topics.js      # 听讲课程表队列（podcasts/topics.json）与外置听众画像（podcasts/profile.json）
-│  ├─ podcast-papers.js      # 免费学术库检索（OpenAlex / Semantic Scholar / arXiv）：奠基论文硬校验、过滤低引冷门预印本与强相关性筛全文，经安全重定向下载合法 OA 全文
-│  ├─ podcast-gemini.js      # Gemini 客户端：强制显式 GEMINI_API_KEY_FILE（不静默回退）、响应即入账、通用写稿与备选配音
-│  ├─ podcast-tts.js         # 听讲配音拼接：配音前、章间及每 4 句检 DJ 最近 10 分钟活跃度让路，优先本地 Fish Drama 3（支持混合双主播与失败不回退）；ffmpeg 拼单一 MP3 并回填章节时间戳
+│  ├─ podcasts.js            # 每周听讲：单源数据目录 podcasts/ 读写（含完整台词 script.json）、JSON 校验、下两期预告、进度与音频流；公用版受邀听众听同一套节目（剥离私有工程字段，轻量安全网仅告警不阻断）
+│  ├─ podcast-content-guard.js # 每周听讲轻量安全网检查（只盯客户案件与具体案号 + 外置 podcasts/content-blocklist.txt，不进仓库）：命中时写告警日志但不阻断发布，亦支持扫描 brief.json 与预告
+│  ├─ podcast-topics.js      # 听讲课程表队列（podcasts/topics.json，含 importSeason / nextAfter / 钉住来源）与外置听众画像（profile.json / listener.md）
+│  ├─ podcast-papers.js      # 免费学术库检索（OpenAlex / Semantic Scholar / arXiv）与钉住来源抓取（PDF + 网页）：奠基论文硬校验、三档 readScope（fulltext / abstract_only / metadata_only）、摘录 60k 与全文不截断 searchableText
+│  ├─ podcast-gemini.js      # Gemini 客户端：强制显式 GEMINI_API_KEY_FILE（不静默回退）、响应即入账、消化与四数组原句比对、说书式写稿、质量闸门（lint → 低温度事实复核）与备选配音
+│  ├─ podcast-lint.js        # 听讲 v3 纯代码文稿检查（L1–L13）与外置扩展禁词 podcasts/lint-extra.txt
+│  ├─ podcast-tts.js         # 听讲配音拼接：严格音色白名单（不自动替换、排除名单为空拒绝运行）、五档停顿表（GAPS / gapAfter）、引文声开关（quoteVoice）、scriptSha256、DJ 让路、独立 runDir、ffmpeg 拼单一 MP3 并回填章节时间戳
 │  ├─ podcast-budget.js      # 独立费用与配额护栏（加文件锁 budget.lock）：Deep Research 每周最多 2 次、月度上限、逐期写 podcasts/cost.log
 │  ├─ podcast-input.js       # 手动模式公开输入白名单（只收 podcasts/inbox/ 内 realpath 真实文件或经 DNS + 逐跳重定向私网 IP 校验的公开网址）
 │  ├─ familiarity.js         # 隐性关系进度：第一次听 / 熟客 / 老友 / 只对你，只升不降，界面不出现数字；注入的只是「怎么说话」
@@ -172,7 +173,9 @@ claudio/
 │  ├─ spike-tts.mjs          # TTS 冒烟测试
 │  ├─ gen-favorites.mjs      # 歌单 → user/favorites.md 曲库
 │  ├─ fix-notebook-kinds.mjs # 一次性：笔记本里错归进「事」的口味条目改回「歌」（默认 dry-run，--apply 先备份）
-│  ├─ stamp-version.mjs      # 部署前跑：写 server/version.json（git 短号 + 时间，不进仓库），盒子上没有 .git，页面靠它显示版本
+│  ├─ stamp-version.mjs      # 部署前跑：写 server/version.json（git 短号 + 时间，不进仓库），容器里没有 .git，页面靠它显示版本
+│  ├─ generate-podcast.mjs   # 每周听讲生成脚本（v3 六步流程；支持 --next / --topic-id / --script --brief / --dry-run / --quote-voice / --revoice / --check / --input）
+│  ├─ podcast-topics.mjs     # 课程表管理命令（init / list / add [--front] / skip / import / show）
 │  └─ ncm-login.mjs          # 网易云扫码登录拿 cookie
 ├─ bin/
 │  └─ claudio-house.mjs      # 无窗口常驻：只起网易云和服务（开机自启自己配）

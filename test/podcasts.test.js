@@ -9,9 +9,11 @@ import path from 'node:path';
 import http from 'node:http';
 import express from 'express';
 
-import { createPodcastStore, mountPodcastRoutes, validateEpisode } from '../server/podcasts.js';
+import { createPodcastStore, mountPodcastRoutes, toPublicEpisode, validateEpisode } from '../server/podcasts.js';
 import {
+  BUILTIN_CONTENT_RULES,
   loadContentBlocklist,
+  scanBriefContent,
   scanPodcastContent,
   scanUpcomingTopic,
   summarizeContentHits,
@@ -27,13 +29,24 @@ import {
   withFileLock,
 } from '../server/podcast-budget.js';
 import {
+  assertBriefUsable,
+  buildDigestPrompt,
+  buildFactCheckPrompt,
   buildScriptPrompt,
+  buildStoryScriptPrompt,
+  factCheckScript,
+  generateDigest,
   generateScript,
   normalizeScriptPayload,
   readGeminiApiKey,
   redactKey,
   runDeepResearch,
+  runFactCheckGate,
+  runQualityGate,
+  verifyDigestFacts,
+  verifyQuoteInSourceText,
 } from '../server/podcast-gemini.js';
+import { formatLintFeedback, lintScript } from '../server/podcast-lint.js';
 import {
   assertPublicFilePath,
   assertPublicUrl,
@@ -42,6 +55,11 @@ import {
   htmlToText,
 } from '../server/podcast-input.js';
 import {
+  buildSourceRecords,
+  fetchPinnedSources,
+  formatSourceRecordsForPrompt,
+  gatherTopicPapers,
+  inferFallbackReadScope,
   isStronglyOnTopic,
   mergePaperCandidates,
   parseArxivAtom,
@@ -49,6 +67,7 @@ import {
   selectCorePapers,
 } from '../server/podcast-papers.js';
 import {
+  appendNextHook,
   createTopicQueue,
   DEFAULT_AI_TOPICS,
   interleaveByDomain,
@@ -57,7 +76,10 @@ import {
 import {
   checkDjActivity,
   chunkTurnsForGemini,
+  computeChaptersSha256,
   findBinary,
+  gapAfter,
+  GAPS,
   parseGeminiVoiceSpec,
   resolvePc5090Voices,
   synthesizeEpisodeAudio,
@@ -375,6 +397,16 @@ test('个人场景不写进公开源码，改为从数据目录 profile.json 读
 
     assert.match(buildScriptPrompt({ sourceText: 'x', domain: '心理', topicTitle: '说服' }), /复现失败/);
     assert.match(buildScriptPrompt({ sourceText: 'x', domain: '金融', topicTitle: '估值' }), /绝不给任何具体投资建议/);
+
+    // v3 公开模板不传 listenerBlock 时不含个人职业/机构词，podcast-lint.js 亦不含
+    const lintSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../server/podcast-lint.js'), 'utf8');
+    assert.equal(/律师|诉讼|律所|庭审/.test(lintSrc), false);
+    const digestPrompt = buildDigestPrompt({ domain: 'AI', topicTitle: '测试题目', mechanism: '测试机制', form: 'question', sourceText: 'sample text' });
+    assert.equal(/律师|诉讼|律所|庭审/.test(digestPrompt), false);
+    for (const d of ['AI', '心理', '管理', '金融']) {
+      const storyPrompt = buildStoryScriptPrompt({ brief: { form: 'question', facts: [] }, domain: d });
+      assert.equal(/律师|诉讼|律所|庭审/.test(storyPrompt), false, `buildStoryScriptPrompt(${d}) 不应含个人场景词`);
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -742,37 +774,55 @@ test('给 DJ 让路与 waitForPc5090 重试/超时：DJ 活跃时不抢 5090，�
   }
 });
 
-test('音色选择、文稿标准化、切块与播放器辅助函数', async () => {
-  const two = await resolvePc5090Voices({
+test('音色严格白名单、文稿标准化、切块与播放器辅助函数', async () => {
+  // 排除名单为空时直接拒绝运行
+  await assert.rejects(() => resolvePc5090Voices({
     baseUrl: 'http://tts.test',
     voiceA: 'claudio',
-    voiceB: '',
+    voiceB: 'host_b',
+    excludeVoices: [],
     fetchFn: async () => ({ ok: true, json: async () => ({ reference_ids: ['claudio', 'host_b'] }) }),
-  });
-  assert.equal(two.singleHost, false);
-  assert.deepEqual(two.voices, ['claudio', 'host_b']);
+  }), { code: 'PODCAST_EXCLUDE_LIST_EMPTY' });
 
-  const one = await resolvePc5090Voices({
-    baseUrl: 'http://tts.test',
-    voiceA: 'claudio',
-    voiceB: '',
-    fetchFn: async () => ({ ok: true, json: async () => ({ reference_ids: ['claudio'] }) }),
-  });
-  assert.equal(one.singleHost, true);
-  assert.deepEqual(one.voices, ['claudio']);
-
-  // 排除指定音色（如听众本人声音），自动挑下一个可用非排除音色；显式指定第二主播时按配置生效
-  const skipExcluded = await resolvePc5090Voices({
+  // 双人模式不给 voiceB 绝不自动从 5090 列表挑选
+  await assert.rejects(() => resolvePc5090Voices({
     baseUrl: 'http://tts.test',
     voiceA: 'claudio',
     voiceB: '',
     excludeVoices: ['owner_voice'],
-    fetchFn: async () => ({ ok: true, json: async () => ({ reference_ids: ['claudio', 'owner_voice', 'host_b', 'host_c'] }) }),
-  });
-  assert.equal(skipExcluded.singleHost, false);
-  assert.notEqual(skipExcluded.voiceB, 'owner_voice');
-  assert.deepEqual(skipExcluded.voices, ['claudio', 'host_b']);
+    fetchFn: async () => ({ ok: true, json: async () => ({ reference_ids: ['claudio', 'owner_voice', 'host_b'] }) }),
+  }), { code: 'PODCAST_VOICE_MISSING' });
 
+  // 显式 singleHost: true + 非空排除名单时通过；若 voiceA 不在列表里则抛错，绝不静默换用列表第一个
+  const one = await resolvePc5090Voices({
+    baseUrl: 'http://tts.test',
+    voiceA: 'claudio',
+    voiceB: '',
+    singleHost: true,
+    excludeVoices: ['owner_voice'],
+    fetchFn: async () => ({ ok: true, json: async () => ({ reference_ids: ['claudio', 'owner_voice'] }) }),
+  });
+  assert.equal(one.singleHost, true);
+  assert.deepEqual(one.voices, ['claudio']);
+
+  await assert.rejects(() => resolvePc5090Voices({
+    baseUrl: 'http://tts.test',
+    voiceA: 'claudio',
+    singleHost: true,
+    excludeVoices: ['owner_voice'],
+    fetchFn: async () => ({ ok: true, json: async () => ({ reference_ids: ['other_voice'] }) }),
+  }), { code: 'PODCAST_VOICE_MISSING' });
+
+  // /v1/references/list 不可用时绝不盲放行
+  await assert.rejects(() => resolvePc5090Voices({
+    baseUrl: 'http://tts.test',
+    voiceA: 'claudio',
+    voiceB: 'gemini:Orus',
+    excludeVoices: ['owner_voice'],
+    fetchFn: async () => ({ ok: false, status: 503 }),
+  }), { code: 'PODCAST_VOICE_MISSING' });
+
+  // 双人 5090 白名单：显式配置两个合法音色时通过
   const explicitHost = await resolvePc5090Voices({
     baseUrl: 'http://tts.test',
     voiceA: 'claudio',
@@ -780,16 +830,17 @@ test('音色选择、文稿标准化、切块与播放器辅助函数', async ()
     excludeVoices: ['owner_voice'],
     fetchFn: async () => ({ ok: true, json: async () => ({ reference_ids: ['claudio', 'owner_voice', 'host_b', 'host_c'] }) }),
   });
+  assert.equal(explicitHost.singleHost, false);
   assert.deepEqual(explicitHost.voices, ['claudio', 'host_c']);
 
-  const rejectExcludedEvenIfSet = await resolvePc5090Voices({
+  // 显式指定了被排除音色时直接报错中止，绝不自动替换成列表里的其他音色
+  await assert.rejects(() => resolvePc5090Voices({
     baseUrl: 'http://tts.test',
     voiceA: 'claudio',
     voiceB: 'owner_voice',
     excludeVoices: ['owner_voice'],
     fetchFn: async () => ({ ok: true, json: async () => ({ reference_ids: ['claudio', 'owner_voice', 'host_c'] }) }),
-  });
-  assert.deepEqual(rejectExcludedEvenIfSet.voices, ['claudio', 'host_c']);
+  }), { code: 'PODCAST_VOICE_EXCLUDED' });
 
   // 外置 profile.json 支持持久化音色配置（voiceA / voiceB / exclude）
   const profDir = tmp();
@@ -1120,7 +1171,7 @@ test('混合配音（5090 claudio + gemini:Orus）：解析、端到端 PCM 拼�
   }
 });
 
-test('写稿提示词与上线前内容检查：通用法律人视角、拦截内部业务/律所名/客户名/私事并脱敏汇总', () => {
+test('写稿提示词与轻量安全网检查：仅盯客户名与具体案号（外加外置词表），放行个人场景并脱敏汇总', () => {
   const prompt = buildScriptPrompt({
     sourceText: 'sample academic paper',
     domain: 'AI',
@@ -1133,24 +1184,26 @@ test('写稿提示词与上线前内容检查：通用法律人视角、拦截�
   assert.match(prompt, /具体客户名称/);
   assert.match(prompt, /私事/);
 
+  // 轻量内置规则只保留客户与未公开案件 + 具体案号
+  assert.deepEqual(BUILTIN_CONTENT_RULES.map((r) => r.id), ['client-case-private', 'court-case-number']);
+
   const dir = tmp();
   try {
     const blocklistFile = path.join(dir, 'content-blocklist.txt');
     fs.writeFileSync(blocklistFile, [
-      '# 私有敏感词表测试',
-      '律所名:星辰示例律所',
+      '# 私有客户词表测试',
       '客户名:蓝海示例科技',
-      '个人产品:内部看板测试名',
+      '客户名:星海示例集团',
       '单', // 少于 2 字自动忽略
     ].join('\n'), { mode: 0o600 });
 
     const loaded = loadContentBlocklist({ dir });
     assert.equal(loaded.exists, true);
-    assert.equal(loaded.entries.length, 3);
+    assert.equal(loaded.entries.length, 2);
 
-    // 1. 干净通用法律人稿件 -> 通过
+    // 1. 不含客户名与案号的稿件（哪怕提及个人工作/本地设备/律所泛称）-> 通过
     const cleanEp = makeSampleEpisode({
-      summary: '拆解梯度下降与反向传播原理，帮助律师与法律团队在合同审查和文书辅助场景里评估微调与知识库检索的成本边界。',
+      summary: '拆解梯度下降与反向传播原理，结合本地推理盒子与律所日常场景讲清模型微调的成本边界。',
       publicPublish: true,
     });
     const cleanScript = {
@@ -1160,7 +1213,7 @@ test('写稿提示词与上线前内容检查：通用法律人视角、拦截�
         {
           title: '怎么用到工作与决策里',
           turns: [
-            { speaker: 'A', text: '在法律实务中，不少律师团队和很多大型律师事务所会思考要不要拿历史合同范本做微调，还是先搭检索增强。' },
+            { speaker: 'A', text: '在法律实务中，我们律所和自己做的软件都会思考要不要拿历史文档做微调。' },
             { speaker: 'B', text: '从反向传播的底层规律看，数据质量和评估标准比盲目堆样本重要得多。' },
           ],
         },
@@ -1169,11 +1222,11 @@ test('写稿提示词与上线前内容检查：通用法律人视角、拦截�
     const okScan = scanPodcastContent({ episode: cleanEp, script: cleanScript, dir });
     assert.equal(okScan.passed, true);
     assert.equal(okScan.hits.length, 0);
-    assert.equal(okScan.blocklistCount, 3);
+    assert.equal(okScan.blocklistCount, 2);
 
-    // 2. 命中内置规则：简介提「律所十年」、台词提「我们律所」「所里」「具体案号」「个人私事」「业余写代码」
+    // 2. 命中内置规则（具体案号、在办/未公开客户案件）+ 外置客户名
     const dirtyEp = makeSampleEpisode({
-      summary: '结合律所十年文书归档场景讲模型微调，帮所里避开踩坑。',
+      summary: '复盘一起在办案件的检索策略。',
     });
     const dirtyScript = {
       id: dirtyEp.id,
@@ -1182,36 +1235,37 @@ test('写稿提示词与上线前内容检查：通用法律人视角、拦截�
         {
           title: '第四章',
           turns: [
-            { speaker: 'A', text: '我们律所在办案件（2026）沪01民终1234号里遇到过长文档问题，我太太也常听。' },
-            { speaker: 'B', text: '而且我在家里盒子和业余写代码时也测过，蓝海示例科技和星辰示例律所的合作项目里用过内部看板测试名。' },
-            { speaker: 'A', text: '星河示范律师事务所也有类似讨论。' },
+            { speaker: 'A', text: '我们在（2026）沪01民终1234号里查过类似材料，涉及蓝海示例科技的合同争议。' },
+            { speaker: 'B', text: '未公开案件和客户卷宗绝不能原样念出来。' },
           ],
         },
       ],
     };
     const badScan = scanPodcastContent({ episode: dirtyEp, script: dirtyScript, dir });
     assert.equal(badScan.passed, false);
-    assert.ok(badScan.categories.includes('律所内部业务'));
-    assert.ok(badScan.categories.includes('律所内部指代'));
-    assert.ok(badScan.categories.includes('具体律所名'));
     assert.ok(badScan.categories.includes('具体案号'));
-    assert.ok(badScan.categories.includes('个人私事与家人'));
-    assert.ok(badScan.categories.includes('私有产品与内部部署'));
-    assert.ok(badScan.categories.includes('律所名'));
+    assert.ok(badScan.categories.includes('客户与未公开案件'));
     assert.ok(badScan.categories.includes('客户名'));
-    assert.ok(badScan.categories.includes('个人产品'));
 
-    // 脱敏汇总只含分类与字段位置，绝不把客户名/律所名原文写进汇总
+    // 脱敏汇总只含分类与字段位置，绝不把客户名/案号原文写进汇总
     const summary = summarizeContentHits(badScan.hits);
     assert.ok(!summary.includes('蓝海示例科技'));
-    assert.ok(!summary.includes('星辰示例律所'));
-    assert.ok(!summary.includes('内部看板测试名'));
+    assert.ok(!summary.includes('1234'));
     assert.match(summary, /命中/);
 
-    // 3. 下期预告过滤
+    // 3. brief.json 安全网检查同样生效
+    const dirtyBrief = scanBriefContent({
+      brief: { pitch: '测试底稿', verifiedFacts: [{ fact: '涉及星海示例集团与（2026）京01民初99号', quote: 'x' }] },
+      dir,
+    });
+    assert.equal(dirtyBrief.passed, false);
+    assert.ok(dirtyBrief.categories.includes('具体案号'));
+    assert.ok(dirtyBrief.categories.includes('客户名'));
+    assert.equal(scanBriefContent({ brief: { pitch: '神经网络梯度下降原理' }, dir }).passed, true);
+
+    // 4. 预告安全网扫描
     assert.equal(scanUpcomingTopic({ title: 'Transformer 与长合同阅读', why: '理解注意力机制与上下文窗口开销' }, { dir }).passed, true);
-    assert.equal(scanUpcomingTopic({ title: 'SFT 指令微调', why: '避免拿十年归档文书盲目做全量微调' }, { dir }).passed, false);
-    assert.equal(scanUpcomingTopic({ title: '星辰示例律所案例', why: '分享内部经验' }, { dir }).passed, false);
+    assert.equal(scanUpcomingTopic({ title: '蓝海示例科技争议复盘', why: '复盘（2026）沪01民终1234号' }, { dir }).passed, false);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -1245,19 +1299,19 @@ test('公用版只读接入每周听讲：沿用邀请鉴权、8099 只读脱敏
     });
     store.saveProgress('2026-12-10-ai-01', { positionSec: 120, playbackRate: 1.25 });
 
-    // 2. 未带 publicPublish 的老期数（默认拒绝，绝不出现在公用版）
+    // 2. 未显式设 publicPublish=false 的期数在单源模式下同样对受邀听众可见
     store.saveEpisode(makeSampleEpisode({
       id: '2026-12-09-legacy',
       date: '2026-12-09',
-      title: '旧版未复检节目',
+      title: '单源常规节目',
     }), fakeMp3, { strictKnowledge: true });
 
-    // 3. publicPublish=false 被内容检查拦截的期数（个人版可见，公用版 404）
+    // 3. 显式标记 publicPublish=false 的期数隐藏（个人版可见，公用版 404）；含案号用于 --check 告警测试
     store.saveEpisode(makeSampleEpisode({
       id: '2026-12-09-blocked',
       date: '2026-12-09',
-      title: '命中敏感词期数',
-      summary: '涉及我们律所内部归档数据的分析。',
+      title: '手动隐藏期数',
+      summary: '复盘（2026）沪01民终1234号在办案件的检索思路。',
       publicPublish: false,
     }), fakeMp3, { strictKnowledge: true });
 
@@ -1331,19 +1385,20 @@ test('公用版只读接入每周听讲：沿用邀请鉴权、8099 只读脱敏
       assert.equal((await fetch(`${base}/api/podcasts/2026-12-10-ai-01`)).status, 401);
       assert.equal((await fetch(`${base}/api/podcasts/2026-12-10-ai-01/audio`)).status, 401);
 
-      // 已登录读列表：只见已过审的 1 期，不含试音、不含 cost/ttsProvider/voices/progress，预告过滤掉含「十年归档」的条目
+      // 已登录读列表：单源模式下可见全部未隐藏期数（2 期），不含试音、不含 cost/ttsProvider/voices/progress
       const listRes = await fetch(`${base}/api/podcasts`, { headers: authHeaders });
       assert.equal(listRes.status, 200);
       const listJson = await listRes.json();
       assert.equal(listJson.ok, true);
-      assert.equal(listJson.episodes.length, 1);
+      assert.equal(listJson.episodes.length, 2);
       assert.equal(listJson.episodes[0].id, '2026-12-10-ai-01');
+      assert.equal(listJson.episodes[1].id, '2026-12-09-legacy');
       assert.equal('audition' in listJson, false);
       assert.equal('cost' in listJson.episodes[0], false);
       assert.equal('ttsProvider' in listJson.episodes[0], false);
       assert.equal('voices' in listJson.episodes[0], false);
       assert.equal('progress' in listJson.episodes[0], false);
-      assert.deepEqual(listJson.upcoming.map((u) => u.title), ['Transformer 与长合同阅读', '锚定效应与谈判心理']);
+      assert.deepEqual(listJson.upcoming.map((u) => u.title), ['Transformer 与长合同阅读', 'SFT 指令微调']);
 
       // 已登录读详情：有章节/名词卡/论文/带版本音频地址，无私有字段
       const detailRes = await fetch(`${base}/api/podcasts/2026-12-10-ai-01`, { headers: authHeaders });
@@ -1359,8 +1414,7 @@ test('公用版只读接入每周听讲：沿用邀请鉴权、8099 只读脱敏
       assert.equal('progress' in detailJson.episode, false);
       assert.equal('scriptFile' in detailJson.episode, false);
 
-      // 未过审 / 老版未标记 / 越权路径均 404
-      assert.equal((await fetch(`${base}/api/podcasts/2026-12-09-legacy`, { headers: authHeaders })).status, 404);
+      // 显式隐藏（publicPublish=false）/ 越权路径均 404
       assert.equal((await fetch(`${base}/api/podcasts/2026-12-09-blocked`, { headers: authHeaders })).status, 404);
       assert.equal((await fetch(`${base}/api/podcasts/2026-12-09-blocked/audio`, { headers: authHeaders })).status, 404);
       assert.equal((await fetch(`${base}/api/podcasts/..%2Fprogress`, { headers: authHeaders })).status, 404);
@@ -1403,16 +1457,13 @@ test('公用版只读接入每周听讲：沿用邀请鉴权、8099 只读脱敏
       // 零额外额度/费用消耗
       assert.equal(consumeCalls, 0);
 
-      // 实时词表二次防线：后来往 content-blocklist.txt 新增敏感词，已过审期数立刻对公用版下线
-      fs.writeFileSync(path.join(dir, 'content-blocklist.txt'), '自定义拦截:公开音频课程\n', { mode: 0o600 });
+      // 轻量安全网：词表命中时仅告警，不阻断公用版读取与音频播放
+      fs.writeFileSync(path.join(dir, 'content-blocklist.txt'), '客户名:公开音频课程\n', { mode: 0o600 });
       const afterBlockList = await (await fetch(`${base}/api/podcasts`, { headers: authHeaders })).json();
-      assert.equal(afterBlockList.episodes.length, 0);
-      assert.equal((await fetch(`${base}/api/podcasts/2026-12-10-ai-01`, { headers: authHeaders })).status, 404);
-      assert.equal((await fetch(`${base}/api/podcasts/2026-12-10-ai-01/audio`, { headers: authHeaders })).status, 404);
-
-      // 撤销临时测试词后恢复
-      fs.rmSync(path.join(dir, 'content-blocklist.txt'), { force: true });
+      assert.equal(afterBlockList.episodes.length, 2);
       assert.equal((await fetch(`${base}/api/podcasts/2026-12-10-ai-01`, { headers: authHeaders })).status, 200);
+      assert.equal((await fetch(`${base}/api/podcasts/2026-12-10-ai-01/audio`, { headers: authHeaders })).status, 200);
+      fs.rmSync(path.join(dir, 'content-blocklist.txt'), { force: true });
     } finally {
       pubServer.close();
       slotServer.close();
@@ -1479,7 +1530,7 @@ test('公用版只读接入每周听讲：沿用邀请鉴权、8099 只读脱敏
     const localBase = `http://127.0.0.1:${localServer.address().port}`;
     try {
       const lList = await (await fetch(`${localBase}/api/podcasts`, { headers: authHeaders })).json();
-      assert.equal(lList.episodes.length, 1);
+      assert.equal(lList.episodes.length, 2);
       const l206 = await fetch(`${localBase}/api/podcasts/2026-12-10-ai-01/audio`, {
         headers: { ...authHeaders, Range: 'bytes=0-3' },
       });
@@ -1522,5 +1573,1291 @@ test('公用版只读接入每周听讲：沿用邀请鉴权、8099 只读脱敏
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
     fs.rmSync(pubDir, { recursive: true, force: true });
+  }
+});
+
+test('代码引文核对与三档 readScope：区分 metadata_only、丢弃编造引文/仅题录挂载、管线回填 readScope 与 sources、二级调研分档', () => {
+  assert.equal(inferFallbackReadScope({ abstract: '' }), 'metadata_only');
+  assert.equal(inferFallbackReadScope({ abstract: 'Too short' }), 'metadata_only');
+  assert.equal(inferFallbackReadScope({ abstract: 'A substantial abstract describing backpropagation error gradients in neural networks.' }), 'abstract_only');
+
+  const sourceRecords = buildSourceRecords({
+    papers: [
+      {
+        title: 'Learning representations by back-propagating errors',
+        authors: ['David E. Rumelhart', 'Geoffrey E. Hinton', 'Ronald J. Williams'],
+        year: 1986,
+        url: 'https://doi.org/10.1038/323533a0',
+        readScope: 'metadata_only',
+        abstract: '',
+      },
+      {
+        title: 'Deep learning',
+        authors: ['Yann LeCun', 'Yoshua Bengio', 'Geoffrey E. Hinton'],
+        year: 2015,
+        url: 'https://doi.org/10.1038/nature14539',
+        readScope: 'fulltext',
+        fullText: 'By the late 1990s this system was reading over 10% of all the cheques in the United States. In practice, poor local minima are rarely a problem with large networks.',
+      },
+      {
+        title: 'SGD Survey',
+        authors: ['Y. Tian'],
+        year: 2023,
+        url: 'https://example.org/sgd-2023',
+        readScope: 'abstract_only',
+        abstract: 'Stochastic gradient descent remains the workhorse optimization algorithm for training modern deep neural networks.',
+      },
+    ],
+    deepResearchReport: 'A secondary synthesis notes that practical training pipelines frequently combine momentum with cosine schedules.',
+  });
+
+  assert.equal(sourceRecords.length, 4);
+  assert.equal(sourceRecords[0].readScope, 'metadata_only');
+  assert.equal(sourceRecords[1].readScope, 'fulltext');
+  assert.equal(sourceRecords[2].readScope, 'abstract_only');
+  assert.equal(sourceRecords[3].sourceType, 'secondary');
+  assert.equal(sourceRecords[3].readScope, 'secondary');
+
+  assert.equal(verifyQuoteInSourceText('By the late 1990s this system was reading over 10% of all the cheques in the United States.', sourceRecords[1].fullText).ok, true);
+  assert.equal(verifyQuoteInSourceText('This fabricated sentence never appeared in the source text.', sourceRecords[1].fullText).ok, false);
+
+  const { brief, droppedFacts } = verifyDigestFacts({
+    pitch: '测试底稿',
+    verifiedFacts: [
+      {
+        fact: '九十年代末神经网络读取全美超过 10% 支票',
+        sourceIndex: 2,
+        readScope: 'abstract_only', // 故意错填，代码应回填为 fulltext
+        quote: 'By the late 1990s this system was reading over 10% of all the cheques in the United States.',
+      },
+      {
+        fact: '编造的事实（原文搜不到）',
+        sourceIndex: 2,
+        quote: 'Only three samples are needed to converge every network perfectly.',
+      },
+      {
+        fact: '企图给 metadata_only 论文挂事实',
+        sourceIndex: 1,
+        quote: 'Learning representations by back-propagating errors',
+      },
+      {
+        fact: '摘要里找不到的引文企图挂到 abstract_only 论文',
+        sourceIndex: 3,
+        quote: 'This paragraph only existed in the locked PDF body, not the abstract.',
+      },
+      {
+        fact: 'SGD 是现代深度网络主力优化算法',
+        sourceIndex: 3,
+        quote: 'Stochastic gradient descent remains the workhorse optimization algorithm for training modern deep neural networks.',
+      },
+      {
+        fact: '二级调研提到动量与余弦调度',
+        sourceIndex: 4,
+        quote: 'practical training pipelines frequently combine momentum with cosine schedules',
+      },
+    ],
+    sources: [{ title: '模型伪造文献', url: 'https://fake.example.com/nope' }],
+  }, sourceRecords);
+
+  assert.equal(brief.verifiedFacts.length, 3);
+  assert.equal(droppedFacts.length, 3);
+  assert.ok(droppedFacts.some((d) => d.reason === 'quote_not_found'));
+  assert.ok(droppedFacts.some((d) => d.reason === 'metadata_only_no_facts'));
+  assert.ok(droppedFacts.some((d) => d.reason === 'quote_not_in_abstract'));
+  assert.equal(brief.verifiedFacts[0].readScope, 'fulltext');
+  assert.equal(brief.verifiedFacts[2].sourceType, 'secondary');
+  assert.equal(brief.verifiedFacts[2].readScope, 'secondary');
+  // sources 严格由管线回填，不含模型伪造文献与二级调研
+  assert.equal(brief.sources.length, 3);
+  assert.ok(!brief.sources.some((s) => s.url.includes('fake.example.com')));
+  assert.equal(brief.sources[0].readScope, 'metadata_only');
+});
+
+test('写后低温度事实复核（factCheckScript / runFactCheckGate）：坏 JSON 立刻入账、有错重写一次、仍错中止', async () => {
+  const dir = tmp();
+  try {
+    const budget = createBudgetGuard({ dir, monthlyCapUsd: 20 });
+    const sampleScript = {
+      title: '测试成稿',
+      summary: '一条简明提要。',
+      chapters: [{ title: '第一章', turns: [{ speaker: 'A', text: '神经网络在九十年代末读了超过 10% 支票。' }] }],
+      glossary: Array.from({ length: 10 }, (_, i) => ({ term: `词${i}`, en: `Term ${i}`, definition: '释义' })),
+      sources: [{ title: 'Deep learning', url: 'https://doi.org/10.1038/nature14539', readScope: 'fulltext' }],
+    };
+
+    // 1. 复核提示词包含核心 5 类事实检查
+    const fcPrompt = buildFactCheckPrompt({ sourceText: 'paper text', script: sampleScript });
+    assert.match(fcPrompt, /unsupported_fact/);
+    assert.match(fcPrompt, /invented_emotion_or_drama/);
+    assert.match(fcPrompt, /false_attribution/);
+
+    // 2. 坏 JSON 复核响应：HTTP 200 后在 JSON.parse 前即入账并记 failed_factcheck_parse
+    await assert.rejects(() => factCheckScript({
+      apiKey: 'secret-key',
+      sourceText: 'paper text',
+      script: sampleScript,
+      episodeId: 'ep-fc-bad',
+      budget,
+      fetchFn: async (_url, init) => {
+        assert.equal(JSON.parse(init.body).generationConfig.temperature, 0.1);
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            candidates: [{ content: { parts: [{ text: '{invalid json' }] } }],
+            usageMetadata: { promptTokenCount: 10_000, candidatesTokenCount: 500 },
+          }),
+        };
+      },
+    }), /已入账/);
+    assert.ok(budget.snapshot().monthSpentUsd > 0);
+    assert.match(fs.readFileSync(budget.costLogFile, 'utf8'), /status=failed_factcheck_parse/);
+
+    // 3. runFactCheckGate：首次复核报错 -> 带反馈重写一次 -> 二次复核通过
+    let writeCount = 0;
+    let seenFeedback = '';
+    let fcCount = 0;
+    const gateOk = await runFactCheckGate({
+      apiKey: 'secret-key',
+      sourceText: 'paper text',
+      budget,
+      writeFn: async ({ feedback }) => {
+        writeCount += 1;
+        seenFeedback = feedback;
+        return { script: sampleScript, cost: { usd: 0.1 } };
+      },
+      fetchFn: async () => {
+        fcCount += 1;
+        const payload = fcCount === 1
+          ? { passed: false, issues: [{ severity: 'error', type: 'invented_emotion_or_drama', excerpt: '判了死刑', reason: '原文无此说法', fix: '改为基本没人碰了' }] }
+          : { passed: true, issues: [] };
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            candidates: [{ content: { parts: [{ text: JSON.stringify(payload) }] } }],
+            usageMetadata: { promptTokenCount: 2000, candidatesTokenCount: 200 },
+          }),
+        };
+      },
+    });
+    assert.equal(writeCount, 2);
+    assert.equal(fcCount, 2);
+    assert.match(seenFeedback, /判了死刑/);
+    assert.equal(gateOk.factCheck.passed, true);
+
+    // 4. runFactCheckGate：重写后复核仍不通过 -> 抛 PODCAST_FACTCHECK_FAILED 中止
+    await assert.rejects(() => runFactCheckGate({
+      apiKey: 'secret-key',
+      sourceText: 'paper text',
+      budget,
+      writeFn: async () => ({ script: sampleScript, cost: { usd: 0.1 } }),
+      fetchFn: async () => ({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({
+          candidates: [{ content: { parts: [{ text: JSON.stringify({ passed: false, issues: [{ severity: 'error', type: 'false_attribution', excerpt: '论文比作调音台', reason: '原文只写了旋钮' }] }) }] } }],
+          usageMetadata: { promptTokenCount: 2000, candidatesTokenCount: 200 },
+        }),
+      }),
+    }), { code: 'PODCAST_FACTCHECK_FAILED' });
+
+    // 5. normalizeScriptPayload 优先使用管线注入的 injectedSources（不采用模型伪造的 sources）
+    const injected = normalizeScriptPayload({
+      title: '测试注入文献',
+      summary: '一段摘要。',
+      chapters: [{ title: '第一章', turns: [{ speaker: 'A', text: '台词' }] }],
+      glossary: Array.from({ length: 10 }, (_, i) => ({ term: `词${i}`, en: `T${i}`, definition: '释义' })),
+      sources: '模型错写成字符串',
+    }, {
+      kind: 'knowledge',
+      injectedSources: [{ title: 'Deep learning', url: 'https://doi.org/10.1038/nature14539', readScope: 'metadata_only' }],
+    });
+    assert.equal(injected.sources.length, 1);
+    assert.equal(injected.sources[0].readScope, 'metadata_only');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('synthesizeEpisodeAudio 严格音色白名单：排除名单为空拒绝运行、5090 不可用不静默换音色、独立 runDir 防临时片段覆盖', async () => {
+  const dir = tmp();
+  const prevVoiceA = process.env.PODCAST_VOICE_A;
+  const prevVoiceB = process.env.PODCAST_VOICE_B;
+  const prevExcl = process.env.PODCAST_EXCLUDE_VOICES;
+  delete process.env.PODCAST_VOICE_A;
+  delete process.env.PODCAST_VOICE_B;
+  delete process.env.PODCAST_EXCLUDE_VOICES;
+  try {
+    const chapters = [{ title: '第一章', turns: [{ speaker: 'A', text: '测试第一句。' }] }];
+
+    // 1. 排除名单为空 -> 立刻抛 PODCAST_EXCLUDE_LIST_EMPTY，不碰 5090
+    let waited = 0;
+    await assert.rejects(() => synthesizeEpisodeAudio({
+      chapters,
+      outputPath: path.join(dir, 'no-excl.mp3'),
+      workDir: path.join(dir, 'w1'),
+      dataDir: dir,
+      singleHost: true,
+      voiceConfig: { voiceA: 'claudio', voiceB: '', exclude: [] },
+      waitForPc5090Fn: async () => { waited += 1; return { ready: true }; },
+    }), { code: 'PODCAST_EXCLUDE_LIST_EMPTY' });
+    assert.equal(waited, 0);
+
+    // 2. 纯 5090 单人模式：5090 不可用时抛 PODCAST_PC5090_UNAVAILABLE，绝不静默切 Gemini 音色
+    let gemCalled = 0;
+    await assert.rejects(() => synthesizeEpisodeAudio({
+      chapters,
+      outputPath: path.join(dir, 'no-5090.mp3'),
+      workDir: path.join(dir, 'w2'),
+      dataDir: dir,
+      singleHost: true,
+      voiceConfig: { voiceA: 'claudio', voiceB: '', exclude: ['owner_voice'] },
+      geminiApiKey: 'test-key',
+      waitForPc5090Fn: async () => ({ ready: false, reason: '5090 offline' }),
+      fetchFn: async () => { gemCalled += 1; throw new Error('should not fallback'); },
+    }), { code: 'PODCAST_PC5090_UNAVAILABLE' });
+    assert.equal(gemCalled, 0);
+
+    // 3. 连续两次合成使用同一个父 workDir，各自独占不同 runDir
+    const ffmpegBin = findBinary('ffmpeg', 'FFMPEG_BIN');
+    assert.ok(ffmpegBin);
+    const { execFileSync } = await import('node:child_process');
+    const sampleMp3Path = path.join(dir, 'sample.mp3');
+    execFileSync(ffmpegBin, [
+      '-loglevel', 'error', '-y',
+      '-f', 'lavfi', '-i', 'sine=frequency=440:duration=0.4',
+      '-ar', '44100', '-ac', '1', '-c:a', 'libmp3lame', '-b:a', '128k',
+      sampleMp3Path,
+    ]);
+    const sampleMp3Buf = fs.readFileSync(sampleMp3Path);
+    const sharedWork = path.join(dir, 'shared');
+    const runOne = (out) => synthesizeEpisodeAudio({
+      chapters,
+      outputPath: path.join(dir, out),
+      workDir: sharedWork,
+      dataDir: dir,
+      singleHost: true,
+      pc5090Cfg: { baseUrl: 'http://tts.test' },
+      voiceConfig: { voiceA: 'claudio', voiceB: '', exclude: ['owner_voice'] },
+      djCheckFn: async () => ({ active: false }),
+      waitForPc5090Fn: async () => ({ ready: true }),
+      sleepFn: async () => {},
+      fetchFn: async (url) => {
+        if (String(url).endsWith('/v1/references/list')) {
+          return { ok: true, json: async () => ({ reference_ids: ['claudio', 'owner_voice'] }) };
+        }
+        return { ok: true, arrayBuffer: async () => sampleMp3Buf };
+      },
+    });
+    const r1 = await runOne('one.mp3');
+    const r2 = await runOne('two.mp3');
+    assert.notEqual(r1.runDir, r2.runDir);
+    assert.deepEqual(r1.voices, ['claudio']);
+  } finally {
+    if (prevVoiceA === undefined) delete process.env.PODCAST_VOICE_A;
+    else process.env.PODCAST_VOICE_A = prevVoiceA;
+    if (prevVoiceB === undefined) delete process.env.PODCAST_VOICE_B;
+    else process.env.PODCAST_VOICE_B = prevVoiceB;
+    if (prevExcl === undefined) delete process.env.PODCAST_EXCLUDE_VOICES;
+    else process.env.PODCAST_EXCLUDE_VOICES = prevExcl;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ===========================
+// 听讲 v3 测试（对应实施清单第 1–12 项）
+// ===========================
+
+test('v3 钉住来源（fetchPinnedSources / gatherTopicPapers）：PDF 与网页均成 fulltext、pinnedOnly 不查学术库、取不到降 metadata_only、私网被拒', async () => {
+  const dir = tmp();
+  try {
+    const longBody = 'This is a verified experimental sentence describing staged learning mechanisms. '.repeat(35);
+    const fakePdfBytes = Buffer.from(`%PDF-1.4\n${'0'.repeat(3000)}`);
+    const publicLookup = async () => [{ address: '93.184.216.34', family: 4 }];
+    const fetchedUrls = [];
+
+    const mockFetch = async (url) => {
+      fetchedUrls.push(String(url));
+      if (String(url).endsWith('.pdf')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: (k) => (k.toLowerCase() === 'content-type' ? 'application/pdf' : null) },
+          arrayBuffer: async () => fakePdfBytes,
+        };
+      }
+      if (String(url).includes('interview')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: (k) => (k.toLowerCase() === 'content-type' ? 'text/html; charset=utf-8' : null) },
+          arrayBuffer: async () => Buffer.from(`<html><head><title>Interview</title></head><body><p>${longBody}</p></body></html>`, 'utf8'),
+        };
+      }
+      if (String(url).includes('missing')) {
+        return { ok: false, status: 404, headers: { get: () => null }, arrayBuffer: async () => Buffer.alloc(0) };
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    };
+
+    const pinned = await fetchPinnedSources([
+      { url: 'https://example.org/paper.pdf', kind: 'paper', title: 'Sample Paper', authors: 'A. Author', year: 2024 },
+      { url: 'https://example.org/interview', kind: 'background', title: 'Author Interview', authors: 'A. Author', year: 2025 },
+      { url: 'https://example.org/missing', kind: 'paper', title: 'Missing Paper', authors: 'B. Author', year: 2020 },
+    ], {
+      workDir: dir,
+      fetchFn: mockFetch,
+      lookupFn: publicLookup,
+      extractPdfFn: () => `hyphen-\nated word. ${longBody}`,
+    });
+
+    assert.equal(pinned.length, 3);
+    assert.equal(pinned[0].readScope, 'fulltext');
+    assert.equal(pinned[0].pinned, true);
+    assert.equal(pinned[0].kind, 'paper');
+    assert.equal(pinned[0].role, 'pinned');
+    assert.ok(pinned[0].searchableText.includes('hyphenated word'));
+    assert.equal(pinned[1].readScope, 'fulltext');
+    assert.equal(pinned[1].kind, 'background');
+    assert.equal(pinned[2].readScope, 'metadata_only');
+
+    // 背景史料格式化带明确类型标注
+    const recs = buildSourceRecords({ papers: pinned });
+    const formatted = formatSourceRecordsForPrompt(recs);
+    assert.match(formatted, /类型：背景史料（本人自述或官方文件，不是论文）/);
+
+    // pinnedOnly=true 时不请求 OpenAlex / Semantic Scholar / arXiv，且无 seminalHint 也不报错
+    fetchedUrls.length = 0;
+    const onlyPinned = await gatherTopicPapers({
+      domain: 'AI',
+      title: '测试钉住题',
+      seminalHint: 'Nonexistent 1999 Paper',
+      pinnedOnly: true,
+      pinnedSources: [{ url: 'https://example.org/interview', kind: 'background', title: 'Author Interview', year: 2025 }],
+    }, {
+      workDir: dir,
+      fetchFn: mockFetch,
+      lookupFn: publicLookup,
+    });
+    assert.equal(onlyPinned.length, 1);
+    assert.equal(onlyPinned[0].readScope, 'fulltext');
+    assert.ok(fetchedUrls.every((u) => !u.includes('openalex.org') && !u.includes('semanticscholar.org') && !u.includes('arxiv.org')));
+
+    // 私网地址直接拒绝抛错，不降级成 metadata_only
+    await assert.rejects(() => fetchPinnedSources([
+      { url: 'http://127.0.0.1/secret.pdf', kind: 'paper', title: 'Internal' },
+    ], { workDir: dir, fetchFn: mockFetch, lookupFn: publicLookup }), /红线拦截/);
+    await assert.rejects(() => fetchPinnedSources([
+      { url: 'https://private.example.org/doc', kind: 'background', title: 'Rebind' },
+    ], {
+      workDir: dir,
+      fetchFn: mockFetch,
+      lookupFn: async () => [{ address: ['192', '168', '1', '10'].join('.'), family: 4 }],
+    }), /红线拦截/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('v3 全文不截断：原句在第 50,000 字符之后，verifyDigestFacts 依然命中', () => {
+  const filler = 'Background methodology text repeated cleanly for testing length boundaries. '.repeat(750); // ~57,000 chars
+  const tailQuote = 'Received 25 February; accepted 1 May 2015 in the final appendix section.';
+  const fullBody = `${filler}\n\n${tailQuote}`;
+  assert.ok(fullBody.indexOf(tailQuote) > 50_000);
+
+  const records = buildSourceRecords({
+    papers: [{
+      title: 'Long Review Paper',
+      authors: ['A. Author'],
+      year: 2015,
+      url: 'https://example.org/long-paper',
+      readScope: 'fulltext',
+      fullText: fullBody.slice(0, 45_000),
+      searchableText: fullBody,
+    }],
+  });
+  const { brief, droppedFacts } = verifyDigestFacts({
+    facts: [{ id: 'f33', fact: '论文于 2015 年 5 月被接收。', quote: tailQuote, sourceIndex: 1 }],
+    quotes: [],
+  }, records);
+  assert.equal(droppedFacts.length, 0);
+  assert.equal(brief.facts.length, 1);
+  assert.equal(brief.facts[0].id, 'f33');
+});
+
+test('v3 消化比对扩到四个数组与底稿过薄中止（verifyDigestFacts / assertBriefUsable）', async () => {
+  const records = buildSourceRecords({
+    papers: [
+      {
+        title: 'Primary Fulltext Paper',
+        authors: ['A. Researcher'],
+        year: 2024,
+        url: 'https://example.org/primary',
+        readScope: 'fulltext',
+        fullText: [
+          'The adjustable weights act like physical knobs controlling every output score.',
+          'Controlled experiments show modest gains under narrow laboratory conditions.',
+          'The core finding is that staged checks catch upstream errors before drafting.',
+        ].join(' '),
+      },
+      {
+        title: 'Metadata Only Citation',
+        authors: ['B. Historical'],
+        year: 1974,
+        url: 'https://example.org/meta-only',
+        readScope: 'metadata_only',
+        abstract: '',
+      },
+    ],
+    deepResearchReport: 'Secondary synthesis mentions that many teams adopt modular checks in production.',
+  });
+
+  const { brief, droppedFacts, droppedQuotes, droppedMetaphors, droppedLimits } = verifyDigestFacts({
+    form: 'biography',
+    formFallback: 'question',
+    formReason: '缺少当事人自述',
+    facts: [
+      { id: 'f1', fact: '分步检查在起草前拦住上游错误。', quote: 'The core finding is that staged checks catch upstream errors before drafting.', sourceIndex: 1 },
+      { id: 'f_bad', fact: '编造事实', quote: 'This fabricated quote does not exist anywhere in the text.', sourceIndex: 1 },
+    ],
+    quotes: [
+      { id: 'q1', who: '作者', quote: 'The core finding is that staged checks catch upstream errors before drafting.', zh: '核心发现是分步检查能在起草前拦住上游错误。', sourceIndex: 1 },
+      { id: 'q_fake', who: '作者', quote: 'Fabricated quote that never appeared in the source paper.', zh: '编造的原话。', sourceIndex: 1 },
+      { id: 'q_meta', who: '早期作者', quote: 'Metadata Only Citation title text', zh: '题录不能出引文。', sourceIndex: 2 },
+      { id: 'q_sec', who: '调研', quote: 'Secondary synthesis mentions that many teams adopt modular checks in production.', zh: '二手梳理不能出引文。', sourceIndex: 3 },
+    ],
+    sourceMetaphors: [
+      { what: '旋钮', quote: 'The adjustable weights act like physical knobs controlling every output score.', sourceIndex: 1 },
+      { what: '编造比方', quote: 'A giant mixing board with glowing red faders.', sourceIndex: 1 },
+    ],
+    limits: [
+      { limit: '仅限实验室窄条件', quote: 'Controlled experiments show modest gains under narrow laboratory conditions.', sourceIndex: 1 },
+      { limit: '编造边界', quote: 'The authors claimed it fails completely in winter.', sourceIndex: 1 },
+    ],
+    spine: [
+      { step: '第一步', factIds: ['f1'] },
+      { step: '被丢光的一步', factIds: ['f_bad'] },
+    ],
+  }, records);
+
+  assert.equal(brief.form, 'question');
+  assert.equal(brief.facts.length, 1);
+  assert.equal(droppedFacts.length, 1);
+  assert.equal(brief.quotes.length, 1);
+  assert.equal(droppedQuotes.length, 3);
+  assert.ok(droppedQuotes.some((q) => q.reason === 'quote_not_found'));
+  assert.ok(droppedQuotes.some((q) => q.reason === 'metadata_only_no_facts'));
+  assert.ok(droppedQuotes.some((q) => q.reason === 'secondary_source_forbidden'));
+  assert.equal(brief.sourceMetaphors.length, 1);
+  assert.equal(droppedMetaphors.length, 1);
+  assert.equal(brief.limits.length, 1);
+  assert.equal(droppedLimits.length, 1);
+
+  // 底稿只剩 10 条事实时抛出 PODCAST_BRIEF_TOO_THIN，且不调用写稿
+  let writeCalled = 0;
+  const thinBrief = {
+    facts: Array.from({ length: 10 }, (_, i) => ({ id: `f${i + 1}`, fact: 'x', quote: 'y' })),
+    quotes: [{ id: 'q1', zh: '一' }, { id: 'q2', zh: '二' }],
+    spine: [{ step: '一步', factIds: ['f1'] }],
+  };
+  assert.throws(() => {
+    assertBriefUsable(thinBrief, { quoteMode: 'voice' });
+    writeCalled += 1;
+  }, { code: 'PODCAST_BRIEF_TOO_THIN' });
+  assert.equal(writeCalled, 0);
+
+  // spine 某一步事实丢光也抛 PODCAST_BRIEF_TOO_THIN
+  const brokenSpine = {
+    facts: Array.from({ length: 16 }, (_, i) => ({ id: `f${i + 1}`, fact: 'x', quote: 'y' })),
+    quotes: [{ id: 'q1', zh: '一' }, { id: 'q2', zh: '二' }],
+    spine: [{ step: '有事实', factIds: ['f1'] }, { step: '全丢光', factIds: [] }],
+  };
+  assert.throws(() => assertBriefUsable(brokenSpine, { quoteMode: 'voice' }), { code: 'PODCAST_BRIEF_TOO_THIN' });
+
+  // generateDigest 温度 0.2 且坏 JSON 照实入账
+  const dir = tmp();
+  try {
+    const budget = createBudgetGuard({ dir, monthlyCapUsd: 20 });
+    await assert.rejects(() => generateDigest({
+      apiKey: 'secret-key',
+      domain: 'AI',
+      topicTitle: '测试',
+      mechanism: '机制',
+      form: 'question',
+      sourceText: 'material',
+      budget,
+      fetchFn: async (_u, init) => {
+        assert.equal(JSON.parse(init.body).generationConfig.temperature, 0.2);
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            candidates: [{ content: { parts: [{ text: '{bad' }] } }],
+            usageMetadata: { promptTokenCount: 10_000, candidatesTokenCount: 500 },
+          }),
+        };
+      },
+    }), /已入账/);
+    assert.ok(budget.snapshot().monthSpentUsd > 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('v3 normalizeScriptPayload：保留 v3 轮次元数据、滤非法 kind、4 张名词卡不抛错、缺省保持旧行为', () => {
+  const raw = {
+    form: 'question',
+    title: '测试标题',
+    summary: '简明摘要。',
+    chapters: [{
+      title: '第一章',
+      turns: [
+        { speaker: 'A', text: '冷开场。', kind: 'hook', factIds: ['f1'], pause: 'beat' },
+        { speaker: 'A', text: '非法标记测试。', kind: 'invented_kind', pause: 'huge' },
+        { speaker: 'B', text: '原文引文。', quoteId: 'q1' },
+      ],
+    }],
+    glossary: Array.from({ length: 4 }, (_, i) => ({ term: `词${i}`, en: `Term ${i}`, definition: '解释' })),
+    carry: { oneLine: '一句', recapQuestion: '回问', recapAnswer: '答案', roadQuestion: '路上想' },
+    sources: [{ title: '伪造来源', url: 'https://fake.example.org/x' }],
+  };
+
+  const v3 = normalizeScriptPayload(raw, {
+    kind: 'knowledge',
+    formatVersion: 3,
+    injectedSources: [{ title: '真实来源', url: 'https://example.org/real', readScope: 'fulltext', kind: 'background' }],
+  });
+  assert.equal(v3.formatVersion, 3);
+  assert.equal(v3.chapters[0].turns[0].kind, 'hook');
+  assert.deepEqual(v3.chapters[0].turns[0].factIds, ['f1']);
+  assert.equal(v3.chapters[0].turns[0].pause, 'beat');
+  assert.equal('kind' in v3.chapters[0].turns[1], false);
+  assert.equal('pause' in v3.chapters[0].turns[1], false);
+  assert.equal(v3.chapters[0].turns[2].quoteId, 'q1');
+  assert.equal(v3.glossary.length, 4);
+  assert.equal(v3.carry.oneLine, '一句');
+  assert.equal(v3.sources.length, 1);
+  assert.equal(v3.sources[0].kind, 'background');
+
+  // 少于 3 张名词卡只给 warnings 不抛错
+  const fewV3 = normalizeScriptPayload({ ...raw, glossary: raw.glossary.slice(0, 2) }, { kind: 'knowledge', formatVersion: 3 });
+  assert.ok(Array.isArray(fewV3.warnings) && fewV3.warnings.length > 0);
+
+  // formatVersion 缺省时保持旧行为：少于 10 张名词卡抛错，且轮次只留 speaker + text
+  assert.throws(() => normalizeScriptPayload(raw, { kind: 'knowledge' }), /名词卡数量不足/);
+  const legacy = normalizeScriptPayload({
+    ...raw,
+    glossary: Array.from({ length: 10 }, (_, i) => ({ term: `词${i}`, en: `T${i}`, definition: '释义' })),
+  }, { kind: 'knowledge' });
+  assert.deepEqual(Object.keys(legacy.chapters[0].turns[0]).sort(), ['speaker', 'text']);
+});
+
+test('v3 文稿检查（lintScript）：中性合成短稿 0 错误、逐条拦截 L2/L4/L5/L7/L8/L9/L10、旧样稿过不了 L5', () => {
+  const fxPath = path.resolve(import.meta.dirname, 'fixtures/podcast-v3-fixture.json');
+  const fx = JSON.parse(fs.readFileSync(fxPath, 'utf8'));
+  const clone = () => JSON.parse(JSON.stringify(fx.script));
+  const baseOpts = { minChars: 500, maxChars: 800, profileTerms: ['示例职业', '示例设备'] };
+
+  // 6. 好稿 0 错误
+  const okRes = lintScript(fx.script, fx.brief, baseOpts);
+  assert.equal(okRes.ok, true, `合成夹具应 0 错误，实际：${okRes.errors.join(' | ')}`);
+  assert.equal(okRes.errors.length, 0);
+
+  // 7. 逐条拦
+  // L2: 40 字长句
+  const sL2 = clone();
+  sL2.chapters[0].turns[1].text = '这是一个故意写得很长很长而且中间没有任何标点断句用来专门触发三十二字长句红线拦截规则的示例句子。';
+  assert.ok(lintScript(sL2, fx.brief, baseOpts).errors.some((e) => e.startsWith('L2')));
+
+  // L4a: B 轮改一个字
+  const sL4a = clone();
+  sL4a.chapters[0].turns[5].text = '把提取和表达分开，能减少错误在各阶段之间传播。';
+  assert.ok(lintScript(sL4a, fx.brief, baseOpts).errors.some((e) => e.startsWith('L4')));
+
+  // L4b: B 轮没有 quoteId
+  const sL4b = clone();
+  delete sL4b.chapters[0].turns[5].quoteId;
+  assert.ok(lintScript(sL4b, fx.brief, baseOpts).errors.some((e) => e.startsWith('L4')));
+
+  // L4c: 两条 B 相邻
+  const sL4c = clone();
+  sL4c.chapters[0].turns.push({ speaker: 'B', text: fx.brief.quotes[1].zh, quoteId: 'q2' });
+  assert.ok(lintScript(sL4c, fx.brief, baseOpts).errors.some((e) => e.includes('相邻')));
+
+  // L5: 大家好 / 下一期 / 你最近
+  for (const badWord of ['大家好，来看一下。', '下一期我们再聊。', '你最近也在想这事。']) {
+    const sL5 = clone();
+    sL5.chapters[1].turns[1].text = badWord;
+    assert.ok(lintScript(sL5, fx.brief, baseOpts).errors.some((e) => e.startsWith('L5')), `应拦 L5：${badWord}`);
+  }
+
+  // L7: 非 profile 轮次出现「你」+ 画像关键词
+  const sL7 = clone();
+  sL7.chapters[1].turns[1].text = '你在做示例职业的工作时也会遇到这个现象。';
+  assert.ok(lintScript(sL7, fx.brief, baseOpts).errors.some((e) => e.startsWith('L7')));
+
+  // L8a: 「论文说」没挂事实
+  const sL8a = clone();
+  sL8a.chapters[1].turns[1] = { speaker: 'A', text: '论文说这样拆分就能把全部问题解决。' };
+  assert.ok(lintScript(sL8a, fx.brief, baseOpts).errors.some((e) => e.startsWith('L8')));
+
+  // L8b: 「打个比方」没标 metaphor
+  const sL8b = clone();
+  delete sL8b.chapters[1].turns[3].kind;
+  assert.ok(lintScript(sL8b, fx.brief, baseOpts).errors.some((e) => e.startsWith('L8')));
+
+  // L9: 缺 road
+  const sL9 = clone();
+  sL9.chapters[3].turns = sL9.chapters[3].turns.filter((t) => t.kind !== 'road');
+  assert.ok(lintScript(sL9, fx.brief, baseOpts).errors.some((e) => e.startsWith('L9')));
+
+  // L10: inference 没明说
+  const sL10 = clone();
+  sL10.chapters[3].turns[0].text = '日常审阅长稿时，把核事实和改文风拆成两趟最稳妥。';
+  assert.ok(lintScript(sL10, fx.brief, baseOpts).errors.some((e) => e.startsWith('L10')));
+
+  // 8. 旧样稿点名句子（「判了死刑」「全慌了」）过不了 L5
+  const sOld = clone();
+  sOld.chapters[1].turns[1].text = '学术圈集体给它判了死刑，最聪明的一帮学者算完账全慌了。';
+  const oldRes = lintScript(sOld, fx.brief, baseOpts);
+  assert.equal(oldRes.ok, false);
+  assert.ok(oldRes.errors.some((e) => e.startsWith('L5') && e.includes('夸大')));
+  assert.match(formatLintFeedback(oldRes), /文稿检查/);
+});
+
+test('v3 runQualityGate：lint 重写过关、复核重写过关、三次仍不过抛 PODCAST_QUALITY_FAILED 且全量入账', async () => {
+  const fx = JSON.parse(fs.readFileSync(path.resolve(import.meta.dirname, 'fixtures/podcast-v3-fixture.json'), 'utf8'));
+  const lintOpts = { minChars: 500, maxChars: 800, profileTerms: ['示例职业'] };
+  const badLintScript = JSON.parse(JSON.stringify(fx.script));
+  badLintScript.chapters[1].turns[1].text = '大家好，欢迎收听今天的节目。';
+
+  const dir = tmp();
+  try {
+    // 1. lint 不过 → 重写一次 → 过，复核首过
+    const b1 = createBudgetGuard({ dir: path.join(dir, 'b1'), monthlyCapUsd: 20 });
+    let w1 = 0;
+    let seenLintFeedback = '';
+    const r1 = await runQualityGate({
+      apiKey: 'test-key',
+      brief: fx.brief,
+      lintOpts,
+      budget: b1,
+      writeFn: async ({ feedback }) => {
+        w1 += 1;
+        seenLintFeedback = feedback;
+        b1.addSpend(0.1);
+        return { script: w1 === 1 ? badLintScript : fx.script, cost: { usd: 0.1 } };
+      },
+      fetchFn: async () => ({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({
+          candidates: [{ content: { parts: [{ text: JSON.stringify({ passed: true, issues: [] }) }] } }],
+          usageMetadata: { promptTokenCount: 2000, candidatesTokenCount: 200 },
+        }),
+      }),
+    });
+    assert.equal(w1, 2);
+    assert.match(seenLintFeedback, /L5/);
+    assert.equal(r1.lint.ok, true);
+    assert.equal(r1.factCheck.passed, true);
+    assert.ok(b1.snapshot().monthSpentUsd > 0.2);
+
+    // 2. 复核不过 → 重写 → 过
+    const b2 = createBudgetGuard({ dir: path.join(dir, 'b2'), monthlyCapUsd: 20 });
+    let w2 = 0;
+    let fc2 = 0;
+    const r2 = await runQualityGate({
+      apiKey: 'test-key',
+      brief: fx.brief,
+      lintOpts,
+      budget: b2,
+      writeFn: async () => {
+        w2 += 1;
+        b2.addSpend(0.1);
+        return { script: fx.script, cost: { usd: 0.1 } };
+      },
+      fetchFn: async () => {
+        fc2 += 1;
+        const payload = fc2 === 1
+          ? { passed: false, issues: [{ severity: 'error', type: 'quote_altered', excerpt: 'x', reason: '引文改字', fix: '恢复原译' }] }
+          : { passed: true, issues: [] };
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            candidates: [{ content: { parts: [{ text: JSON.stringify(payload) }] } }],
+            usageMetadata: { promptTokenCount: 2000, candidatesTokenCount: 200 },
+          }),
+        };
+      },
+    });
+    assert.equal(w2, 2);
+    assert.equal(fc2, 2);
+    assert.equal(r2.factCheck.passed, true);
+
+    // 3. 三次都不过（第 1 次 lint 错 → 第 2 次过 lint 但复核错 → 第 3 次复核仍错）→ 抛 PODCAST_QUALITY_FAILED，写稿最多 3 次且全入账
+    const b3 = createBudgetGuard({ dir: path.join(dir, 'b3'), monthlyCapUsd: 20 });
+    let w3 = 0;
+    await assert.rejects(() => runQualityGate({
+      apiKey: 'test-key',
+      brief: fx.brief,
+      lintOpts,
+      budget: b3,
+      writeFn: async () => {
+        w3 += 1;
+        b3.addSpend(0.1);
+        return { script: w3 === 1 ? badLintScript : fx.script, cost: { usd: 0.1 } };
+      },
+      fetchFn: async () => ({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({
+          candidates: [{ content: { parts: [{ text: JSON.stringify({ passed: false, issues: [{ severity: 'error', type: 'unsupported_fact', excerpt: 'x', reason: '无依据' }] }) }] } }],
+          usageMetadata: { promptTokenCount: 2000, candidatesTokenCount: 200 },
+        }),
+      }),
+    }), { code: 'PODCAST_QUALITY_FAILED' });
+    assert.equal(w3, 3);
+    assert.ok(b3.snapshot().monthSpentUsd > 0.3);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('v3 停顿表与引文声开关（gapAfter / quoteVoice / PODCAST_GEMINI_STYLE / 旧格式 0.28s 兼容 / scriptSha256）', async () => {
+  // gapAfter 五种情况
+  assert.equal(gapAfter({ speaker: 'A', pause: 'beat' }, { speaker: 'A' }), GAPS.beat);
+  assert.equal(gapAfter({ speaker: 'A', pause: 'long' }, { speaker: 'A' }), GAPS.long);
+  assert.equal(gapAfter({ speaker: 'A' }, { speaker: 'B' }), GAPS.quoteIn);
+  assert.equal(gapAfter({ speaker: 'B' }, { speaker: 'A' }), GAPS.quoteOut);
+  assert.equal(gapAfter({ speaker: 'A' }, { speaker: 'A' }), GAPS.turn);
+
+  const ffmpegBin = findBinary('ffmpeg', 'FFMPEG_BIN');
+  assert.ok(ffmpegBin);
+  const dir = tmp();
+  const prevStyle = process.env.PODCAST_GEMINI_STYLE;
+  const prevVoiceA = process.env.PODCAST_VOICE_A;
+  const prevVoiceB = process.env.PODCAST_VOICE_B;
+  const prevExcl = process.env.PODCAST_EXCLUDE_VOICES;
+  delete process.env.PODCAST_GEMINI_STYLE;
+  delete process.env.PODCAST_VOICE_A;
+  delete process.env.PODCAST_VOICE_B;
+  delete process.env.PODCAST_EXCLUDE_VOICES;
+
+  try {
+    const { execFileSync } = await import('node:child_process');
+    const sampleMp3Path = path.join(dir, 'sample.mp3');
+    execFileSync(ffmpegBin, [
+      '-loglevel', 'error', '-y',
+      '-f', 'lavfi', '-i', 'sine=frequency=440:duration=0.4',
+      '-ar', '44100', '-ac', '1', '-c:a', 'libmp3lame', '-b:a', '128k',
+      sampleMp3Path,
+    ]);
+    const sampleMp3Buf = fs.readFileSync(sampleMp3Path);
+    const samplePcmBuf = Buffer.alloc(24000 * 2 * 0.4);
+    for (let i = 0; i < samplePcmBuf.length / 2; i += 1) {
+      samplePcmBuf.writeInt16LE(Math.round(Math.sin((2 * Math.PI * 220 * i) / 24000) * 6000), i * 2);
+    }
+
+    const v3Chapters = [{
+      title: '第一章',
+      turns: [
+        { speaker: 'A', text: '主讲引出[sigh]原话。', pause: 'beat' },
+        { speaker: 'B', text: '这是核对过的原话。', quoteId: 'q1' },
+        { speaker: 'A', text: '主讲接着讲。' },
+      ],
+    }];
+
+    // 1. quoteVoice=narrator：无需 Gemini key，不发任何 Gemini 请求，B 轮也用主讲音色，且句内标记被剥离
+    let gemHits = 0;
+    const pcBodies = [];
+    const narrRes = await synthesizeEpisodeAudio({
+      chapters: v3Chapters,
+      outputPath: path.join(dir, 'narr.mp3'),
+      workDir: path.join(dir, 'w-narr'),
+      dataDir: dir,
+      formatVersion: 3,
+      quoteVoice: 'narrator',
+      pc5090Cfg: { baseUrl: 'http://tts.test' },
+      voiceConfig: { voiceA: 'claudio', voiceB: 'gemini:Orus', exclude: ['owner_voice'] },
+      geminiApiKey: '',
+      djCheckFn: async () => ({ active: false }),
+      waitForPc5090Fn: async () => ({ ready: true }),
+      sleepFn: async () => {},
+      fetchFn: async (url, init = {}) => {
+        if (String(url).endsWith('/v1/references/list')) {
+          return { ok: true, json: async () => ({ reference_ids: ['claudio'] }) };
+        }
+        if (String(url).endsWith('/v1/tts')) {
+          pcBodies.push(JSON.parse(init.body));
+          return { ok: true, arrayBuffer: async () => sampleMp3Buf };
+        }
+        gemHits += 1;
+        throw new Error('narrator 模式不应请求 Gemini');
+      },
+    });
+    assert.equal(gemHits, 0);
+    assert.equal(pcBodies.length, 3);
+    assert.ok(pcBodies.every((b) => b.reference_id === 'claudio'));
+    assert.ok(!pcBodies[0].text.includes('[sigh]'));
+    assert.equal(narrRes.scriptSha256, computeChaptersSha256(v3Chapters));
+
+    // 2. quoteVoice=voice：默认带 speechMetadata.style；PODCAST_GEMINI_STYLE=0 时不带
+    const capturedGemBodies = [];
+    const runVoice = async (outName) => synthesizeEpisodeAudio({
+      chapters: v3Chapters,
+      outputPath: path.join(dir, outName),
+      workDir: path.join(dir, `w-${outName}`),
+      dataDir: dir,
+      formatVersion: 3,
+      quoteVoice: 'voice',
+      pc5090Cfg: { baseUrl: 'http://tts.test' },
+      voiceConfig: { voiceA: 'claudio', voiceB: 'gemini:Orus', exclude: ['owner_voice'] },
+      geminiApiKey: 'test-key',
+      djCheckFn: async () => ({ active: false }),
+      waitForPc5090Fn: async () => ({ ready: true }),
+      sleepFn: async () => {},
+      fetchFn: async (url, init = {}) => {
+        if (String(url).endsWith('/v1/references/list')) {
+          return { ok: true, json: async () => ({ reference_ids: ['claudio'] }) };
+        }
+        if (String(url).endsWith('/v1/tts')) {
+          return { ok: true, arrayBuffer: async () => sampleMp3Buf };
+        }
+        if (String(url).includes(':generateContent')) {
+          capturedGemBodies.push(JSON.parse(init.body));
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({
+              candidates: [{ content: { parts: [{ inlineData: { mimeType: 'audio/L16;codec=pcm;rate=24000', data: samplePcmBuf.toString('base64') } }] } }],
+              usageMetadata: { promptTokenCount: 50, candidatesTokenCount: 200 },
+            }),
+          };
+        }
+        throw new Error(`unexpected ${url}`);
+      },
+    });
+
+    await runVoice('voice-styled.mp3');
+    assert.ok(capturedGemBodies[0].contents[0].parts[0].speechMetadata?.style);
+
+    process.env.PODCAST_GEMINI_STYLE = '0';
+    await runVoice('voice-plain.mp3');
+    assert.equal(capturedGemBodies[1].contents[0].parts[0].speechMetadata, undefined);
+
+    // 3. 旧格式稿（不传 formatVersion）使用 0.28s 停顿静音文件
+    const legacyWork = path.join(dir, 'w-legacy');
+    const legacyRes = await synthesizeEpisodeAudio({
+      chapters: [{ title: '旧章', turns: [{ speaker: 'A', text: '一' }, { speaker: 'A', text: '二' }] }],
+      outputPath: path.join(dir, 'legacy.mp3'),
+      workDir: legacyWork,
+      dataDir: dir,
+      singleHost: true,
+      pc5090Cfg: { baseUrl: 'http://tts.test' },
+      voiceConfig: { voiceA: 'claudio', exclude: ['owner_voice'] },
+      djCheckFn: async () => ({ active: false }),
+      waitForPc5090Fn: async () => ({ ready: true }),
+      sleepFn: async () => {},
+      fetchFn: async (url) => {
+        if (String(url).endsWith('/v1/references/list')) return { ok: true, json: async () => ({ reference_ids: ['claudio'] }) };
+        return { ok: true, arrayBuffer: async () => sampleMp3Buf };
+      },
+    });
+    assert.equal(fs.existsSync(path.join(legacyRes.runDir, 'gap-0_28.mp3')), true);
+    assert.equal(fs.existsSync(path.join(legacyRes.runDir, 'gap-0_45.mp3')), false);
+  } finally {
+    if (prevStyle === undefined) delete process.env.PODCAST_GEMINI_STYLE;
+    else process.env.PODCAST_GEMINI_STYLE = prevStyle;
+    if (prevVoiceA === undefined) delete process.env.PODCAST_VOICE_A;
+    else process.env.PODCAST_VOICE_A = prevVoiceA;
+    if (prevVoiceB === undefined) delete process.env.PODCAST_VOICE_B;
+    else process.env.PODCAST_VOICE_B = prevVoiceB;
+    if (prevExcl === undefined) delete process.env.PODCAST_EXCLUDE_VOICES;
+    else process.env.PODCAST_EXCLUDE_VOICES = prevExcl;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('v3 课程表（importSeason / nextAfter / appendNextHook / listener.md）', () => {
+  const dir = tmp();
+  try {
+    const q = createTopicQueue({ dir });
+    const oldDone = q.add({ domain: 'AI', title: '旧第一期' });
+    q.markStatus(oldDone.id, 'done', { episodeId: '2026-12-09-ai-01' });
+    q.add({ domain: 'AI', title: '旧待讲题' });
+
+    const res = q.importSeason([
+      {
+        id: oldDone.id,
+        domain: 'AI',
+        title: '新第一期标题',
+        form: 'question',
+        mechanism: '反向传播机制',
+        pinnedSources: [{ url: 'https://example.org/p1.pdf', kind: 'paper', title: 'P1', year: 2015 }],
+        pinnedOnly: true,
+      },
+      {
+        id: 'mgmt-01',
+        domain: '管理',
+        title: '第二期管理题',
+        form: 'case',
+        mechanism: '心理安全机制',
+        pinnedSources: [{ url: 'https://example.org/b1', kind: 'background', title: 'B1', year: 2007 }],
+        pinnedOnly: true,
+        hook: '下一期换个方向，讲管理。',
+      },
+      {
+        id: 'psy-01',
+        domain: '心理',
+        title: '第三期心理题',
+        form: 'biography',
+        mechanism: '回归均值',
+        pinnedOnly: true,
+      },
+    ]);
+
+    assert.equal(res.keptDone, 1);
+    assert.equal(res.addedPending, 2);
+    assert.ok(res.backupFile && fs.existsSync(res.backupFile));
+    const list = q.list();
+    assert.equal(list.length, 3);
+    assert.equal(list[0].id, oldDone.id);
+    assert.equal(list[0].status, 'done');
+    assert.equal(list[0].episodeId, '2026-12-09-ai-01');
+    assert.equal(list[0].pinnedOnly, true);
+    assert.equal(list[1].id, 'mgmt-01');
+    assert.equal(list[1].status, 'pending');
+
+    // nextAfter 取对
+    assert.equal(q.nextAfter(oldDone.id)?.id, 'mgmt-01');
+    assert.equal(q.nextAfter('mgmt-01')?.id, 'psy-01');
+    assert.equal(q.nextAfter('psy-01'), null);
+
+    // appendNextHook：原样来自 hook；没有 hook 就不追加
+    const baseScript = { chapters: [{ title: '末章', turns: [{ speaker: 'A', text: '路上想？', kind: 'road' }] }] };
+    const withHook = appendNextHook(baseScript, q.nextAfter(oldDone.id).hook);
+    assert.equal(withHook.chapters[0].turns.length, 2);
+    assert.equal(withHook.chapters[0].turns[0].pause, 'beat');
+    assert.deepEqual(withHook.chapters[0].turns[1], { speaker: 'A', text: '下一期换个方向，讲管理。', kind: 'next' });
+    const noHook = appendNextHook(baseScript, q.nextAfter('mgmt-01').hook || '');
+    assert.equal(noHook.chapters[0].turns.length, 1);
+
+    // listener.md 解析与关键词抽取
+    fs.writeFileSync(path.join(dir, 'listener.md'), '听众画像第一行。\n听众画像第二行。\n关键词：示例职业, 派 AI, 示例设备\n');
+    const prof = loadPodcastProfile({ dir });
+    assert.equal(prof.listenerBlock, '听众画像第一行。\n听众画像第二行。');
+    assert.deepEqual(prof.profileTerms, ['示例职业', '派 AI', '示例设备']);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('v3 存取（4 张名词卡存盘 / toPublicEpisode 脱敏 / latestCarry 同方向 / clearProgress）', () => {
+  const dir = tmp();
+  try {
+    const store = createPodcastStore({ dir });
+    const fakeMp3 = Buffer.from('ID3\x03\x00\x00\x00\x00\x00\x00' + 'Z'.repeat(512));
+    const v3Glossary = Array.from({ length: 4 }, (_, i) => ({ term: `词${i + 1}`, en: `Term ${i + 1}`, definition: '释义' }));
+
+    const epAi = makeSampleEpisode({
+      id: '2026-12-09-ai-01',
+      date: '2026-12-09',
+      domain: 'AI',
+      formatVersion: 3,
+      form: 'question',
+      quoteVoice: 'voice',
+      scriptSha256: 'abc123deadbeef',
+      glossary: v3Glossary,
+      sources: [{ title: 'Bg', url: 'https://example.org/bg', readScope: 'fulltext', kind: 'background' }],
+      carry: {
+        oneLine: '带走的一句话',
+        recapQuestion: '回问问题',
+        recapAnswer: '回问答案',
+        roadQuestion: '路上想的问题？',
+      },
+    });
+    const epMgmt = makeSampleEpisode({
+      id: '2026-12-12-mgmt-01',
+      date: '2026-12-12',
+      domain: '管理',
+      formatVersion: 3,
+      form: 'case',
+      glossary: v3Glossary,
+      carry: { oneLine: '管理带走一句', recapQuestion: '管理回问', recapAnswer: '管理答案', roadQuestion: '管理路上想？' },
+    });
+
+    const saved = store.saveEpisode(epAi, fakeMp3, {
+      script: { formatVersion: 3, chapters: [] },
+      brief: { formatVersion: 3, facts: [] },
+      strictKnowledge: true,
+    });
+    assert.equal(saved.formatVersion, 3);
+    assert.equal(fs.existsSync(path.join(dir, '2026-12-09-ai-01', 'brief.json')), true);
+    store.saveEpisode(epMgmt, fakeMp3, { strictKnowledge: true });
+
+    // toPublicEpisode 带 form、carry.oneLine/roadQuestion、sources[].kind，不带 recapAnswer/recapQuestion/scriptSha256/quoteVoice
+    const pub = toPublicEpisode(saved);
+    assert.equal(pub.form, 'question');
+    assert.equal(pub.carry.oneLine, '带走的一句话');
+    assert.equal(pub.carry.roadQuestion, '路上想的问题？');
+    assert.equal('recapQuestion' in pub.carry, false);
+    assert.equal('recapAnswer' in pub.carry, false);
+    assert.equal('scriptSha256' in pub, false);
+    assert.equal('quoteVoice' in pub, false);
+    assert.equal(pub.sources[0].kind, 'background');
+
+    // latestCarry 只取同方向且严格早于 beforeDate
+    assert.equal(store.latestCarry('AI', '2026-12-24')?.oneLine, '带走的一句话');
+    assert.equal(store.latestCarry('AI', '2026-12-09'), null);
+    assert.equal(store.latestCarry('管理', '2026-12-24')?.oneLine, '管理带走一句');
+    assert.equal(store.latestCarry('心理', '2026-12-24'), null);
+
+    // clearProgress 清掉进度
+    store.saveProgress('2026-12-09-ai-01', { positionSec: 320, playbackRate: 1.25 });
+    assert.equal(store.get('2026-12-09-ai-01').progress.positionSec, 320);
+    assert.equal(store.clearProgress('2026-12-09-ai-01'), true);
+    assert.equal(store.get('2026-12-09-ai-01').progress.positionSec, 0);
+    assert.equal(store.clearProgress('2026-12-09-ai-01'), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('PODCAST_TTS_FALLBACK_MODEL 仅在主模型返回 429/配额错误时触发，音色与白名单不变，非配额错不回退', async () => {
+  const dir = tmp();
+  const prevFallback = process.env.PODCAST_TTS_FALLBACK_MODEL;
+  const prevVoiceA = process.env.PODCAST_VOICE_A;
+  const prevVoiceB = process.env.PODCAST_VOICE_B;
+  const prevExcl = process.env.PODCAST_EXCLUDE_VOICES;
+  try {
+    delete process.env.PODCAST_VOICE_A;
+    delete process.env.PODCAST_VOICE_B;
+    delete process.env.PODCAST_EXCLUDE_VOICES;
+    process.env.PODCAST_TTS_FALLBACK_MODEL = 'gemini-3.8-flash-lite-tts';
+
+    const { execFileSync } = await import('node:child_process');
+    const ffmpegBin = findBinary('ffmpeg', 'FFMPEG_BIN');
+    const sampleMp3Path = path.join(dir, 'sample.mp3');
+    execFileSync(ffmpegBin, [
+      '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'sine=frequency=220:duration=0.4',
+      '-ar', '44100', '-ac', '1', '-c:a', 'libmp3lame', '-b:a', '128k', sampleMp3Path,
+    ]);
+    const sampleMp3Buf = fs.readFileSync(sampleMp3Path);
+    const samplePcm = Buffer.alloc(24000 * 2 * 0.4);
+    for (let i = 0; i < samplePcm.length / 2; i += 1) {
+      samplePcm.writeInt16LE(Math.round(Math.sin((2 * Math.PI * 220 * i) / 24000) * 6000), i * 2);
+    }
+    const samplePcmB64 = samplePcm.toString('base64');
+
+    const chapters = [{
+      title: '章一',
+      turns: [
+        { speaker: 'A', text: '主讲开场。' },
+        { speaker: 'B', text: '第一段引文原话。' },
+        { speaker: 'B', text: '第二段引文原话。' },
+      ],
+    }];
+
+    // 1. 主模型正常时：绝不调回退模型，ttsFallback 为 null
+    const normalUrls = [];
+    const resNormal = await synthesizeEpisodeAudio({
+      chapters,
+      outputPath: path.join(dir, 'normal.mp3'),
+      workDir: path.join(dir, 'work-normal'),
+      dataDir: dir,
+      formatVersion: 3,
+      quoteVoice: 'voice',
+      pc5090Cfg: { baseUrl: 'http://tts.test' },
+      voiceConfig: { voiceA: 'claudio', voiceB: 'gemini:Orus', exclude: ['owner_voice'] },
+      geminiApiKey: 'test-key',
+      djCheckFn: async () => ({ active: false }),
+      waitForPc5090Fn: async () => ({ ready: true }),
+      sleepFn: async () => {},
+      fetchFn: async (url) => {
+        const u = String(url);
+        if (u.endsWith('/v1/references/list')) return { ok: true, json: async () => ({ reference_ids: ['claudio'] }) };
+        if (u.endsWith('/v1/tts')) return { ok: true, arrayBuffer: async () => sampleMp3Buf };
+        normalUrls.push(u);
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            candidates: [{ content: { parts: [{ inlineData: { data: samplePcmB64, mimeType: 'audio/L16;rate=24000' } }] } }],
+            usageMetadata: { promptTokenCount: 20, candidatesTokenCount: 120 },
+          }),
+        };
+      },
+    });
+    assert.equal(resNormal.ttsProvider, 'pc5090+gemini-3.8-flash-tts');
+    assert.equal(resNormal.ttsFallback, null);
+    assert.equal(normalUrls.every((u) => u.includes('gemini-3.8-flash-tts:generateContent')), true);
+    assert.equal(normalUrls.some((u) => u.includes('flash-lite-tts')), false);
+
+    // 2. 主模型返回 429 配额错时：同音色 Orus 切至回退模型，返回 ttsFallback，且本期后续引文不再重复撞 429
+    const fbUrls = [];
+    const fbVoices = [];
+    const resFb = await synthesizeEpisodeAudio({
+      chapters,
+      outputPath: path.join(dir, 'fb.mp3'),
+      workDir: path.join(dir, 'work-fb'),
+      dataDir: dir,
+      formatVersion: 3,
+      quoteVoice: 'voice',
+      pc5090Cfg: { baseUrl: 'http://tts.test' },
+      voiceConfig: { voiceA: 'claudio', voiceB: 'gemini:Orus', exclude: ['owner_voice'] },
+      geminiApiKey: 'test-key',
+      djCheckFn: async () => ({ active: false }),
+      waitForPc5090Fn: async () => ({ ready: true }),
+      sleepFn: async () => {},
+      fetchFn: async (url, init) => {
+        const u = String(url);
+        if (u.endsWith('/v1/references/list')) return { ok: true, json: async () => ({ reference_ids: ['claudio'] }) };
+        if (u.endsWith('/v1/tts')) return { ok: true, arrayBuffer: async () => sampleMp3Buf };
+        fbUrls.push(u);
+        const body = JSON.parse(init.body);
+        fbVoices.push(body.generationConfig?.speechConfig?.voiceConfig?.prebuiltVoiceConfig?.voiceName);
+        if (u.includes('gemini-3.8-flash-tts:generateContent')) {
+          return {
+            ok: false,
+            status: 429,
+            text: async () => JSON.stringify({ error: { code: 429, status: 'RESOURCE_EXHAUSTED', message: 'Quota exceeded' } }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            candidates: [{ content: { parts: [{ inlineData: { data: samplePcmB64, mimeType: 'audio/L16;rate=24000' } }] } }],
+            usageMetadata: { promptTokenCount: 20, candidatesTokenCount: 120 },
+          }),
+        };
+      },
+    });
+    assert.equal(resFb.ttsProvider, 'pc5090+gemini-3.8-flash-lite-tts');
+    assert.deepEqual(resFb.voices, ['claudio', 'gemini:Orus']);
+    assert.equal(resFb.ttsFallback?.from, 'gemini-3.8-flash-tts');
+    assert.equal(resFb.ttsFallback?.to, 'gemini-3.8-flash-lite-tts');
+    assert.equal(fbUrls.filter((u) => u.includes('gemini-3.8-flash-tts:generateContent')).length, 1);
+    assert.equal(fbUrls.filter((u) => u.includes('gemini-3.8-flash-lite-tts:generateContent')).length, 2);
+    assert.deepEqual(fbVoices, ['Orus', 'Orus', 'Orus']);
+
+    // 3. 主模型返回非配额错（500）时：绝不切回退模型，直接报错中止
+    const errUrls = [];
+    await assert.rejects(() => synthesizeEpisodeAudio({
+      chapters,
+      outputPath: path.join(dir, 'err500.mp3'),
+      workDir: path.join(dir, 'work-500'),
+      dataDir: dir,
+      formatVersion: 3,
+      quoteVoice: 'voice',
+      pc5090Cfg: { baseUrl: 'http://tts.test' },
+      voiceConfig: { voiceA: 'claudio', voiceB: 'gemini:Orus', exclude: ['owner_voice'] },
+      geminiApiKey: 'test-key',
+      djCheckFn: async () => ({ active: false }),
+      waitForPc5090Fn: async () => ({ ready: true }),
+      sleepFn: async () => {},
+      fetchFn: async (url) => {
+        const u = String(url);
+        if (u.endsWith('/v1/references/list')) return { ok: true, json: async () => ({ reference_ids: ['claudio'] }) };
+        if (u.endsWith('/v1/tts')) return { ok: true, arrayBuffer: async () => sampleMp3Buf };
+        errUrls.push(u);
+        return { ok: false, status: 500, text: async () => 'Internal Server Error' };
+      },
+    }), /合成失败/);
+    assert.equal(errUrls.some((u) => u.includes('flash-lite-tts')), false);
+  } finally {
+    if (prevFallback === undefined) delete process.env.PODCAST_TTS_FALLBACK_MODEL;
+    else process.env.PODCAST_TTS_FALLBACK_MODEL = prevFallback;
+    if (prevVoiceA === undefined) delete process.env.PODCAST_VOICE_A;
+    else process.env.PODCAST_VOICE_A = prevVoiceA;
+    if (prevVoiceB === undefined) delete process.env.PODCAST_VOICE_B;
+    else process.env.PODCAST_VOICE_B = prevVoiceB;
+    if (prevExcl === undefined) delete process.env.PODCAST_EXCLUDE_VOICES;
+    else process.env.PODCAST_EXCLUDE_VOICES = prevExcl;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('5090 语音档被其他任务占用时排队等待不失败，且中途 503 重试恢复', async () => {
+  const dir = tmp();
+  const prevVoiceA = process.env.PODCAST_VOICE_A;
+  const prevVoiceB = process.env.PODCAST_VOICE_B;
+  const prevExcl = process.env.PODCAST_EXCLUDE_VOICES;
+  try {
+    delete process.env.PODCAST_VOICE_A;
+    delete process.env.PODCAST_VOICE_B;
+    delete process.env.PODCAST_EXCLUDE_VOICES;
+
+    // 1. waitForPc5090：外部任务占用 tts 档两次后释放，应等待而非失败或抢拉
+    let nowMs = 1000;
+    let occCalls = 0;
+    let gpuctlCalls = 0;
+    const waited = await waitForPc5090({
+      cfg: { baseUrl: 'http://127.0.0.1:18081' },
+      maxWaitMs: 300_000,
+      pollMs: 60_000,
+      djCheckFn: async () => ({ active: false }),
+      occupancyCheckFn: async () => {
+        occCalls += 1;
+        return occCalls <= 2
+          ? { busy: true, reason: '5090 正被其他任务登记占用（audio-drama）' }
+          : { busy: false, reason: '' };
+      },
+      ensureTunnelFn: async () => {},
+      laneStateFn: async () => 'up',
+      runGpuctlFn: async () => { gpuctlCalls += 1; },
+      sleepFn: async (ms) => { nowMs += ms; },
+      now: () => nowMs,
+    });
+    assert.equal(waited.ready, true);
+    assert.equal(occCalls, 3);
+    assert.equal(gpuctlCalls, 0);
+
+    // 2. 合成中途 5090 返回 503 两次后恢复：应等待通道就绪并重试成功，不中止整期
+    const { execFileSync } = await import('node:child_process');
+    const ffmpegBin = findBinary('ffmpeg', 'FFMPEG_BIN');
+    const sampleMp3Path = path.join(dir, 'sample.mp3');
+    execFileSync(ffmpegBin, [
+      '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'sine=frequency=220:duration=0.4',
+      '-ar', '44100', '-ac', '1', '-c:a', 'libmp3lame', '-b:a', '128k', sampleMp3Path,
+    ]);
+    const sampleMp3Buf = fs.readFileSync(sampleMp3Path);
+    let ttsAttempts = 0;
+    let rewaitCalls = 0;
+    const res = await synthesizeEpisodeAudio({
+      chapters: [{ title: '章一', turns: [{ speaker: 'A', text: '测试中途让路恢复。' }] }],
+      outputPath: path.join(dir, 'recovered.mp3'),
+      workDir: path.join(dir, 'work-rec'),
+      dataDir: dir,
+      formatVersion: 3,
+      quoteVoice: 'narrator',
+      pc5090Cfg: { baseUrl: 'http://tts.test' },
+      voiceConfig: { voiceA: 'claudio', exclude: ['owner_voice'] },
+      djCheckFn: async () => ({ active: false }),
+      occupancyCheckFn: async () => ({ busy: false, reason: '' }),
+      pc5090TurnRetryDelays: [1, 1, 1],
+      waitForPc5090Fn: async () => { rewaitCalls += 1; return { ready: true }; },
+      sleepFn: async () => {},
+      fetchFn: async (url) => {
+        if (String(url).endsWith('/v1/references/list')) return { ok: true, json: async () => ({ reference_ids: ['claudio'] }) };
+        ttsAttempts += 1;
+        if (ttsAttempts <= 2) return { ok: false, status: 503, text: async () => 'lane busy' };
+        return { ok: true, arrayBuffer: async () => sampleMp3Buf };
+      },
+    });
+    assert.equal(ttsAttempts, 3);
+    assert.equal(rewaitCalls, 2); // 首次进入 + 第 2 次 503 后重新等待通道
+    assert.equal(fs.existsSync(res.audioPath), true);
+  } finally {
+    if (prevVoiceA === undefined) delete process.env.PODCAST_VOICE_A;
+    else process.env.PODCAST_VOICE_A = prevVoiceA;
+    if (prevVoiceB === undefined) delete process.env.PODCAST_VOICE_B;
+    else process.env.PODCAST_VOICE_B = prevVoiceB;
+    if (prevExcl === undefined) delete process.env.PODCAST_EXCLUDE_VOICES;
+    else process.env.PODCAST_EXCLUDE_VOICES = prevExcl;
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

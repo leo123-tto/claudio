@@ -5,6 +5,9 @@
 //   查看课程表与预告：  node scripts/podcast-topics.mjs list [--data-dir <dir>]
 //   加一期新题目：      node scripts/podcast-topics.mjs add --domain AI --title "题目" [--why "为什么有用"] [--query "english keywords"] [--front]
 //   跳过某题：          node scripts/podcast-topics.mjs skip <topic-id>
+//   导入季表：          node scripts/podcast-topics.mjs import <season.json> [--data-dir <dir>]
+//   查看单题详情：      node scripts/podcast-topics.mjs show <topic-id> [--data-dir <dir>]
+import fs from 'node:fs';
 import path from 'node:path';
 import { config } from '../server/config.js';
 import { createBudgetGuard } from '../server/podcast-budget.js';
@@ -31,6 +34,8 @@ function parseArgs(argv) {
         '  node scripts/podcast-topics.mjs list [--data-dir <dir>]',
         '  node scripts/podcast-topics.mjs add --domain <AI|心理|管理|金融> --title "题目" [--why "..."] [--query "..."] [--front]',
         '  node scripts/podcast-topics.mjs skip <id>',
+        '  node scripts/podcast-topics.mjs import <season.json> [--data-dir <dir>]',
+        '  node scripts/podcast-topics.mjs show <id> [--data-dir <dir>]',
       ].join('\n'));
       process.exit(0);
     } else if (!a.startsWith('-')) {
@@ -84,6 +89,30 @@ async function main() {
     const updated = queue.markStatus(id, 'skipped');
     if (!updated) throw new Error(`未找到题目：${id}`);
     console.log(`已标记跳过：${updated.id} · ${updated.title}`);
+    return;
+  }
+
+  if (opts.cmd === 'import') {
+    const srcFile = opts.positional[0];
+    if (!srcFile) throw new Error('请指定季表 JSON 文件路径');
+    const abs = path.resolve(srcFile);
+    if (!fs.existsSync(abs)) throw new Error(`季表文件不存在：${abs}`);
+    const parsed = JSON.parse(fs.readFileSync(abs, 'utf8'));
+    const res = queue.importSeason(parsed);
+    console.log(`已导入季表：保留已完成 ${res.keptDone} 题，导入待讲 ${res.addedPending} 题，共 ${res.topics.length} 题${res.backupFile ? `（旧表已备份：${res.backupFile}）` : ''}`);
+    for (const [i, t] of res.topics.entries()) {
+      const mark = t.status === 'done' ? '✓' : t.status === 'skipped' ? '−' : '·';
+      console.log(`${String(i + 1).padStart(2, ' ')}. ${mark} [${t.domain}] ${t.id} (${t.form || '-'}) · ${t.title}`);
+    }
+    return;
+  }
+
+  if (opts.cmd === 'show') {
+    const id = opts.positional[0];
+    if (!id) throw new Error('请指定要查看的题目 id');
+    const item = queue.findById(id);
+    if (!item) throw new Error(`未找到题目：${id}`);
+    console.log(JSON.stringify(item, null, 2));
     return;
   }
 

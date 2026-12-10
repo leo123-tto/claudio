@@ -10,6 +10,30 @@ export const DOMAINS = ['AI', '心理', '管理', '金融'];
 const GEMINI_BASE = 'https://generativelanguage.googleapis.com/v1beta';
 
 export const DEFAULT_AUDIENCE = '一位希望系统掌握 AI、心理学、管理学与金融学核心知识的职场专业人士与团队管理者。';
+export const DEFAULT_LISTENER_BLOCK = '听众是一位不写代码的专业人士，下面用「你」称呼。除此之外对他一无所知，不要写任何关于他个人的话。';
+
+// 片尾接上下期预告（原样来自课程表下一题的 hook 字段；没有 hook 就不追加；前面停 0.9 秒 beat）。
+export function appendNextHook(script, hookText = '') {
+  const cleanHook = String(hookText || '').trim();
+  if (!cleanHook || !Array.isArray(script?.chapters) || script.chapters.length === 0) {
+    return script;
+  }
+  const chapters = script.chapters.map((ch) => ({
+    ...ch,
+    turns: Array.isArray(ch.turns) ? ch.turns.map((t) => ({ ...t })) : [],
+  }));
+  const lastChapter = chapters[chapters.length - 1];
+  const turns = lastChapter.turns;
+  if (turns.length && turns[turns.length - 1]?.kind === 'next') {
+    turns[turns.length - 1] = { speaker: 'A', text: cleanHook, kind: 'next' };
+  } else {
+    if (turns.length && !turns[turns.length - 1].pause) {
+      turns[turns.length - 1].pause = 'beat';
+    }
+    turns.push({ speaker: 'A', text: cleanHook, kind: 'next' });
+  }
+  return { ...script, chapters };
+}
 
 // 通用 AI 进阶主线 6 题（零个人或特定机构信息，可进公开仓）；个人定制落点由数据目录 profile.json 注入。
 export const DEFAULT_AI_TOPICS = [
@@ -76,9 +100,32 @@ function writeJsonAtomic(file, data) {
   }
 }
 
-// 从数据目录读取听众个人画像、领域落点与音色偏好（podcasts/profile.json，不进仓库）；不存在时回落通用默认。
+function parseListenerMarkdown(rawText) {
+  const lines = String(rawText || '').split(/\r?\n/);
+  const bodyLines = [];
+  const terms = [];
+  for (const line of lines) {
+    const m = line.trim().match(/^关键词[:：]\s*(.+)$/);
+    if (m) {
+      for (const piece of m[1].split(/[,，、]+/)) {
+        const clean = piece.trim();
+        if (clean) terms.push(clean);
+      }
+    } else {
+      bodyLines.push(line);
+    }
+  }
+  const listenerBlock = bodyLines.join('\n').trim();
+  return {
+    listenerBlock: listenerBlock || DEFAULT_LISTENER_BLOCK,
+    profileTerms: [...new Set(terms)],
+  };
+}
+
+// 从数据目录读取听众个人画像、领域落点、音色偏好（podcasts/profile.json）与 v3 画像（podcasts/listener.md，不进仓库）；不存在时回落通用默认。
 export function loadPodcastProfile({ dir = config.paths.podcasts } = {}) {
   const file = path.join(dir, 'profile.json');
+  const listenerFile = path.join(dir, 'listener.md');
   const raw = readJsonSafe(file, null);
   const audience = String(raw?.audience || '').trim() || DEFAULT_AUDIENCE;
   const domainFocus = {};
@@ -96,7 +143,14 @@ export function loadPodcastProfile({ dir = config.paths.podcasts } = {}) {
       ? rawVoices.exclude.map((s) => String(s || '').trim()).filter(Boolean)
       : [],
   };
-  return { file, audience, domainFocus, voices };
+  let listenerRaw = '';
+  try {
+    listenerRaw = fs.readFileSync(listenerFile, 'utf8');
+  } catch { /* 无 listener.md 时回落通用默认 */ }
+  const { listenerBlock, profileTerms } = listenerRaw.trim()
+    ? parseListenerMarkdown(listenerRaw)
+    : { listenerBlock: DEFAULT_LISTENER_BLOCK, profileTerms: [] };
+  return { file, listenerFile, audience, domainFocus, voices, listenerBlock, profileTerms };
 }
 
 export function normalizeDomain(input) {
@@ -185,7 +239,49 @@ export function createTopicQueue({ dir = config.paths.podcasts } = {}) {
     return load().find((t) => t.id === id) || null;
   }
 
-  function add({ domain, title, why = '', query = '', seminalHint = '', practiceFocus = '', front = false }) {
+  // 返回课程表里指定题目 id 之后的第一个待讲（pending）题目，用于片尾接下期预告。
+  function nextAfter(id) {
+    const topics = load();
+    const idx = topics.findIndex((t) => t.id === id);
+    if (idx < 0) return null;
+    return topics.slice(idx + 1).find((t) => t.status === 'pending') || null;
+  }
+
+  function normalizeExtraFields(item = {}) {
+    const out = {};
+    if (item.form) out.form = String(item.form).trim();
+    if (item.mechanism) out.mechanism = String(item.mechanism).trim();
+    if (Array.isArray(item.pinnedSources) && item.pinnedSources.length) {
+      out.pinnedSources = item.pinnedSources.map((s) => ({
+        url: String(s?.url || '').trim(),
+        ...(s?.fulltextUrl ? { fulltextUrl: String(s.fulltextUrl).trim() } : {}),
+        kind: s?.kind === 'background' ? 'background' : 'paper',
+        ...(s?.title ? { title: String(s.title).trim() } : {}),
+        ...(s?.authors ? { authors: s.authors } : {}),
+        ...(Number(s?.year) > 1900 ? { year: Number(s.year) } : {}),
+      })).filter((s) => s.url || s.fulltextUrl);
+    }
+    if (typeof item.pinnedOnly === 'boolean') out.pinnedOnly = item.pinnedOnly;
+    if (item.hook) out.hook = String(item.hook).trim();
+    if (Array.isArray(item.callbacks)) out.callbacks = item.callbacks.map((c) => String(c || '').trim()).filter(Boolean);
+    return out;
+  }
+
+  function add({
+    domain,
+    title,
+    why = '',
+    query = '',
+    seminalHint = '',
+    practiceFocus = '',
+    form = '',
+    mechanism = '',
+    pinnedSources = null,
+    pinnedOnly,
+    hook = '',
+    callbacks = null,
+    front = false,
+  }) {
     const d = normalizeDomain(domain);
     const cleanTitle = String(title || '').trim();
     if (!cleanTitle) throw new Error('题目不能为空');
@@ -199,6 +295,7 @@ export function createTopicQueue({ dir = config.paths.podcasts } = {}) {
       query: String(query || '').trim() || cleanTitle,
       seminalHint: String(seminalHint || '').trim(),
       ...(practiceFocus ? { practiceFocus: String(practiceFocus).trim() } : {}),
+      ...normalizeExtraFields({ form, mechanism, pinnedSources, pinnedOnly, hook, callbacks }),
       status: 'pending',
       episodeId: '',
       addedAt: new Date().toISOString(),
@@ -214,6 +311,73 @@ export function createTopicQueue({ dir = config.paths.podcasts } = {}) {
     return entry;
   }
 
+  // 导入新一季课程表：保留所有 done 条目；同 id 的 done 条目只更新新字段；其余传入题目按顺序作为新的 pending 列表；写前自动备份。
+  function importSeason(rawInput) {
+    const incoming = Array.isArray(rawInput)
+      ? rawInput
+      : (Array.isArray(rawInput?.topics) ? rawInput.topics : null);
+    if (!incoming || incoming.length === 0) {
+      throw new Error('季表不能为空（需为题目数组或 { topics: [...] }）');
+    }
+
+    let backupFile = '';
+    if (fs.existsSync(file)) {
+      const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
+      backupFile = `${file}.bak-${stamp}`;
+      fs.copyFileSync(file, backupFile);
+      try { fs.chmodSync(backupFile, 0o600); } catch { /* ignore */ }
+    }
+
+    const existing = load();
+    const doneList = existing.filter((t) => t.status === 'done').map((t) => ({ ...t }));
+    const doneById = new Map(doneList.map((t) => [t.id, t]));
+    const usedIds = new Set(doneList.map((t) => t.id));
+    const now = new Date().toISOString();
+    const pendingList = [];
+
+    for (const raw of incoming) {
+      const domain = normalizeDomain(raw?.domain);
+      const cleanTitle = String(raw?.title || '').trim();
+      if (!cleanTitle) throw new Error('季表存在空标题条目');
+      const reqId = String(raw?.id || '').trim();
+      const extra = normalizeExtraFields(raw);
+
+      if (reqId && doneById.has(reqId)) {
+        const doneItem = doneById.get(reqId);
+        Object.assign(doneItem, {
+          domain,
+          title: cleanTitle,
+          ...(raw.why ? { why: String(raw.why).trim() } : {}),
+          ...(raw.query ? { query: String(raw.query).trim() } : {}),
+          ...(raw.seminalHint !== undefined ? { seminalHint: String(raw.seminalHint || '').trim() } : {}),
+          ...extra,
+          updatedAt: now,
+        });
+        continue;
+      }
+
+      const id = reqId && !usedIds.has(reqId)
+        ? (usedIds.add(reqId), reqId)
+        : slugifyId(domain, pendingList.filter((t) => t.domain === domain).length + 1, usedIds);
+      pendingList.push({
+        id,
+        domain,
+        title: cleanTitle,
+        why: String(raw?.why || raw?.mechanism || '').trim(),
+        query: String(raw?.query || cleanTitle).trim(),
+        seminalHint: String(raw?.seminalHint || '').trim(),
+        ...extra,
+        status: 'pending',
+        episodeId: '',
+        addedAt: now,
+      });
+    }
+
+    const merged = [...doneList, ...pendingList];
+    save(merged);
+    return { topics: merged, backupFile, keptDone: doneList.length, addedPending: pendingList.length };
+  }
+
   function markStatus(id, status, { episodeId = '' } = {}) {
     const topics = load();
     const item = topics.find((t) => t.id === id);
@@ -225,7 +389,7 @@ export function createTopicQueue({ dir = config.paths.podcasts } = {}) {
     return item;
   }
 
-  return { file, list, save, upcoming, peekNext, findById, add, markStatus };
+  return { file, list, save, upcoming, peekNext, findById, nextAfter, add, importSeason, markStatus };
 }
 
 export async function generateInitialCurriculum({

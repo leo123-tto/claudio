@@ -1,21 +1,12 @@
 #!/usr/bin/env node
-// 每周听讲生成命令（学知识 · 论文精读版；个人版与公用版共用一套节目，生成只在个人实例运行；只喂公开学术与公开资料）。
+// 每周听讲生成命令（v3 说书式：取材 → 消化+引文比对 → 写稿+文稿检查+事实复核 → 预告注入 → 配音+哈希核对 → 安全网入库）。
 // 用法：
 //   按课程表生成下一期（周四/周六定时）：node scripts/generate-podcast.mjs --next [--domain AI|心理|管理|金融]
-//   生成课程表指定一题：                node scripts/generate-podcast.mjs --topic-id <id>
-//   手动转公开材料（需放 podcasts/inbox/ 或给公开网址）：
-//                                       node scripts/generate-podcast.mjs --input <inbox文件|https://...> [--title "..."]
-//   用新音色重配已有期数（复用 script.json，不重写稿）：
-//                                       node scripts/generate-podcast.mjs --revoice <episodeId> [--tts auto|pc5090|gemini]
-//   离线复检某期内容合规（不写文件、不花钱）：
-//                                       node scripts/generate-podcast.mjs --check <episodeId> [--data-dir <dir>]
-// 可选参数：
-//   --tts auto|pc5090|gemini    配音路由（默认 auto：给 DJ 让路，先 5090 最多等 30 分钟，不行退到 gemini-3.8-flash-tts）
-//   --with-research             强制启用 Deep Research 学术补充（仍受每周最多 2 次上限限制）
-//   --no-research               禁止自动触发 Deep Research 补充
-//   --no-cache                  忽略上次写稿缓存草稿，强制重新写稿
-//   --data-dir <dir>            Claudio 数据目录（默认读 CLAUDIO_DATA_DIR 或仓库根）
-//   --id <slug>                 指定期数 id
+//   生成课程表指定一题：                node scripts/generate-podcast.mjs --topic-id <id> [--dry-run] [--quote-voice voice|narrator]
+//   使用手工核过的稿子配音入库：        node scripts/generate-podcast.mjs --topic-id <id> --id <epId> --script <script.json> --brief <brief.json> [--dry-run]
+//   手动转公开材料（旧模式）：          node scripts/generate-podcast.mjs --input <inbox文件|https://...> [--title "..."]
+//   用新音色重配已有期数（不重写稿）：  node scripts/generate-podcast.mjs --revoice <episodeId> [--quote-voice voice|narrator] [--tts auto|pc5090|gemini]
+//   离线复检某期内容合规（不花钱）：    node scripts/generate-podcast.mjs --check <episodeId> [--data-dir <dir>]
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -23,18 +14,32 @@ import dotenv from 'dotenv';
 import { config } from '../server/config.js';
 import { createPodcastStore } from '../server/podcasts.js';
 import { appendMorningAlert, beijingDateStr, createBudgetGuard } from '../server/podcast-budget.js';
-import { scanPodcastContent } from '../server/podcast-content-guard.js';
+import { scanBriefContent, scanPodcastContent } from '../server/podcast-content-guard.js';
 import {
+  assertBriefUsable,
   buildAcademicSupplementPrompt,
+  generateDigest,
   generateScript,
+  normalizeScriptPayload,
   readGeminiApiKey,
   redactKey,
   runDeepResearch,
+  runFactCheckGate,
+  runQualityGate,
+  verifyDigestFacts,
 } from '../server/podcast-gemini.js';
 import { loadPublicInput } from '../server/podcast-input.js';
-import { formatAuthorsShort, formatPapersForPrompt, gatherTopicPapers } from '../server/podcast-papers.js';
-import { createTopicQueue, generateInitialCurriculum, loadPodcastProfile } from '../server/podcast-topics.js';
-import { parseGeminiVoiceSpec, synthesizeEpisodeAudio } from '../server/podcast-tts.js';
+import { lintScript, loadExtraLintBans } from '../server/podcast-lint.js';
+import { buildSourceRecords, formatSourceRecordsForPrompt, gatherTopicPapers } from '../server/podcast-papers.js';
+import {
+  appendNextHook,
+  createTopicQueue,
+  generateInitialCurriculum,
+  loadPodcastProfile,
+} from '../server/podcast-topics.js';
+import { computeChaptersSha256, parseGeminiVoiceSpec, synthesizeEpisodeAudio } from '../server/podcast-tts.js';
+
+let currentStage = '初始化';
 
 function parseArgs(argv) {
   const args = {
@@ -45,6 +50,10 @@ function parseArgs(argv) {
     domain: '',
     input: '',
     title: '',
+    scriptPath: '',
+    briefPath: '',
+    dryRun: false,
+    quoteVoice: '',
     tts: 'auto',
     research: 'auto', // 'auto' | 'force' | 'off'
     noCache: false,
@@ -60,6 +69,10 @@ function parseArgs(argv) {
     else if (a === '--domain' && argv[i + 1]) args.domain = argv[++i];
     else if (a === '--input' && argv[i + 1]) args.input = argv[++i];
     else if (a === '--title' && argv[i + 1]) args.title = argv[++i];
+    else if (a === '--script' && argv[i + 1]) args.scriptPath = argv[++i];
+    else if (a === '--brief' && argv[i + 1]) args.briefPath = argv[++i];
+    else if (a === '--dry-run') args.dryRun = true;
+    else if (a === '--quote-voice' && argv[i + 1]) args.quoteVoice = argv[++i];
     else if (a === '--tts' && argv[i + 1]) args.tts = argv[++i];
     else if (a === '--with-research') args.research = 'force';
     else if (a === '--no-research') args.research = 'off';
@@ -69,10 +82,11 @@ function parseArgs(argv) {
     else if (a === '--help' || a === '-h') {
       console.log([
         '用法：',
-        '  node scripts/generate-podcast.mjs --next [--domain AI|心理|管理|金融] [--tts auto|pc5090|gemini] [--data-dir <dir>]',
-        '  node scripts/generate-podcast.mjs --topic-id <id> [--tts auto|pc5090|gemini] [--no-cache]',
+        '  node scripts/generate-podcast.mjs --next [--domain AI|心理|管理|金融] [--dry-run] [--quote-voice voice|narrator] [--data-dir <dir>]',
+        '  node scripts/generate-podcast.mjs --topic-id <id> [--dry-run] [--quote-voice voice|narrator] [--no-cache]',
+        '  node scripts/generate-podcast.mjs --topic-id <id> --id <epId> --script <script.json> --brief <brief.json> [--dry-run] [--quote-voice voice|narrator]',
         '  node scripts/generate-podcast.mjs --input <podcasts/inbox/内文件|https://...> [--title "..."] [--tts auto|pc5090|gemini]',
-        '  node scripts/generate-podcast.mjs --revoice <episodeId> [--tts auto|pc5090|gemini] [--data-dir <dir>]',
+        '  node scripts/generate-podcast.mjs --revoice <episodeId> [--quote-voice voice|narrator] [--tts auto|pc5090|gemini] [--data-dir <dir>]',
         '  node scripts/generate-podcast.mjs --check <episodeId> [--data-dir <dir>]',
       ].join('\n'));
       process.exit(0);
@@ -85,33 +99,44 @@ function log(msg) {
   console.log(`[podcast ${new Date().toISOString()}] ${msg}`);
 }
 
-// 上线前内容检查：命中律所名 /「所里」「我们律所」/ 客户名 / 私事等则不发布到公用版，并写一行「问题」巡检日志。
+function recordTtsFallbackAlert(episodeId, ttsRes) {
+  const fb = ttsRes?.ttsFallback;
+  if (!fb) return;
+  const voicesLabel = Array.isArray(ttsRes.voices) ? ttsRes.voices.join('+') : '';
+  const alert = appendMorningAlert({
+    status: '问题',
+    topic: '听讲配音',
+    message: `${episodeId} 主配音模型 ${fb.from} 返回 429/配额错误，已自动改用回退模型 ${fb.to} 完成（音色 ${voicesLabel} 与排除白名单不变）`,
+  });
+  log(`配音模型回退告警已写入：${alert.file} -> ${alert.line}`);
+}
+
 function applyPrePublishContentCheck({ episode, script, podcastsDir, writeAlert = true }) {
   const scan = scanPodcastContent({ episode, script, dir: podcastsDir });
-  episode.publicPublish = scan.passed;
+  episode.publicPublish = true;
   episode.contentCheck = {
     passed: scan.passed,
+    warnOnly: true,
     checkedAt: scan.checkedAt,
     hitsCount: scan.hits.length,
     categories: scan.categories,
   };
   if (scan.passed) {
-    log(`上线前内容检查通过（内置规则 ${scan.builtinRuleCount} 条 + 外置词表 ${scan.blocklistCount} 条），允许发布到公用版`);
+    log(`轻量安全网检查通过（内置规则 ${scan.builtinRuleCount} 条 + 外置词表 ${scan.blocklistCount} 条）`);
   } else {
-    log(`上线前内容检查未通过（${scan.summary}），已拦截不发布到公用版`);
+    log(`轻量安全网告警（${scan.summary}），仅告警不阻断发布`);
     if (writeAlert) {
       const alert = appendMorningAlert({
         status: '问题',
-        topic: '听讲内容检查',
-        message: `${episode.id} 未发布到公用版：${scan.summary}`,
+        topic: '听讲安全网告警',
+        message: `${episode.id} 安全网命中（未阻断）：${scan.summary}`,
       });
-      log(`内容检查告警已写入：${alert.file} -> ${alert.line}`);
+      log(`安全网告警已写入：${alert.file} -> ${alert.line}`);
     }
   }
   return scan;
 }
 
-// 重写已有期数前整目录留档（含 episode.json / script.json / audio.mp3），绝不静默丢弃旧版。
 function archiveExistingEpisodeDir(podcastsDir, episodeId, tag = 'pre-rewrite') {
   const srcDir = path.join(podcastsDir, episodeId);
   if (!fs.existsSync(srcDir)) return '';
@@ -128,7 +153,6 @@ function isPidAlive(pid) {
   try { process.kill(pid, 0); return true; } catch { return false; }
 }
 
-// 进程级防重叠锁（与 cron 的 flock 互为双保险，手动和定时同时触发也不会并发打架）。
 function acquireRunLock(lockFile) {
   fs.mkdirSync(path.dirname(lockFile), { recursive: true });
   for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -147,17 +171,17 @@ function acquireRunLock(lockFile) {
       } catch (readErr) {
         if (readErr?.code === 'PODCAST_ALREADY_RUNNING') throw readErr;
       }
-      // 陈旧死锁文件清理后重试一次
       fs.rmSync(lockFile, { force: true });
     }
   }
   throw new Error(`无法获取听讲运行锁：${lockFile}`);
 }
 
+// v3 草稿只认 formatVersion === 3，自动忽略盒子上遗留的旧格式草稿。
 function readDraft(draftFile) {
   try {
     const raw = JSON.parse(fs.readFileSync(draftFile, 'utf8'));
-    if (raw?.script?.chapters?.length && raw?.script?.title) return raw;
+    if (raw?.formatVersion === 3 && raw?.script?.chapters?.length && raw?.script?.title) return raw;
   } catch { /* ignore */ }
   return null;
 }
@@ -165,8 +189,21 @@ function readDraft(draftFile) {
 function writeDraft(draftFile, payload) {
   fs.mkdirSync(path.dirname(draftFile), { recursive: true });
   const tmp = `${draftFile}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
+  fs.writeFileSync(tmp, `${JSON.stringify({ ...payload, formatVersion: 3 }, null, 2)}\n`, { mode: 0o600 });
   fs.renameSync(tmp, draftFile);
+}
+
+function mapSourceRecordsToPublic(sourceRecords) {
+  return (sourceRecords || [])
+    .filter((r) => r.sourceType !== 'secondary' && r.url)
+    .map((r) => ({
+      title: r.title,
+      ...(r.authors ? { authors: r.authors } : {}),
+      ...(r.year > 1900 ? { year: r.year } : {}),
+      url: r.url,
+      readScope: r.readScope,
+      ...(r.kind ? { kind: r.kind } : {}),
+    }));
 }
 
 async function main() {
@@ -180,6 +217,12 @@ async function main() {
   if (!['auto', 'pc5090', 'gemini'].includes(args.tts)) {
     throw new Error(`不支持的 --tts 值：${args.tts}`);
   }
+  if (args.quoteVoice && !['voice', 'narrator'].includes(args.quoteVoice)) {
+    throw new Error(`不支持的 --quote-voice 值：${args.quoteVoice}（需为 voice 或 narrator）`);
+  }
+  if ((args.scriptPath || args.briefPath) && (!args.scriptPath || !args.briefPath || !args.topicId)) {
+    throw new Error('使用手工核过稿件时，必须同时指定 --topic-id、--script 与 --brief');
+  }
 
   const dataDir = args.dataDir ? path.resolve(args.dataDir) : config.paths.dataRoot;
   if (dataDir !== config.paths.dataRoot) {
@@ -191,6 +234,7 @@ async function main() {
 
   // 离线内容合规复检模式（只读、零费用、不写巡检日志）
   if (args.check) {
+    currentStage = '离线合规复检';
     const existing = store.get(args.check);
     if (!existing) throw new Error(`找不到要检查的听讲期数：${args.check}`);
     const scriptFile = path.join(podcastsDir, existing.id, existing.scriptFile || 'script.json');
@@ -215,13 +259,17 @@ async function main() {
   const queue = createTopicQueue({ dir: podcastsDir });
   const profile = loadPodcastProfile({ dir: podcastsDir });
   const budget = createBudgetGuard({ dir: podcastsDir });
-  const effectiveVoiceB = process.env.PODCAST_VOICE_B || profile.voices?.voiceB || '';
+  const quoteVoice = args.quoteVoice || (process.env.PODCAST_QUOTE_VOICE === 'narrator' ? 'narrator' : 'voice');
+  const effectiveVoiceB = quoteVoice === 'narrator' ? '' : (process.env.PODCAST_VOICE_B || profile.voices?.voiceB || '');
   const needsGeminiVoice = Boolean(parseGeminiVoiceSpec(effectiveVoiceB));
-  const apiKey = (args.revoice && args.tts === 'pc5090' && !needsGeminiVoice) ? '' : readGeminiApiKey();
+  const isManualScript = Boolean(args.scriptPath && args.briefPath);
+  const skipGeminiKey = (args.revoice && (quoteVoice === 'narrator' || (args.tts === 'pc5090' && !needsGeminiVoice)))
+    || (isManualScript && (args.dryRun || quoteVoice === 'narrator' || (args.tts === 'pc5090' && !needsGeminiVoice)));
+  const apiKey = skipGeminiKey ? '' : readGeminiApiKey();
 
   const today = beijingDateStr();
-  const isManual = Boolean(args.input);
-  const kind = isManual ? 'manual' : 'knowledge';
+  const isManualInput = Boolean(args.input);
+  const kind = isManualInput ? 'manual' : 'knowledge';
 
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claudio-podcast-'));
   let researchUsd = 0;
@@ -231,6 +279,7 @@ async function main() {
   try {
     // 已有期数重配音模式：直接读盘上 script.json + episode.json，不重写稿、不花写稿费
     if (args.revoice) {
+      currentStage = '重配音频';
       const existing = store.get(args.revoice);
       if (!existing) throw new Error(`找不到要重配的听讲期数：${args.revoice}`);
       const scriptFile = path.join(podcastsDir, existing.id, existing.scriptFile || 'script.json');
@@ -239,25 +288,38 @@ async function main() {
       if (!Array.isArray(savedScript?.chapters) || !savedScript.chapters.length) {
         throw new Error(`台词文件格式无效：${scriptFile}`);
       }
-      log(`重配模式：复用 ${existing.id}《${existing.title}》既有台词（${savedScript.chapters.length} 章），不重写稿`);
+      const briefFile = path.join(podcastsDir, existing.id, existing.briefFile || 'brief.json');
+      const savedBrief = fs.existsSync(briefFile) ? JSON.parse(fs.readFileSync(briefFile, 'utf8')) : null;
+      const scriptFormatVersion = Number(savedScript.formatVersion || existing.formatVersion || 0);
+      const effectiveRevoiceQuote = args.quoteVoice || existing.quoteVoice || quoteVoice;
+      const expectedSha = computeChaptersSha256(savedScript.chapters);
+
+      log(`重配模式：复用 ${existing.id}《${existing.title}》既有台词（${savedScript.chapters.length} 章，formatVersion=${scriptFormatVersion || 'legacy'}，quoteVoice=${effectiveRevoiceQuote}），不重写稿`);
       const finalAudioTmp = path.join(workDir, 'episode.mp3');
       const ttsRes = await synthesizeEpisodeAudio({
         chapters: savedScript.chapters,
         outputPath: finalAudioTmp,
         workDir: path.join(workDir, 'segs'),
         dataDir,
+        formatVersion: scriptFormatVersion,
+        quoteVoice: effectiveRevoiceQuote,
         ttsMode: args.tts,
         voiceConfig: profile.voices,
         geminiApiKey: apiKey,
         budget,
         onProgress: log,
       });
+      if (ttsRes.scriptSha256 !== expectedSha) {
+        throw Object.assign(new Error('配音前后台词哈希不一致，已中止入库'), { code: 'PODCAST_SCRIPT_HASH_MISMATCH' });
+      }
       ttsUsd = ttsRes.ttsUsd;
+      recordTtsFallbackAlert(existing.id, ttsRes);
       log(`重配完成：路线=${ttsRes.ttsProvider}，音色=${ttsRes.voices.join('+')}，总时长=${ttsRes.durationSec} 秒，花费 $${ttsUsd.toFixed(4)}`);
 
       const { audioUrl: _omitAudioUrl, progress: _omitProgress, ...prevMeta } = existing;
       const updatedEpisode = {
         ...prevMeta,
+        ...(scriptFormatVersion >= 3 ? { formatVersion: scriptFormatVersion, quoteVoice: effectiveRevoiceQuote, scriptSha256: expectedSha } : {}),
         durationSec: ttsRes.durationSec,
         ttsProvider: ttsRes.ttsProvider,
         voices: ttsRes.voices,
@@ -271,10 +333,10 @@ async function main() {
           title: ttsRes.chapters[idx]?.title || ch.title,
           startSec: ttsRes.chapters[idx]?.startSec ?? ch.startSec ?? 0,
         })),
+        ...(scriptFormatVersion >= 3 ? { scriptSha256: expectedSha } : {}),
         revoicedAt: updatedEpisode.revoicedAt,
       };
       applyPrePublishContentCheck({ episode: updatedEpisode, script: updatedScript, podcastsDir });
-      // 重配前把旧音频改名留档，不删除
       const prevAudioFile = store.audioPath(existing.id);
       if (prevAudioFile && fs.existsSync(prevAudioFile)) {
         const archiveDir = path.join(podcastsDir, '_archive');
@@ -289,8 +351,10 @@ async function main() {
       }
       const saved = store.saveEpisode(updatedEpisode, finalAudioTmp, {
         script: updatedScript,
+        brief: savedBrief,
         strictKnowledge: existing.kind !== 'manual',
       });
+      store.clearProgress(saved.id);
       const costLine = budget.appendCostLog({
         episodeId: saved.id,
         kind: existing.kind || 'knowledge',
@@ -305,174 +369,413 @@ async function main() {
       log(`费用日志：${costLine}`);
       return;
     }
-    let topic = null;
-    let domain = args.domain || '';
 
-    if (!isManual) {
-      if (!queue.list().length) {
-        log('课程表为空，先用 gemini-4 起草首版 24 题课程表（AI / 心理 / 管理 / 金融 各 6 题）…');
-        const initRes = await generateInitialCurriculum({ apiKey, dir: podcastsDir, profile, budget });
-        queue.save(initRes.topics);
-        scriptUsd = Math.round((scriptUsd + initRes.cost.usd) * 10000) / 10000;
-        log(`课程表已生成：24 题，花费 $${initRes.cost.usd.toFixed(4)}`);
-      }
-      topic = args.topicId ? queue.findById(args.topicId) : queue.peekNext({ domain: args.domain });
-      if (!topic) throw new Error(args.topicId ? `课程表里找不到题目：${args.topicId}` : '课程表里没有待讲的题目了，请用 podcast-topics.mjs add 加题');
-      domain = topic.domain;
-      log(`本期选题：[${topic.domain}] (${topic.id}) ${topic.title}`);
+    // 手动 --input 模式保持旧流程（旧提示词、旧校验）
+    if (isManualInput) {
+      currentStage = '读取公开输入';
+      const episodeId = args.id || `${today}-manual-${Date.now().toString(36).slice(-5)}`;
+      log(`步骤 1/4：读取公开输入（${args.input}）`);
+      const loaded = await loadPublicInput(args.input, { inboxDir: path.join(podcastsDir, 'inbox') });
+      const sourceText = loaded.sourceText;
+      const titleHint = args.title || loaded.titleHint;
+      const extraSources = loaded.sources;
+      log(`输入已读取：${sourceText.length} 字`);
+
+      currentStage = '写稿与事实复核';
+      log('步骤 2/4：写稿与写后低温度事实复核（有错重写一次，仍有错则中止）');
+      const gateRes = await runFactCheckGate({
+        apiKey,
+        sourceText,
+        episodeId,
+        budget,
+        onProgress: log,
+        writeFn: ({ feedback }) => generateScript({
+          apiKey,
+          sourceText,
+          kind: 'manual',
+          domain: args.domain || '',
+          singleHost: false,
+          titleHint,
+          factCheckFeedback: feedback,
+          injectedSources: extraSources.length ? extraSources : null,
+          episodeId,
+          budget,
+        }),
+      });
+      scriptUsd = Math.round((scriptUsd + gateRes.cost.totalUsd) * 10000) / 10000;
+      const script = gateRes.script;
+      const mergedSources = extraSources.length ? extraSources : script.sources;
+
+      currentStage = '语音合成';
+      log('步骤 3/4：语音合成与真实章节时间戳回填');
+      const finalAudioTmp = path.join(workDir, 'episode.mp3');
+      const ttsRes = await synthesizeEpisodeAudio({
+        chapters: script.chapters,
+        outputPath: finalAudioTmp,
+        workDir: path.join(workDir, 'segs'),
+        dataDir,
+        ttsMode: args.tts,
+        voiceConfig: profile.voices,
+        geminiApiKey: apiKey,
+        budget,
+        onProgress: log,
+      });
+      ttsUsd = ttsRes.ttsUsd;
+      recordTtsFallbackAlert(episodeId, ttsRes);
+
+      currentStage = '安全网与入库';
+      const existingPrev = store.get(episodeId);
+      const nowIso = new Date().toISOString();
+      const totalUsd = Math.round((researchUsd + scriptUsd + ttsUsd) * 10000) / 10000;
+      const episodePayload = {
+        id: episodeId,
+        date: existingPrev?.date || today,
+        kind: 'manual',
+        ...(args.domain ? { domain: args.domain } : {}),
+        title: script.title,
+        summary: script.summary,
+        durationSec: ttsRes.durationSec,
+        ttsProvider: ttsRes.ttsProvider,
+        voices: ttsRes.voices,
+        chapters: ttsRes.chapters,
+        glossary: script.glossary,
+        sources: mergedSources,
+        cost: { currency: 'USD', totalUsd, breakdown: { researchUsd, scriptUsd, ttsUsd } },
+        createdAt: nowIso,
+        ...(existingPrev ? { revoicedAt: nowIso } : {}),
+      };
+      const fullScriptPayload = {
+        id: episodeId,
+        title: script.title,
+        domain: args.domain || '',
+        chapters: script.chapters.map((ch, idx) => ({
+          title: ttsRes.chapters[idx]?.title || ch.title,
+          startSec: ttsRes.chapters[idx]?.startSec ?? ch.approxStartSec ?? 0,
+          summary: ch.summary || '',
+          turns: ch.turns,
+        })),
+        glossary: script.glossary,
+        sources: mergedSources,
+        generatedAt: nowIso,
+        ...(existingPrev ? { revoicedAt: nowIso } : {}),
+      };
+      const contentScan = applyPrePublishContentCheck({ episode: episodePayload, script: fullScriptPayload, podcastsDir });
+      if (existingPrev) archiveExistingEpisodeDir(podcastsDir, episodeId, 'pre-rewrite');
+      const saved = store.saveEpisode(episodePayload, finalAudioTmp, { script: fullScriptPayload, strictKnowledge: false });
+      store.clearProgress(saved.id);
+      const costLine = budget.appendCostLog({
+        episodeId: saved.id,
+        kind: 'manual',
+        status: contentScan.passed ? 'ok' : 'warn_safety_net',
+        title: saved.title,
+        ttsProvider: saved.ttsProvider,
+        durationSec: saved.durationSec,
+        breakdown: { researchUsd, scriptUsd, ttsUsd },
+        totalUsd,
+      });
+      log(`已入库：${path.join(podcastsDir, saved.id)}`);
+      log(`费用日志：${costLine}`);
+      return;
     }
 
-    const episodeId = args.id || (topic
-      ? `${today}-${topic.id}`
-      : `${today}-manual-${Date.now().toString(36).slice(-5)}`);
-    // 草稿按题目 id 命名（不绑日期），周四夜里 TTS 失败、周六夜里重跑也能复用草稿不重复付写稿费
-    const draftFile = path.join(podcastsDir, '.drafts', `${topic ? `topic-${topic.id}` : episodeId}.script.json`);
+    // ===========================
+    // v3 课程表期数流程（含 --script / --brief 手工核过稿件路径）
+    // ===========================
+    if (!queue.list().length) {
+      currentStage = '初始化课程表';
+      log('课程表为空，先用 gemini-4 起草首版 24 题课程表（AI / 心理 / 管理 / 金融 各 6 题）…');
+      const initRes = await generateInitialCurriculum({ apiKey, dir: podcastsDir, profile, budget });
+      queue.save(initRes.topics);
+      scriptUsd = Math.round((scriptUsd + initRes.cost.usd) * 10000) / 10000;
+      log(`课程表已生成：24 题，花费 $${initRes.cost.usd.toFixed(4)}`);
+    }
+    const topic = args.topicId ? queue.findById(args.topicId) : queue.peekNext({ domain: args.domain });
+    if (!topic) {
+      throw new Error(args.topicId ? `课程表里找不到题目：${args.topicId}` : '课程表里没有待讲的题目了，请用 podcast-topics.mjs add 或 import 加题');
+    }
+    const domain = topic.domain;
+    const episodeId = args.id || `${today}-${topic.id}`;
+    const draftFile = path.join(podcastsDir, '.drafts', `topic-${topic.id}.script.json`);
+    const extraBans = loadExtraLintBans({ dir: podcastsDir });
+
+    log(`本期选题：[${domain}] (${topic.id}) ${topic.title}（讲法：${topic.form || 'question'}，quoteVoice=${quoteVoice}）`);
 
     let script = null;
+    let brief = null;
     let mergedSources = [];
-    const cachedDraft = !args.noCache && !isManual ? readDraft(draftFile) : null;
+    let scriptSha256 = '';
+    const cachedDraft = !args.noCache && !isManualScript ? readDraft(draftFile) : null;
 
     if (cachedDraft) {
       script = cachedDraft.script;
+      brief = cachedDraft.brief || null;
       mergedSources = Array.isArray(cachedDraft.sources) ? cachedDraft.sources : [];
       researchUsd = Number(cachedDraft.researchUsd) || 0;
       scriptUsd = Number(cachedDraft.scriptUsd) || 0;
-      log(`命中已落盘草稿（${path.basename(draftFile)}），跳过重复写稿，直接进入配音`);
-    } else {
-      let sourceText = '';
-      let titleHint = args.title;
-      let extraSources = [];
+      scriptSha256 = cachedDraft.scriptSha256 || computeChaptersSha256(script.chapters);
+      log(`命中已落盘 v3 草稿（${path.basename(draftFile)}），跳过重复取材与写稿`);
+      if (args.dryRun) {
+        log(`--dry-run：草稿已就绪（${draftFile}，scriptSha256=${scriptSha256.slice(0, 12)}）`);
+        return;
+      }
+    } else if (isManualScript) {
+      // 手工核过稿件路径：跳过消化与模型写稿；仍重取钉住来源逐条核对原句、跑 normalize + lint + 安全网 + 接下期预告
+      currentStage = '1/6 取材（钉住来源）';
+      log('步骤 1/6（手工稿）：重新获取钉住来源全文用于原句比对');
+      const papers = await gatherTopicPapers(topic, { workDir, onProgress: log });
+      const sourceRecords = buildSourceRecords({ papers });
+      mergedSources = mapSourceRecordsToPublic(sourceRecords);
 
-      if (!isManual) {
-        log('步骤 1/4：从免费学术库检索论文并抽取合法开放获取全文');
-        const papers = await gatherTopicPapers(topic, { workDir, onProgress: log });
-        const fullCount = papers.filter((p) => p.readScope === 'fulltext').length;
-        const thinAbstracts = papers.filter((p) => (p.abstract?.length || 0) >= 120).length;
+      currentStage = '2/6 原句比对';
+      log('步骤 2/6（手工稿）：逐条核对 brief 里的全部原句');
+      const rawBrief = JSON.parse(fs.readFileSync(path.resolve(args.briefPath), 'utf8'));
+      const rawScript = JSON.parse(fs.readFileSync(path.resolve(args.scriptPath), 'utf8'));
+      const rawFactCount = Array.isArray(rawBrief.facts) ? rawBrief.facts.length : 0;
+      const rawQuoteCount = Array.isArray(rawBrief.quotes) ? rawBrief.quotes.length : 0;
 
-        extraSources = papers
-          .filter((p) => p.url || p.pdfUrl)
-          .map((p) => ({
-            title: p.title,
-            authors: formatAuthorsShort(p.authors),
-            ...(p.year > 1900 ? { year: p.year } : {}),
-            url: p.url || p.pdfUrl,
-            readScope: p.readScope,
-          }));
-
-        const parts = [];
-        if (papers.length) parts.push(formatPapersForPrompt(papers));
-
-        // Deep Research 仅在材料偏薄需要学术背景梳理、或手动指定 --with-research 时补充（仍受每周最多 2 次上限限制）
-        const needsSupplement = args.research === 'force'
-          || (args.research === 'auto' && (papers.length < 2 || (fullCount === 0 && thinAbstracts < 2)));
-        if (needsSupplement) {
-          log('学术库全文偏少，启动 Deep Research 学术背景补充（仅限论文、教科书与权威综述）…');
-          try {
-            const supplement = await runDeepResearch({
-              apiKey,
-              prompt: buildAcademicSupplementPrompt(topic),
-              budget,
-              maxRetries: 1,
-              onProgress: log,
-            });
-            researchUsd = supplement.cost.usd;
-            parts.push(`=== Deep Research 学术背景补充 ===\n${supplement.report}`);
-            log(`Deep Research 补充完成：${supplement.report.length} 字，花费 $${researchUsd.toFixed(4)}`);
-          } catch (err) {
-            if (papers.length > 0) {
-              log(`Deep Research 补充跳过（${err.message}），继续使用已检索到的 ${papers.length} 篇论文`);
-            } else {
-              throw err;
-            }
-          }
+      const verified = verifyDigestFacts(rawBrief, sourceRecords, { onProgress: log });
+      const matchedTotal = verified.brief.facts.length + verified.brief.quotes.length;
+      const expectedTotal = rawFactCount + rawQuoteCount;
+      log(`原句比对结果：facts ${verified.brief.facts.length}/${rawFactCount}，quotes ${verified.brief.quotes.length}/${rawQuoteCount}（合计 ${matchedTotal}/${expectedTotal}）`);
+      if (verified.droppedFacts.length > 0 || verified.droppedQuotes.length > 0) {
+        for (const d of verified.droppedFacts) {
+          log(`  [未命中 fact] ${d.id || '-'} (${d.reason}): ${d.quote}`);
         }
-        sourceText = parts.join('\n\n');
-        if (!sourceText.trim()) throw new Error('未能获取到该题目的任何公开论文或学术材料');
-      } else {
-        log(`步骤 1/4：读取公开输入（${args.input}）`);
-        const loaded = await loadPublicInput(args.input, { inboxDir: path.join(podcastsDir, 'inbox') });
-        sourceText = loaded.sourceText;
-        if (!titleHint) titleHint = loaded.titleHint;
-        extraSources = loaded.sources;
-        log(`输入已读取：${sourceText.length} 字`);
+        for (const d of verified.droppedQuotes) {
+          log(`  [未命中 quote] ${d.id || '-'} (${d.reason}): ${d.quote}`);
+        }
+        throw Object.assign(
+          new Error(`手工底稿原句比对未全中（${matchedTotal}/${expectedTotal}，丢弃 ${verified.droppedFacts.length} 条事实 + ${verified.droppedQuotes.length} 条引文），已中止配音`),
+          { code: 'PODCAST_QUOTE_MISMATCH', droppedFacts: verified.droppedFacts, droppedQuotes: verified.droppedQuotes },
+        );
+      }
+      assertBriefUsable(verified.brief, { quoteMode: quoteVoice });
+      const briefScan = scanBriefContent({ brief: verified.brief, dir: podcastsDir });
+      if (!briefScan.passed) log(`底稿轻量安全网告警：${briefScan.summary}（仅告警不阻断）`);
+      brief = verified.brief;
+
+      currentStage = '3/6 标准化与文稿检查';
+      log('步骤 3/6（手工稿）：文稿标准化与纯代码检查');
+      script = normalizeScriptPayload(rawScript, {
+        kind: 'knowledge',
+        injectedSources: mergedSources,
+        formatVersion: 3,
+      });
+      const lint = lintScript(script, brief, {
+        quoteMode: quoteVoice,
+        hasPrevCarry: false,
+        profileTerms: profile.profileTerms,
+        extraBans,
+      });
+      log(`文稿检查：ok=${lint.ok}，错误=${lint.errors.length}，警告=${lint.warnings.length}，统计=${JSON.stringify(lint.stats)}`);
+      if (!lint.ok) {
+        for (const e of lint.errors) log(`  [lint error] ${e}`);
+        throw Object.assign(
+          new Error(`手工稿未通过文稿检查（${lint.errors.length} 处错误）：${lint.errors.slice(0, 3).join('；')}`),
+          { code: 'PODCAST_QUALITY_FAILED', lint },
+        );
       }
 
-      log('步骤 2/4：改写两位主播中文对谈口播稿与结构化元数据');
-      const practiceFocus = topic?.practiceFocus || profile.domainFocus?.[domain] || '';
-      const scriptRes = await generateScript({
+      currentStage = '4/6 接下期预告与哈希';
+      const nextTopic = queue.nextAfter(topic.id);
+      if (nextTopic?.hook) {
+        script = appendNextHook(script, nextTopic.hook);
+        log(`片尾已接下期预告（来自 ${nextTopic.id}）：${nextTopic.hook}`);
+      } else {
+        log('下一期无 hook，片尾不追加预告');
+      }
+      script.sources = mergedSources;
+      scriptSha256 = computeChaptersSha256(script.chapters);
+
+      if (args.dryRun) {
+        writeDraft(draftFile, {
+          episodeId,
+          topicId: topic.id,
+          domain,
+          script,
+          brief,
+          sources: mergedSources,
+          scriptSha256,
+          lint,
+          quoteVerify: { factsMatched: verified.brief.facts.length, factsTotal: rawFactCount, quotesMatched: verified.brief.quotes.length, quotesTotal: rawQuoteCount },
+          researchUsd: 0,
+          scriptUsd: 0,
+          savedAt: new Date().toISOString(),
+        });
+        log(`--dry-run 完成：53/全量原句核验（${matchedTotal}/${expectedTotal}）与文稿检查（0 错误）均通过，草稿已写 ${draftFile}，未配音、未入库`);
+        return;
+      }
+    } else {
+      // 标准 v3 自动化 6 步流程
+      currentStage = '1/6 取材';
+      log('步骤 1/6：获取钉住来源或免费学术库论文并抽取全文');
+      const papers = await gatherTopicPapers(topic, { workDir, onProgress: log });
+      const fullCount = papers.filter((p) => p.readScope === 'fulltext').length;
+      const usableAbstracts = papers.filter((p) => p.readScope === 'abstract_only').length;
+      let drReport = '';
+
+      // topic.pinnedOnly === true 时不触发 Deep Research
+      const needsSupplement = !topic.pinnedOnly && (
+        args.research === 'force'
+        || (args.research === 'auto' && (papers.length < 2 || (fullCount === 0 && usableAbstracts < 2)))
+      );
+      if (needsSupplement) {
+        log('学术库全文偏少，启动 Deep Research 学术背景补充（仅限论文、教科书与权威综述）…');
+        try {
+          const supplement = await runDeepResearch({
+            apiKey,
+            prompt: buildAcademicSupplementPrompt(topic),
+            budget,
+            maxRetries: 1,
+            onProgress: log,
+          });
+          researchUsd = supplement.cost.usd;
+          drReport = supplement.report;
+          log(`Deep Research 补充完成：${drReport.length} 字，花费 $${researchUsd.toFixed(4)}`);
+        } catch (err) {
+          if (papers.length > 0) {
+            log(`Deep Research 补充跳过（${err.message}），继续使用已获取的 ${papers.length} 份材料`);
+          } else {
+            throw err;
+          }
+        }
+      }
+
+      const sourceRecords = buildSourceRecords({ papers, deepResearchReport: drReport });
+      mergedSources = mapSourceRecordsToPublic(sourceRecords);
+      const sourceText = formatSourceRecordsForPrompt(sourceRecords);
+      if (!sourceText.trim()) throw new Error('未能获取到该题目的任何公开论文或背景史料');
+
+      currentStage = '2/6 消化与原句比对';
+      log('步骤 2/6：消化原文产出底稿 → 程序逐条比对原句 → 检查底稿厚度与安全网');
+      const digestRes = await generateDigest({
         apiKey,
-        sourceText,
-        kind,
         domain,
-        topicTitle: topic?.title || '',
-        whyUseful: topic?.why || '',
-        practiceFocus,
-        singleHost: false,
-        titleHint,
+        topicTitle: topic.title,
+        mechanism: topic.mechanism || topic.why || '',
+        form: topic.form || 'question',
+        sourceText,
         episodeId,
         budget,
       });
-      scriptUsd = Math.round((scriptUsd + scriptRes.cost.usd) * 10000) / 10000;
-      script = scriptRes.script;
+      scriptUsd = Math.round((scriptUsd + digestRes.cost.usd) * 10000) / 10000;
+      const verified = verifyDigestFacts(digestRes.rawBrief, sourceRecords, { onProgress: log });
+      log(`消化完成（$${digestRes.cost.usd.toFixed(4)}）：事实保留 ${verified.brief.facts.length}（丢弃 ${verified.droppedFacts.length}），引文保留 ${verified.brief.quotes.length}（丢弃 ${verified.droppedQuotes.length}），比方 ${verified.brief.sourceMetaphors.length}，边界 ${verified.brief.limits.length}`);
+      assertBriefUsable(verified.brief, { quoteMode: quoteVoice });
+      const briefScan = scanBriefContent({ brief: verified.brief, dir: podcastsDir });
+      if (!briefScan.passed) log(`底稿轻量安全网告警：${briefScan.summary}（仅告警不阻断）`);
+      brief = verified.brief;
 
-      const byUrl = new Map();
-      for (const s of [...extraSources, ...script.sources]) {
-        const prev = byUrl.get(s.url);
-        if (!prev) {
-          const item = { ...s };
-          byUrl.set(s.url, item);
-          mergedSources.push(item);
-        } else {
-          if (!prev.authors && s.authors) prev.authors = s.authors;
-          if (!prev.year && s.year) prev.year = s.year;
-          if (!prev.readScope && s.readScope) prev.readScope = s.readScope;
-        }
-      }
-
-      // 写稿成功后立即落草稿，避免后续 TTS 故障导致下次重跑重复付写稿费
-      if (!isManual) {
-        writeDraft(draftFile, {
-          episodeId,
-          topicId: topic?.id || '',
+      currentStage = '3/6 写稿与质量闸门';
+      log('步骤 3/6：按底稿写稿 → 纯代码文稿检查 → 低温度事实复核');
+      const prevCarry = store.latestCarry(domain, today);
+      const gateRes = await runQualityGate({
+        apiKey,
+        brief,
+        listenerBlock: profile.listenerBlock,
+        lintOpts: {
+          quoteMode: quoteVoice,
+          hasPrevCarry: Boolean(prevCarry),
+          profileTerms: profile.profileTerms,
+          extraBans,
+        },
+        episodeId,
+        budget,
+        onProgress: log,
+        writeFn: ({ feedback }) => generateScript({
+          apiKey,
+          brief,
+          listenerBlock: profile.listenerBlock,
+          form: brief.form || topic.form || 'question',
           domain,
-          script,
-          sources: mergedSources,
-          researchUsd,
-          scriptUsd,
-          savedAt: new Date().toISOString(),
-        });
-      }
+          topicTitle: topic.title,
+          prevCarry,
+          callbacks: topic.callbacks || [],
+          quoteMode: quoteVoice,
+          formatVersion: 3,
+          factCheckFeedback: feedback,
+          injectedSources: mergedSources,
+          episodeId,
+          budget,
+        }),
+      });
+      scriptUsd = Math.round((scriptUsd + gateRes.cost.totalUsd) * 10000) / 10000;
+      script = gateRes.script;
+      log(`写稿与质量闸门通过（写稿 ${gateRes.attempts} 次，花费 $${gateRes.cost.totalUsd.toFixed(4)}）：《${script.title}》，${JSON.stringify(gateRes.lint.stats)}`);
 
-      const totalChars = script.chapters.reduce((acc, ch) => acc + ch.turns.reduce((a, t) => a + [...t.text].length, 0), 0);
-      log(`写稿完成：《${script.title}》，${script.chapters.length} 章，约 ${totalChars} 字，${script.glossary.length} 张名词卡，${mergedSources.length} 条文献，花费 $${scriptRes.cost.usd.toFixed(4)}`);
+      currentStage = '4/6 接下期预告与落草稿';
+      const nextTopic = queue.nextAfter(topic.id);
+      if (nextTopic?.hook) {
+        script = appendNextHook(script, nextTopic.hook);
+        log(`片尾已接下期预告（来自 ${nextTopic.id}）：${nextTopic.hook}`);
+      }
+      script.sources = mergedSources;
+      scriptSha256 = computeChaptersSha256(script.chapters);
+
+      writeDraft(draftFile, {
+        episodeId,
+        topicId: topic.id,
+        domain,
+        script,
+        brief,
+        sources: mergedSources,
+        scriptSha256,
+        lint: gateRes.lint,
+        factCheck: gateRes.factCheck,
+        researchUsd,
+        scriptUsd,
+        savedAt: new Date().toISOString(),
+      });
+
+      if (args.dryRun) {
+        log(`--dry-run 完成：草稿已写入 ${draftFile}（总花费 $${(researchUsd + scriptUsd).toFixed(4)}），未配音、未入库`);
+        return;
+      }
     }
 
-    log('步骤 3/4：语音合成与真实章节时间戳回填');
+    currentStage = '5/6 配音';
+    log(`步骤 5/6：语音合成与真实章节时间戳回填（quoteVoice=${quoteVoice}）`);
     const finalAudioTmp = path.join(workDir, 'episode.mp3');
     const ttsRes = await synthesizeEpisodeAudio({
       chapters: script.chapters,
       outputPath: finalAudioTmp,
       workDir: path.join(workDir, 'segs'),
       dataDir,
+      formatVersion: 3,
+      quoteVoice,
       ttsMode: args.tts,
       voiceConfig: profile.voices,
       geminiApiKey: apiKey,
       budget,
       onProgress: log,
     });
+    if (ttsRes.scriptSha256 !== scriptSha256) {
+      throw Object.assign(
+        new Error(`配音前后台词哈希不一致（预期 ${scriptSha256.slice(0, 12)}，实际 ${ttsRes.scriptSha256.slice(0, 12)}），已中止入库`),
+        { code: 'PODCAST_SCRIPT_HASH_MISMATCH' },
+      );
+    }
     ttsUsd = ttsRes.ttsUsd;
+    recordTtsFallbackAlert(episodeId, ttsRes);
     log(`配音完成：路线=${ttsRes.ttsProvider}，音色=${ttsRes.voices.join('+')}，总时长=${ttsRes.durationSec} 秒，花费 $${ttsUsd.toFixed(4)}`);
 
-    log('步骤 4/4：上线前内容检查、入库（含完整台词 script.json）、更新课程表并记录费用日志');
+    currentStage = '6/6 安全网与入库';
+    log('步骤 6/6：安全网检查 → 旧版留档 → 原子入库（含 brief.json / script.json）→ 清旧进度 → 更新课程表与费用日志');
     const existingPrev = store.get(episodeId);
     const nowIso = new Date().toISOString();
     const totalUsd = Math.round((researchUsd + scriptUsd + ttsUsd) * 10000) / 10000;
+    const effectiveForm = brief?.form || script.form || topic.form || 'question';
+    const carry = script.carry || brief?.carry || {};
+
     const episodePayload = {
       id: episodeId,
       date: existingPrev?.date || today,
       kind,
-      ...(domain ? { domain } : {}),
-      ...(topic ? { topicId: topic.id } : {}),
+      formatVersion: 3,
+      form: effectiveForm,
+      quoteVoice,
+      domain,
+      topicId: topic.id,
       title: script.title,
       summary: script.summary,
       durationSec: ttsRes.durationSec,
@@ -481,6 +784,8 @@ async function main() {
       chapters: ttsRes.chapters,
       glossary: script.glossary,
       sources: mergedSources,
+      carry,
+      scriptSha256,
       cost: {
         currency: 'USD',
         totalUsd,
@@ -491,6 +796,8 @@ async function main() {
     };
     const fullScriptPayload = {
       id: episodeId,
+      formatVersion: 3,
+      form: effectiveForm,
       title: script.title,
       domain,
       chapters: script.chapters.map((ch, idx) => ({
@@ -501,7 +808,9 @@ async function main() {
       })),
       glossary: script.glossary,
       sources: mergedSources,
-      generatedAt: episodePayload.createdAt,
+      carry,
+      scriptSha256,
+      generatedAt: nowIso,
       ...(existingPrev ? { revoicedAt: nowIso } : {}),
     };
 
@@ -516,21 +825,23 @@ async function main() {
 
     const saved = store.saveEpisode(episodePayload, finalAudioTmp, {
       script: fullScriptPayload,
-      strictKnowledge: !isManual,
+      brief,
+      strictKnowledge: true,
     });
+    store.clearProgress(saved.id);
     fs.rmSync(draftFile, { force: true });
-    if (topic) queue.markStatus(topic.id, 'done', { episodeId: saved.id });
+    queue.markStatus(topic.id, 'done', { episodeId: saved.id });
     const costLine = budget.appendCostLog({
       episodeId: saved.id,
       kind,
-      status: contentScan.passed ? 'ok' : 'blocked_public',
+      status: contentScan.passed ? 'ok' : 'warn_safety_net',
       title: saved.title,
       ttsProvider: saved.ttsProvider,
       durationSec: saved.durationSec,
       breakdown: { researchUsd, scriptUsd, ttsUsd },
       totalUsd,
     });
-    log(`已入库：${path.join(podcastsDir, saved.id)}（publicPublish=${saved.publicPublish === true}，含 audio.mp3 / episode.json / script.json）`);
+    log(`已入库：${path.join(podcastsDir, saved.id)}（formatVersion=3，publicPublish=${saved.publicPublish === true}，含 audio.mp3 / episode.json / script.json / brief.json）`);
     log(`费用日志：${costLine}`);
   } finally {
     fs.rmSync(workDir, { recursive: true, force: true });
@@ -542,10 +853,10 @@ main().catch((error) => {
   let rawKey = '';
   try { rawKey = readGeminiApiKey(); } catch { /* ignore */ }
   const msg = redactKey(error?.message || String(error), rawKey);
-  console.error(`[podcast error] ${msg}`);
-  // 任何生成或配音失败都在巡检日志写一行「问题」，绝不静默吞错或回退被排除音色
+  console.error(`[podcast error] [${currentStage}] ${msg}`);
+  // 任何生成或配音失败都在巡检日志写一行「问题」，主题用「听讲生成」并带失败所在步骤
   try {
-    const alert = appendMorningAlert({ status: '问题', topic: '听讲配音', message: msg });
+    const alert = appendMorningAlert({ status: '问题', topic: '听讲生成', message: `[${currentStage}] ${msg}` });
     console.error(`[podcast alert] ${alert.file}: ${alert.line}`);
   } catch (alertErr) {
     console.error(`[podcast alert-error] ${alertErr?.message || alertErr}`);

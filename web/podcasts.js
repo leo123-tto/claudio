@@ -788,10 +788,24 @@ export function initPodcasts({ readOnly = globalThis.claudioMode?.mode === 'publ
           auth.textContent = metaParts.join(' · ');
           meta.append(auth);
         }
-        if (src.readScope === 'fulltext' || src.readScope === 'abstract_only') {
+        const scopeLabel = src.readScope === 'metadata_only'
+          ? '仅题录'
+          : src.kind === 'background'
+            ? '背景史料'
+            : src.readScope === 'fulltext'
+              ? '全文精读'
+              : src.readScope === 'abstract_only'
+                ? '仅核摘要'
+                : '';
+        if (scopeLabel) {
           const sc = document.createElement('span');
-          sc.className = `pod-source-scope${src.readScope === 'abstract_only' ? ' abstract' : ''}`;
-          sc.textContent = src.readScope === 'fulltext' ? '全文精读' : '仅核摘要';
+          const scopeCls = src.readScope === 'abstract_only' || src.readScope === 'metadata_only'
+            ? ' abstract'
+            : src.kind === 'background'
+              ? ' background'
+              : '';
+          sc.className = `pod-source-scope${scopeCls}`;
+          sc.textContent = scopeLabel;
           meta.append(sc);
         }
         const host = document.createElement('span');
@@ -981,6 +995,24 @@ export function initPodcasts({ readOnly = globalThis.claudioMode?.mode === 'publ
       lead.className = 'pod-lead';
       lead.textContent = current.summary;
       left.append(lead);
+    }
+
+    if (current.carry?.oneLine || current.carry?.roadQuestion) {
+      const carryWrap = document.createElement('div');
+      carryWrap.className = 'pod-carry';
+      if (current.carry.oneLine) {
+        const one = document.createElement('p');
+        one.className = 'pod-carry-one';
+        one.textContent = current.carry.oneLine;
+        carryWrap.append(one);
+      }
+      if (current.carry.roadQuestion) {
+        const road = document.createElement('p');
+        road.className = 'pod-carry-road';
+        road.textContent = current.carry.roadQuestion;
+        carryWrap.append(road);
+      }
+      left.append(carryWrap);
     }
 
     // 右栏：Apple Podcasts / 小宇宙式清晰分段（章节 · 名词卡 · 论文 · 预告）

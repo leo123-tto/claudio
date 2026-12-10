@@ -1,7 +1,7 @@
-// 每周听讲：数据读写、结构校验、上线前内容检查过滤、下期预告与个人版 HTTP 接口。
+// 每周听讲：单源数据读写、结构校验、轻量关键词安全网（仅客户名与案号，告警不阻断）、下期预告与个人版 HTTP 接口。
 // 音频、结构化 JSON、课程表存数据目录下的 podcasts/（不进仓库、不进公开快照）。
-// 个人版与公用版共用同一份节目：公用版只读已通过内容检查（publicPublish=true 且实时复检通过）的脱敏期数，
-// 通过 server/public/app.js 独立挂载只读接口；本文件的 mountPodcastRoutes 仍仅供个人版使用（公用模式拒绝挂载）。
+// 个人版与公用版听同一套节目（单源）：公用版通过 server/public/app.js 挂载只读接口并剥离私有工程字段；
+// 本文件的 mountPodcastRoutes 仍仅供个人版使用（公用模式拒绝挂载）。
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -24,6 +24,7 @@ export function toPublicListItem(meta) {
     date: meta.date,
     kind: meta.kind || 'knowledge',
     domain: meta.domain || '',
+    ...(meta.form ? { form: meta.form } : {}),
     title: meta.title,
     summary: meta.summary,
     durationSec: meta.durationSec,
@@ -36,11 +37,19 @@ export function toPublicListItem(meta) {
 }
 
 export function toPublicEpisode(meta) {
+  const pubCarry = {};
+  if (meta.carry && typeof meta.carry === 'object') {
+    const oneLine = String(meta.carry.oneLine || '').trim();
+    const roadQuestion = String(meta.carry.roadQuestion || '').trim();
+    if (oneLine) pubCarry.oneLine = oneLine;
+    if (roadQuestion) pubCarry.roadQuestion = roadQuestion;
+  }
   return {
     id: meta.id,
     date: meta.date,
     kind: meta.kind || 'knowledge',
     domain: meta.domain || '',
+    ...(meta.form ? { form: meta.form } : {}),
     title: meta.title,
     summary: meta.summary,
     durationSec: meta.durationSec,
@@ -60,7 +69,9 @@ export function toPublicEpisode(meta) {
       ...(s.year ? { year: s.year } : {}),
       url: s.url,
       ...(s.readScope ? { readScope: s.readScope } : {}),
+      ...(s.kind ? { kind: s.kind } : {}),
     })),
+    ...(Object.keys(pubCarry).length ? { carry: pubCarry } : {}),
     audioUrl: `/api/podcasts/${encodeURIComponent(meta.id)}/audio${meta.revoicedAt ? `?v=${encodeURIComponent(meta.revoicedAt)}` : ''}`,
     createdAt: meta.createdAt || '',
     ...(meta.revoicedAt ? { revoicedAt: meta.revoicedAt } : {}),
@@ -126,8 +137,9 @@ export function validateEpisode(episode, { strictKnowledge = false, strictWeekly
   if (!Array.isArray(episode.glossary)) {
     errors.push('glossary 必须是数组');
   } else {
-    const min = strict ? 10 : 1;
-    const max = strict ? 20 : 30;
+    const isV3 = Number(episode.formatVersion) >= 3;
+    const min = isV3 ? 3 : (strict ? 10 : 1);
+    const max = isV3 ? 8 : (strict ? 20 : 30);
     if (episode.glossary.length < min || episode.glossary.length > max) {
       errors.push(`glossary 数量需在 ${min}–${max} 之间（当前 ${episode.glossary.length}）`);
     }
@@ -218,23 +230,26 @@ export function createPodcastStore({ dir = config.paths.podcasts, blocklistFile 
     return meta;
   }
 
-  // 公用版二次防线：默认拒绝（必须显式标记 publicPublish === true），且按文件 mtime 实时复检稿件与词表。
+  // 单源公用版读取：公用版受邀听众听同一套节目（仅显式标记 publicPublish === false 时隐藏）；
+  // 轻量安全网（只盯客户名与案号）按 mtime 扫描并打印告警，不阻断播放。
   function readPublicEpisodeRaw(id) {
     const meta = readEpisodeRaw(id);
-    if (!meta || meta.publicPublish !== true) return null;
+    if (!meta || meta.publicPublish === false) return null;
     const epDir = episodeDir(id);
     const metaFile = path.join(epDir, 'episode.json');
     const scriptFile = path.join(epDir, path.basename(String(meta.scriptFile || 'script.json')));
     const resolvedBlocklist = resolveBlocklistPath({ dir, blocklistFile });
     const sig = `${mtimeOf(metaFile)}|${mtimeOf(scriptFile)}|${mtimeOf(resolvedBlocklist)}`;
     const cached = publicGuardCache.get(id);
-    if (cached && cached.sig === sig) {
-      return cached.approved ? meta : null;
+    if (!cached || cached.sig !== sig) {
+      const script = fs.existsSync(scriptFile) ? readJsonSafe(scriptFile, null) : null;
+      const scan = scanPodcastContent({ episode: meta, script, dir, blocklistFile });
+      publicGuardCache.set(id, { sig, warned: !scan.passed });
+      if (!scan.passed) {
+        console.warn(`[podcast safety-net] ${id} ${scan.summary}（仅告警不阻断）`);
+      }
     }
-    const script = fs.existsSync(scriptFile) ? readJsonSafe(scriptFile, null) : null;
-    const scan = scanPodcastContent({ episode: meta, script, dir, blocklistFile });
-    publicGuardCache.set(id, { sig, approved: scan.passed });
-    return scan.passed ? meta : null;
+    return meta;
   }
 
   function list() {
@@ -252,6 +267,7 @@ export function createPodcastStore({ dir = config.paths.podcasts, blocklistFile 
         date: meta.date,
         kind: meta.kind || 'knowledge',
         domain: meta.domain || '',
+        ...(meta.form ? { form: meta.form } : {}),
         title: meta.title,
         summary: meta.summary,
         durationSec: meta.durationSec,
@@ -301,12 +317,16 @@ export function createPodcastStore({ dir = config.paths.podcasts, blocklistFile 
   }
 
   function upcomingPublic(limit = 2) {
-    const raw = topicQueue.upcoming(limit + 8);
+    const raw = topicQueue.upcoming(limit);
     if (!raw.length) return [];
     const loaded = loadContentBlocklist({ dir, blocklistFile });
-    return raw
-      .filter((t) => scanUpcomingTopic(t, { blocklistEntries: loaded.entries }).passed)
-      .slice(0, limit);
+    for (const t of raw) {
+      const scan = scanUpcomingTopic(t, { blocklistEntries: loaded.entries });
+      if (!scan.passed) {
+        console.warn(`[podcast safety-net] 预告 ${t.id || t.title} ${scan.summary}（仅告警不阻断）`);
+      }
+    }
+    return raw;
   }
 
   function get(id) {
@@ -343,8 +363,8 @@ export function createPodcastStore({ dir = config.paths.podcasts, blocklistFile 
     return audioPath(meta.id);
   }
 
-  // 原子落盘一期听讲：先写临时目录，验证 JSON，连同完整台词 script.json 一起改名，避免服务端读到半成品。
-  function saveEpisode(episode, audioSource, { script = null, strictKnowledge = false, strictWeekly = false } = {}) {
+  // 原子落盘一期听讲：先写临时目录，验证 JSON，连同完整台词 script.json 与底稿 brief.json 一起改名，避免服务端读到半成品。
+  function saveEpisode(episode, audioSource, { script = null, brief = null, strictKnowledge = false, strictWeekly = false } = {}) {
     const check = validateEpisode(episode, { strictKnowledge: strictKnowledge || strictWeekly });
     if (!check.ok) {
       throw new Error(`听讲 JSON 校验未通过：${check.errors.join('；')}`);
@@ -367,11 +387,15 @@ export function createPodcastStore({ dir = config.paths.podcasts, blocklistFile 
         ...episode,
         audioFile: 'audio.mp3',
         ...(script ? { scriptFile: 'script.json' } : {}),
+        ...(brief ? { briefFile: 'brief.json' } : {}),
         createdAt: episode.createdAt || new Date().toISOString(),
       };
       fs.writeFileSync(path.join(tmpDir, 'episode.json'), `${JSON.stringify(meta, null, 2)}\n`, 'utf8');
       if (script) {
         fs.writeFileSync(path.join(tmpDir, 'script.json'), `${JSON.stringify(script, null, 2)}\n`, 'utf8');
+      }
+      if (brief) {
+        fs.writeFileSync(path.join(tmpDir, 'brief.json'), `${JSON.stringify(brief, null, 2)}\n`, 'utf8');
       }
       if (fs.existsSync(targetDir)) fs.rmSync(targetDir, { recursive: true, force: true });
       fs.renameSync(tmpDir, targetDir);
@@ -380,6 +404,41 @@ export function createPodcastStore({ dir = config.paths.podcasts, blocklistFile 
       fs.rmSync(tmpDir, { recursive: true, force: true });
       throw error;
     }
+  }
+
+  function latestCarry(domain, beforeDate = '') {
+    if (!domain || !fs.existsSync(dir)) return null;
+    const entries = fs.readdirSync(dir, { withFileTypes: true });
+    const candidates = [];
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !SAFE_PODCAST_ID.test(entry.name)) continue;
+      const meta = readEpisodeRaw(entry.name);
+      if (!meta || meta.domain !== domain || !meta.carry || typeof meta.carry !== 'object') continue;
+      if (beforeDate && String(meta.date || '') >= String(beforeDate)) continue;
+      if (!meta.carry.recapQuestion && !meta.carry.oneLine) continue;
+      candidates.push(meta);
+    }
+    if (!candidates.length) return null;
+    candidates.sort((a, b) => {
+      const byDate = String(b.date).localeCompare(String(a.date));
+      if (byDate !== 0) return byDate;
+      return String(b.createdAt || b.id).localeCompare(String(a.createdAt || a.id));
+    });
+    return {
+      episodeId: candidates[0].id,
+      date: candidates[0].date,
+      title: candidates[0].title,
+      ...candidates[0].carry,
+    };
+  }
+
+  function clearProgress(id) {
+    if (!SAFE_PODCAST_ID.test(String(id || ''))) return false;
+    const all = readAllProgress();
+    if (!(id in all)) return false;
+    delete all[id];
+    writeJsonAtomic(progressFile, all, 0o600);
+    return true;
   }
 
   function saveProgress(id, patch) {
@@ -463,6 +522,8 @@ export function createPodcastStore({ dir = config.paths.podcasts, blocklistFile 
     audioPathPublic,
     saveEpisode,
     saveProgress,
+    clearProgress,
+    latestCarry,
     audition,
     auditionAudioPath,
   };

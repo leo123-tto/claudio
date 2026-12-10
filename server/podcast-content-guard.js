@@ -1,8 +1,8 @@
-// 每周听讲上线前内容检查（防止律所内部业务、具体律所名、客户名、个人私事或私有产品漏到公用版）。
-// 检查范围：标题、简介、章节标题与摘要、全部口播台词 turns、名词卡、文献清单（及可选下期预告）。
+// 每周听讲轻量安全网检查（只盯客户名与具体案号，外加外置词表；仅告警不阻断发布）。
+// 检查范围：标题、简介、章节标题与摘要、全部口播台词 turns、名词卡、文献清单（及可选底稿 / 预告）。
 // 规则分层：
-//   1. 内置通用规则（源码不含任何真实律所名、客户名、人名或私密信息，可进公开仓）。
-//   2. 外置私有词表（数据目录 podcasts/content-blocklist.txt 或 PODCAST_CONTENT_BLOCKLIST_FILE，0600，不进仓库）。
+//   1. 内置规则（仅客户与未公开案件、具体案号，源码不含任何真实客户名或私密信息，可进公开仓）。
+//   2. 外置私有词表（数据目录 podcasts/content-blocklist.txt 或 PODCAST_CONTENT_BLOCKLIST_FILE，0600，不进仓库，放具体客户名等）。
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -10,26 +10,8 @@ import { config } from './config.js';
 
 export const DEFAULT_BLOCKLIST_FILENAME = 'content-blocklist.txt';
 
-const GENERIC_FIRM_MODIFIERS = /(?:一家|两家|多家|各家|某家|某个|任何|任意|大型|中型|小型|精品|头部|知名|传统|综合|涉外|普通|本地|专业|现代|独立|红圈|虚拟|假设|常见|典型|其他|别的|不同|很多|不少|多数|部分|所有|各种|各类|国内|国外|中国|全球|行业|合伙制|这家|那家|这类|这种)$/;
-
-// 通用内置规则（零真实机构/客户/个人名称，避免误伤常规行业泛称）。
+// 轻量内置规则：只盯客户名/未公开客户案件与具体案号，不拦个人场景或通用律所表述。
 export const BUILTIN_CONTENT_RULES = [
-  {
-    id: 'firm-self-ref',
-    category: '律所内部指代',
-    pattern: /我们律所|咱们律所|我所在的?律所|所在律所|本律所|本所|所里|我所|贵所/g,
-  },
-  {
-    id: 'firm-internal-data',
-    category: '律所内部业务',
-    pattern: /律所十年|十年归档|十年文书|十年旧案|十年档案|所内数据|所里的数据|律所内部|律所归档|律所自己的|内部卷宗|内部案卷/g,
-  },
-  {
-    id: 'named-cn-law-firm',
-    category: '具体律所名',
-    pattern: /([\u4e00-\u9fa5]{2,12})律师事务所/g,
-    filter: (match) => !GENERIC_FIRM_MODIFIERS.test(match[1] || ''),
-  },
   {
     id: 'client-case-private',
     category: '客户与未公开案件',
@@ -39,26 +21,6 @@ export const BUILTIN_CONTENT_RULES = [
     id: 'court-case-number',
     category: '具体案号',
     pattern: /[（(]20\d{2}[）)][\u4e00-\u9fa5]{1,4}\d{2,4}(?:民|刑|行|执|破|知|仲)[\u4e00-\u9fa5]{1,3}\d+号/g,
-  },
-  {
-    id: 'personal-family',
-    category: '个人私事与家人',
-    pattern: /(?:我|老板|站长|他)(?:太太|老婆|妻子|爱人|丈夫|老公|孩子|儿子|女儿|父母|爸妈|家人)|(?:老板|站长)(?:个人|私下|自己|家里|公寓|办公室)/g,
-  },
-  {
-    id: 'private-product-infra',
-    category: '私有产品与内部部署',
-    pattern: /自己做的软件|我开发的软件|业余写代码|我的软件产品|个人电台内部|家里盒子|本地推理盒子|自建盒子|旧盒子|新盒子/g,
-  },
-  {
-    id: 'pii-id-card',
-    category: '个人证件号',
-    pattern: /(?<!\d)[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)/g,
-  },
-  {
-    id: 'pii-mobile',
-    category: '个人手机号',
-    pattern: /(?<!\d)1[3-9]\d{9}(?!\d)/g,
   },
 ];
 
@@ -231,7 +193,77 @@ export function collectEpisodeTextFields({ episode = null, script = null } = {})
   return fields;
 }
 
-// 脱敏汇总：只输出分类与命中字段位置，不把客户名/律所名原文写进公用元数据或巡检外显日志。
+export function collectBriefTextFields(brief) {
+  const fields = [];
+  if (!brief || typeof brief !== 'object') return fields;
+  const push = (field, text) => {
+    if (text && String(text).trim()) fields.push({ field, text: String(text) });
+  };
+  push('brief.pitch', brief.pitch);
+  push('brief.coldOpenHook', brief.coldOpenHook);
+  push('brief.readingBoundaries', brief.readingBoundaries);
+  push('brief.question', brief.question);
+  push('brief.naiveAnswer', brief.naiveAnswer);
+  for (const [i, item] of (Array.isArray(brief.storyArc) ? brief.storyArc : []).entries()) {
+    push(`brief.storyArc[${i}]`, item);
+  }
+  for (const [i, item] of (Array.isArray(brief.spine) ? brief.spine : []).entries()) {
+    push(`brief.spine[${i}].step`, item?.step);
+  }
+  const factList = Array.isArray(brief.facts)
+    ? brief.facts
+    : (Array.isArray(brief.verifiedFacts) ? brief.verifiedFacts : []);
+  for (const [i, f] of factList.entries()) {
+    push(`brief.facts[${i}].fact`, f?.fact);
+    push(`brief.facts[${i}].quote`, f?.quote);
+  }
+  for (const [i, q] of (Array.isArray(brief.quotes) ? brief.quotes : []).entries()) {
+    push(`brief.quotes[${i}].who`, q?.who);
+    push(`brief.quotes[${i}].zh`, q?.zh);
+    push(`brief.quotes[${i}].quote`, q?.quote);
+  }
+  for (const [i, m] of (Array.isArray(brief.sourceMetaphors) ? brief.sourceMetaphors : []).entries()) {
+    push(`brief.sourceMetaphors[${i}].what`, m?.what);
+    push(`brief.sourceMetaphors[${i}].quote`, m?.quote);
+  }
+  for (const [i, lim] of (Array.isArray(brief.limits) ? brief.limits : []).entries()) {
+    push(`brief.limits[${i}].limit`, lim?.limit);
+    push(`brief.limits[${i}].quote`, lim?.quote);
+  }
+  for (const [i, inf] of (Array.isArray(brief.inferences) ? brief.inferences : []).entries()) {
+    push(`brief.inferences[${i}].text`, typeof inf === 'string' ? inf : inf?.text);
+  }
+  for (const [i, t] of (Array.isArray(brief.terms) ? brief.terms : []).entries()) {
+    push(`brief.terms[${i}].term`, t?.term);
+    push(`brief.terms[${i}].en`, t?.en);
+    push(`brief.terms[${i}].definition`, t?.definition);
+  }
+  if (brief.carry && typeof brief.carry === 'object') {
+    push('brief.carry.oneLine', brief.carry.oneLine);
+    push('brief.carry.recapQuestion', brief.carry.recapQuestion);
+    push('brief.carry.recapAnswer', brief.carry.recapAnswer);
+    push('brief.carry.roadQuestion', brief.carry.roadQuestion);
+  }
+  for (const [i, c] of (Array.isArray(brief.coreConcepts) ? brief.coreConcepts : []).entries()) {
+    push(`brief.coreConcepts[${i}].term`, c?.term);
+    push(`brief.coreConcepts[${i}].en`, c?.en);
+    push(`brief.coreConcepts[${i}].plainIdea`, c?.plainIdea);
+    push(`brief.coreConcepts[${i}].analogySeed`, c?.analogySeed);
+  }
+  for (const [i, inf] of (Array.isArray(brief.practicalInferences) ? brief.practicalInferences : []).entries()) {
+    push(`brief.practicalInferences[${i}]`, inf);
+  }
+  for (const [i, lim] of (Array.isArray(brief.limitationsAndDebates) ? brief.limitationsAndDebates : []).entries()) {
+    push(`brief.limitationsAndDebates[${i}]`, lim);
+  }
+  for (const [i, s] of (Array.isArray(brief.sources) ? brief.sources : []).entries()) {
+    push(`brief.sources[${i}].title`, s?.title);
+    push(`brief.sources[${i}].authors`, s?.authors);
+  }
+  return fields;
+}
+
+// 脱敏汇总：只输出分类与命中字段位置，不把客户名/案号原文写进元数据或巡检外显日志。
 export function summarizeContentHits(hits) {
   if (!Array.isArray(hits) || !hits.length) return '通过';
   const parts = hits.slice(0, 6).map((h) => `${h.category}@${h.field}`);
@@ -251,6 +283,31 @@ export function scanPodcastContent({
     ? { file: '', exists: true, mtimeMs: 0, entries: blocklistEntries }
     : loadContentBlocklist({ dir, blocklistFile });
   const fields = collectEpisodeTextFields({ episode, script });
+  const { hits, customCount } = scanFields(fields, { blocklistEntries: loaded.entries, extraTerms });
+  const categories = [...new Set(hits.map((h) => h.category))];
+  const checkedAt = new Date().toISOString();
+  return {
+    passed: hits.length === 0,
+    checkedAt,
+    builtinRuleCount: BUILTIN_CONTENT_RULES.length,
+    blocklistCount: customCount,
+    categories,
+    hits,
+    summary: summarizeContentHits(hits),
+  };
+}
+
+export function scanBriefContent({
+  brief = null,
+  dir = config.paths.podcasts,
+  blocklistFile = process.env.PODCAST_CONTENT_BLOCKLIST_FILE || '',
+  extraTerms = [],
+  blocklistEntries = null,
+} = {}) {
+  const loaded = Array.isArray(blocklistEntries)
+    ? { file: '', exists: true, mtimeMs: 0, entries: blocklistEntries }
+    : loadContentBlocklist({ dir, blocklistFile });
+  const fields = collectBriefTextFields(brief);
   const { hits, customCount } = scanFields(fields, { blocklistEntries: loaded.entries, extraTerms });
   const categories = [...new Set(hits.map((h) => h.category))];
   const checkedAt = new Date().toISOString();

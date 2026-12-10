@@ -3,15 +3,19 @@
 // 2. 奠基论文硬校验：题目带 seminalHint 时必须命中经典奠基论文（带年份过滤精确查标题，拿不到全文就明说并配权威综述），
 //    禁止低引冷门预印本反客为主当主角。
 // 3. 拿到 OA PDF 时经 fetchPublicUrl（逐跳 DNS + 私网 IP 校验）安全下载，抽全文直接交给 Gemini 4 读；
-//    拿不到全文只给摘要，并明确标 readScope='abstract_only'。
+//    拿不到全文时按是否有摘要严格区分 readScope='abstract_only' 与 readScope='metadata_only'（仅题录不许挂任何事实）。
 import fs from 'node:fs';
+import os from 'node:os';
+import dns from 'node:dns';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { fetchPublicUrl } from './podcast-input.js';
+import { assertPublicUrl, fetchPublicUrl, htmlToText } from './podcast-input.js';
 
 const USER_AGENT = 'Claudio-Podcast-Research/1.0 (mailto:opensource@example.com)';
 const MAX_PDF_BYTES = 25 * 1024 * 1024;
-const MAX_FULLTEXT_CHARS = 45_000;
+export const PROMPT_FULLTEXT_CHARS = 60_000;
+const MIN_FULLTEXT_CHARS = 1500;
+const MIN_ABSTRACT_CHARS = 30;
 
 const STOPWORDS = new Set([
   'the', 'and', 'for', 'with', 'from', 'that', 'this', 'into', 'over', 'what', 'how', 'why',
@@ -486,13 +490,151 @@ except Exception:
   }
 }
 
-export async function hydratePaperFullText(paper, { workDir, fetchFn = fetch, onProgress = () => {} } = {}) {
-  const base = { ...paper, readScope: 'abstract_only', fullText: '' };
+export function cleanExtractedPdfText(raw) {
+  return String(raw || '')
+    .replace(/\u0000/g, '')
+    .replace(/\r\n?/g, '\n')
+    .replace(/\ufb01/g, 'fi')
+    .replace(/\ufb02/g, 'fl')
+    .replace(/([a-zA-Z])-\s*\n\s*([a-zA-Z])/g, '$1$2')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+export function inferFallbackReadScope(paper) {
+  const abs = String(paper?.abstract || '').replace(/\s+/g, ' ').trim();
+  return abs.length >= MIN_ABSTRACT_CHARS ? 'abstract_only' : 'metadata_only';
+}
+
+function isSecurityUrlError(error) {
+  if (!error) return false;
+  if (error.code === 'PODCAST_PRIVATE_URL') return true;
+  return /红线拦截|私有\/内网 IP|只支持 http\/https/.test(String(error.message || ''));
+}
+
+export async function fetchPinnedSources(pinnedSources, {
+  workDir = '',
+  fetchFn = fetch,
+  lookupFn = dns.promises.lookup,
+  extractPdfFn = extractPdfViaTool,
+  onProgress = () => {},
+} = {}) {
+  const list = Array.isArray(pinnedSources) ? pinnedSources : [];
+  if (!list.length) return [];
+
+  const createdTempDir = !workDir ? fs.mkdtempSync(path.join(os.tmpdir(), 'claudio-pinned-')) : '';
+  const effectiveWorkDir = workDir || createdTempDir;
+  const out = [];
+
+  try {
+    for (const item of list) {
+      const fetchUrl = String(item?.fulltextUrl || item?.url || '').trim();
+      const displayUrl = String(item?.url || item?.fulltextUrl || '').trim();
+      const sourceKind = item?.kind === 'background' ? 'background' : 'paper';
+      const baseTitle = String(item?.title || '').trim();
+      const baseRecord = {
+        source: 'pinned',
+        sourceType: 'paper',
+        pinned: true,
+        kind: sourceKind,
+        role: 'pinned',
+        title: baseTitle || displayUrl,
+        authors: Array.isArray(item?.authors) ? item.authors : String(item?.authors || '').trim(),
+        year: Number(item?.year) > 1900 ? Number(item.year) : 0,
+        citations: Number(item?.citations) || 0,
+        url: displayUrl,
+        ...(item?.fulltextUrl ? { fulltextUrl: String(item.fulltextUrl).trim() } : {}),
+        abstract: String(item?.abstract || '').trim(),
+        readScope: 'metadata_only',
+        fullText: '',
+        searchableText: '',
+      };
+
+      // 先做公开 URL 校验：私网/内网/非法协议直接拒绝抛错，不降级成 metadata_only
+      assertPublicUrl(fetchUrl);
+
+      try {
+        onProgress(`获取钉住来源（${sourceKind === 'background' ? '背景史料' : '论文'}）：${baseRecord.title.slice(0, 60)}…`);
+        const { res, finalUrl } = await fetchPublicUrl(fetchUrl, {
+          fetchFn,
+          lookupFn,
+          headers: { 'User-Agent': USER_AGENT, Accept: 'application/pdf,text/html,text/plain;q=0.9,*/*;q=0.8' },
+          timeoutMs: 45_000,
+        });
+        if (!res.ok) {
+          onProgress(`钉住来源未能取得全文（HTTP ${res.status}，记为 metadata_only）：${baseRecord.title} (${displayUrl})`);
+          out.push(baseRecord);
+          continue;
+        }
+
+        const contentType = String(res.headers?.get?.('content-type') || '').toLowerCase();
+        const buf = typeof res.arrayBuffer === 'function'
+          ? Buffer.from(await res.arrayBuffer())
+          : Buffer.from(await res.text(), 'utf8');
+        const isPdf = buf.length >= 5 && buf.subarray(0, 5).toString('latin1') === '%PDF-';
+
+        let rawText = '';
+        let detectedTitle = '';
+        if (isPdf) {
+          if (buf.length > MAX_PDF_BYTES) {
+            onProgress(`钉住 PDF 体积超限（记为 metadata_only）：${baseRecord.title}`);
+            out.push(baseRecord);
+            continue;
+          }
+          fs.mkdirSync(effectiveWorkDir, { recursive: true });
+          const pdfPath = path.join(effectiveWorkDir, `pinned-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.pdf`);
+          try {
+            fs.writeFileSync(pdfPath, buf);
+            rawText = cleanExtractedPdfText(extractPdfFn(pdfPath));
+          } finally {
+            fs.rmSync(pdfPath, { force: true });
+          }
+        } else {
+          const decoded = buf.toString('utf8');
+          if (contentType.includes('text/plain') && !/<html|<body|<p\b/i.test(decoded)) {
+            rawText = cleanExtractedPdfText(decoded);
+          } else {
+            const parsed = htmlToText(decoded);
+            detectedTitle = parsed.title;
+            rawText = cleanExtractedPdfText(parsed.text);
+          }
+        }
+
+        if (rawText.length >= MIN_FULLTEXT_CHARS) {
+          const finalTitle = baseTitle || detectedTitle || finalUrl || displayUrl;
+          onProgress(`已抽取钉住来源全文：${finalTitle.slice(0, 50)}（${rawText.length} 字）`);
+          out.push({
+            ...baseRecord,
+            title: finalTitle,
+            readScope: 'fulltext',
+            fullText: rawText.slice(0, PROMPT_FULLTEXT_CHARS),
+            searchableText: rawText,
+          });
+        } else {
+          onProgress(`钉住来源正文不足 ${MIN_FULLTEXT_CHARS} 字（实际 ${rawText.length} 字，记为 metadata_only）：${baseRecord.title}`);
+          out.push(baseRecord);
+        }
+      } catch (error) {
+        if (isSecurityUrlError(error)) throw error;
+        onProgress(`钉住来源抓取失败（记为 metadata_only）：${baseRecord.title} — ${error?.message || error}`);
+        out.push(baseRecord);
+      }
+    }
+  } finally {
+    if (createdTempDir) fs.rmSync(createdTempDir, { recursive: true, force: true });
+  }
+  return out;
+}
+
+export async function hydratePaperFullText(paper, { workDir, fetchFn = fetch, lookupFn = dns.promises.lookup, onProgress = () => {} } = {}) {
+  const fallbackScope = inferFallbackReadScope(paper);
+  const base = { ...paper, sourceType: 'paper', kind: paper.kind || 'paper', readScope: fallbackScope, fullText: '', searchableText: '' };
   if (!paper.pdfUrl) return base;
   try {
     onProgress(`尝试下载开放获取全文：${paper.title.slice(0, 60)}…`);
     const { res } = await fetchPublicUrl(paper.pdfUrl, {
       fetchFn,
+      lookupFn,
       headers: { 'User-Agent': USER_AGENT, Accept: 'application/pdf,*/*' },
       timeoutMs: 45_000,
     });
@@ -504,20 +646,21 @@ export async function hydratePaperFullText(paper, { workDir, fetchFn = fetch, on
     const pdfPath = path.join(workDir, `paper-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.pdf`);
     try {
       fs.writeFileSync(pdfPath, buf);
-      const rawText = extractPdfViaTool(pdfPath).replace(/\u0000/g, '').replace(/\n{3,}/g, '\n\n').trim();
-      if (rawText.length >= 1500) {
+      const rawText = cleanExtractedPdfText(extractPdfViaTool(pdfPath));
+      if (rawText.length >= MIN_FULLTEXT_CHARS) {
         onProgress(`已抽取全文：${paper.title.slice(0, 50)}（${rawText.length} 字）`);
         return {
           ...base,
           readScope: 'fulltext',
-          fullText: rawText.slice(0, MAX_FULLTEXT_CHARS),
+          fullText: rawText.slice(0, PROMPT_FULLTEXT_CHARS),
+          searchableText: rawText,
         };
       }
     } finally {
       fs.rmSync(pdfPath, { force: true });
     }
   } catch {
-    // 下载失败则诚实退回仅读摘要
+    // 下载失败则诚实退回仅读摘要或仅题录
   }
   return base;
 }
@@ -531,8 +674,22 @@ export function formatAuthorsShort(authors) {
 export async function gatherTopicPapers(topic, {
   workDir,
   fetchFn = fetch,
+  lookupFn = dns.promises.lookup,
+  extractPdfFn = extractPdfViaTool,
   onProgress = () => {},
 } = {}) {
+  const pinnedList = Array.isArray(topic?.pinnedSources) ? topic.pinnedSources : [];
+  const pinned = pinnedList.length
+    ? await fetchPinnedSources(pinnedList, { workDir, fetchFn, lookupFn, extractPdfFn, onProgress })
+    : [];
+
+  if (topic?.pinnedOnly === true) {
+    const fullTextCount = pinned.filter((p) => p.readScope === 'fulltext').length;
+    const metaOnlyCount = pinned.filter((p) => p.readScope === 'metadata_only').length;
+    onProgress(`使用钉住来源 ${pinned.length} 份（全文 ${fullTextCount} 份，仅题录 ${metaOnlyCount} 份；pinnedOnly=true 跳过学术库检索）`);
+    return pinned;
+  }
+
   const query = String(topic.query || topic.title || '').trim();
   const hints = parseSeminalHints(topic.seminalHint || '');
   const isArxivDomain = topic.domain === 'AI' || topic.domain === '金融';
@@ -562,35 +719,124 @@ export async function gatherTopicPapers(topic, {
   const merged = mergePaperCandidates(results);
   const selected = selectCorePapers(merged, { query, seminalHint: topic.seminalHint || '' });
 
-  const hydrated = [];
+  const pinnedUrls = new Set(pinned.map((p) => String(p.url || '').trim()).filter(Boolean));
+  const pinnedTitles = new Set(pinned.map((p) => normalizeTitleKey(p.title)).filter(Boolean));
+  const hydrated = [...pinned];
   for (const paper of selected) {
-    hydrated.push(await hydratePaperFullText(paper, { workDir, fetchFn, onProgress }));
+    const pUrl = String(paper.url || paper.pdfUrl || '').trim();
+    const pTitleKey = normalizeTitleKey(paper.title);
+    if ((pUrl && pinnedUrls.has(pUrl)) || (pTitleKey && pinnedTitles.has(pTitleKey))) continue;
+    hydrated.push(await hydratePaperFullText(paper, { workDir, fetchFn, lookupFn, onProgress }));
   }
 
   const fullTextCount = hydrated.filter((p) => p.readScope === 'fulltext').length;
-  onProgress(`论文选定 ${hydrated.length} 篇（读了全文 ${fullTextCount} 篇，仅读摘要 ${hydrated.length - fullTextCount} 篇）`);
+  const abstractCount = hydrated.filter((p) => p.readScope === 'abstract_only').length;
+  const metaOnlyCount = hydrated.filter((p) => p.readScope === 'metadata_only').length;
+  onProgress(`论文选定 ${hydrated.length} 篇（全文 ${fullTextCount} 篇，仅摘要 ${abstractCount} 篇，仅题录 ${metaOnlyCount} 篇）`);
   return hydrated;
 }
 
-export function formatPapersForPrompt(papers) {
-  return papers.map((p, idx) => {
-    const roleLabel = p.role === 'seminal' ? '奠基代表论文'
-      : p.role === 'classic_review' ? '经典权威综述'
-      : p.role === 'review' ? '权威综述'
+// 统一构造带 1-based 编号与真实 readScope 的来源列表，供代码引文核对与事实复核共用（readScope 一律以管线为准）。
+export function buildSourceRecords({ papers = [], deepResearchReport = '' } = {}) {
+  const records = [];
+  for (const p of papers || []) {
+    const scope = p.readScope === 'fulltext'
+      ? 'fulltext'
+      : p.readScope === 'abstract_only' || p.readScope === 'metadata_only'
+        ? p.readScope
+        : inferFallbackReadScope(p);
+    const fullUnclipped = String(p.searchableText || p.fullText || '').trim();
+    const promptExcerpt = scope === 'fulltext'
+      ? String(p.fullText || fullUnclipped).trim().slice(0, PROMPT_FULLTEXT_CHARS)
+      : '';
+    const searchableText = scope === 'fulltext'
+      ? [fullUnclipped, p.abstract || ''].filter(Boolean).join('\n\n')
+      : scope === 'abstract_only'
+        ? String(p.abstract || '')
+        : '';
+    const kind = p.kind === 'background' ? 'background' : 'paper';
+    records.push({
+      index: records.length + 1,
+      sourceType: 'paper',
+      kind,
+      pinned: Boolean(p.pinned),
+      label: '',
+      title: String(p.title || '').trim(),
+      authors: Array.isArray(p.authors) ? formatAuthorsShort(p.authors) : String(p.authors || '').trim(),
+      year: Number(p.year) > 1900 ? Number(p.year) : 0,
+      citations: Number(p.citations) || 0,
+      role: p.role || 'followup',
+      url: String(p.url || p.pdfUrl || '').trim(),
+      readScope: scope,
+      abstract: String(p.abstract || '').trim(),
+      fullText: promptExcerpt,
+      searchableText,
+    });
+  }
+  const drText = String(deepResearchReport || '').trim();
+  if (drText) {
+    records.push({
+      index: records.length + 1,
+      sourceType: 'secondary',
+      kind: 'secondary',
+      pinned: false,
+      label: '二级调研梳理（非论文原文）',
+      title: 'Deep Research 学术背景补充报告',
+      authors: '',
+      year: 0,
+      citations: 0,
+      role: 'secondary',
+      url: '',
+      readScope: 'secondary',
+      abstract: '',
+      fullText: drText,
+      searchableText: drText,
+    });
+  }
+  return records;
+}
+
+export function formatSourceRecordsForPrompt(records) {
+  return (records || []).map((r) => {
+    if (r.sourceType === 'secondary') {
+      return [
+        `--- 来源 ${r.index}（二级调研梳理，非论文原文）---`,
+        '类型：二级调研补充报告（readScope=secondary；口播中只能说「有梳理提到」，严禁说成「论文里写了」，严禁带具体数字）',
+        `【调研补充正文】\n${r.fullText}`,
+      ].join('\n');
+    }
+    const isBackground = r.kind === 'background';
+    const roleLabel = r.role === 'seminal' ? '奠基代表论文'
+      : r.role === 'classic_review' ? '经典权威综述'
+      : r.role === 'review' ? '权威综述'
+      : r.role === 'pinned' ? '指定原文'
       : '高引用跟进研究';
-    const scopeLabel = p.readScope === 'fulltext' ? '已获取并阅读开放获取全文' : '仅获取到摘要/题录（未读全文，口播中必须明确说明）';
-    const body = p.readScope === 'fulltext'
-      ? `【开放获取全文摘录】\n${p.fullText}`
-      : `【论文摘要】\n${p.abstract || '（版权受限，仅获取到题录与引用元数据，未读全文）'}`;
+    const scopeLabel = r.readScope === 'fulltext'
+      ? '已获取并阅读开放获取全文 (fulltext)'
+      : r.readScope === 'abstract_only'
+        ? '仅获取到摘要 (abstract_only，未读全文；所有引文必须严格出自下方摘要)'
+        : '仅获取到题录与引用元数据 (metadata_only，无全文且无摘要；除这篇论文存在、作者与发表年份外，严禁挂载任何事实条目)';
+    const body = r.readScope === 'fulltext'
+      ? `【开放获取全文摘录】\n${r.fullText}`
+      : r.readScope === 'abstract_only'
+        ? `【论文摘要】\n${r.abstract}`
+        : '【无正文/无摘要】仅核对了题录与引用元数据，未读全文。';
     return [
-      `--- 论文 ${idx + 1}（${roleLabel}）---`,
-      `标题：${p.title}`,
-      `作者：${formatAuthorsShort(p.authors)}`,
-      `年份：${p.year || '未知'}`,
-      `被引次数：${p.citations || 0}`,
-      `链接：${p.url || p.pdfUrl || '无'}`,
+      isBackground
+        ? `--- 来源 ${r.index}（背景史料）---`
+        : `--- 来源 ${r.index}（论文 · ${roleLabel}）---`,
+      ...(isBackground ? ['类型：背景史料（本人自述或官方文件，不是论文）'] : []),
+      `标题：${r.title}`,
+      `作者：${r.authors || '未知作者'}`,
+      `年份：${r.year || '未知'}`,
+      ...(isBackground ? [] : [`被引次数：${r.citations || 0}`]),
+      `链接：${r.url || '无'}`,
       `阅读范围：${scopeLabel}`,
       body,
     ].join('\n');
   }).join('\n\n');
+}
+
+export function formatPapersForPrompt(papers, { deepResearchReport = '' } = {}) {
+  return formatSourceRecordsForPrompt(buildSourceRecords({ papers, deepResearchReport }));
 }

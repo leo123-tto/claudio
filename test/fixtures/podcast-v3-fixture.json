@@ -1,0 +1,234 @@
+{
+  "brief": {
+    "formatVersion": 3,
+    "form": "question",
+    "question": "为什么要先拆步骤再做校验？",
+    "sources": [
+      {
+        "title": "Stepwise Verification in Synthetic Systems",
+        "authors": "A. Sample, B. Example",
+        "year": 2024,
+        "url": "https://example.org/papers/stepwise-2024",
+        "readScope": "fulltext",
+        "kind": "paper"
+      },
+      {
+        "title": "Early Notes on Modular Checks",
+        "authors": "C. Demo",
+        "year": 2018,
+        "url": "https://example.org/papers/modular-2018",
+        "readScope": "abstract_only",
+        "kind": "paper"
+      }
+    ],
+    "quotes": [
+      {
+        "id": "q1",
+        "who": "示例论文",
+        "quote": "Separating extraction from presentation reduces error propagation across stages.",
+        "zh": "把提取和表达分开，能减少错误在各阶段之间传递。",
+        "sourceIndex": 1
+      },
+      {
+        "id": "q2",
+        "who": "示例论文",
+        "quote": "The measured gains hold mainly under controlled benchmark tasks.",
+        "zh": "测得的改进主要在受控基准任务下成立。",
+        "sourceIndex": 1
+      }
+    ],
+    "facts": [
+      { "id": "f1", "fact": "示例论文比较了一步法和分步法两套流程。", "quote": "We compared single-pass and staged verification workflows.", "sourceIndex": 1 },
+      { "id": "f2", "fact": "分步法先做逐条核对，再交给后续环节。", "quote": "The staged method verifies each item before downstream drafting.", "sourceIndex": 1 },
+      { "id": "f3", "fact": "实验在十二组公开合成任务上运行。", "quote": "Experiments ran on twelve public synthetic tasks.", "sourceIndex": 1 },
+      { "id": "f4", "fact": "一步法容易把上游偏差直接带进成品。", "quote": "Single-pass pipelines carry upstream drift directly into outputs.", "sourceIndex": 1 },
+      { "id": "f5", "fact": "分步法在受控任务里把遗漏率降了一截。", "quote": "Staged checks lowered omission rates on controlled tasks.", "sourceIndex": 1 },
+      { "id": "f6", "fact": "作者提醒受控任务不等于复杂现场。", "quote": "Controlled benchmarks do not fully represent open field conditions.", "sourceIndex": 1 },
+      { "id": "f7", "fact": "二零一八年的早期笔记只提供了摘要。", "quote": "Early modular checks focused on simple rule tables.", "sourceIndex": 2 }
+    ],
+    "carry": {
+      "oneLine": "先核清底料再组织表达，比一口气写完更稳。",
+      "recapQuestion": "上回说的分步法，最关键的那道隔断设在哪儿？",
+      "recapAnswer": "设在提取事实和组织表达之间，先把底料核实再写。",
+      "roadQuestion": "你手头常做的复核工作里，哪一步最该单独拆出来？"
+    }
+  },
+  "script": {
+    "formatVersion": 3,
+    "form": "question",
+    "title": "为什么先核底料再写更稳",
+    "summary": "用一份虚构的示例论文，讲清为什么把提取和表达拆开能挡住上游偏差，以及受控实验的适用边界。",
+    "chapters": [
+      {
+        "title": "一口气写完为什么容易偏",
+        "summary": "提出分步核对的核心问题",
+        "turns": [
+          {
+            "speaker": "A",
+            "text": "二零二四年，一份示例论文比了两套做法。一套一口气写完。一套先拆再写。",
+            "kind": "hook",
+            "factIds": ["f1"],
+            "pause": "beat"
+          },
+          {
+            "speaker": "A",
+            "text": "表面上看，一口气写完省时省力。可真正跑起来，两套流程的结果拉开了差距。",
+            "factIds": ["f1"]
+          },
+          {
+            "speaker": "A",
+            "text": "先说这事为什么跟你有关。平时整理长材料，你也常遇到前后对不上的困扰。",
+            "kind": "profile"
+          },
+          {
+            "speaker": "A",
+            "text": "同样一份底料，为什么拆成两步反而更稳？",
+            "kind": "question",
+            "pause": "beat"
+          },
+          {
+            "speaker": "A",
+            "text": "论文里是这么写的。",
+            "factIds": ["f1"]
+          },
+          {
+            "speaker": "B",
+            "text": "把提取和表达分开，能减少错误在各阶段之间传递。",
+            "quoteId": "q1"
+          }
+        ]
+      },
+      {
+        "title": "拆开以后到底拦住了什么",
+        "summary": "直觉猜想与核心机制",
+        "turns": [
+          {
+            "speaker": "A",
+            "text": "先别往下听。换了你，会先把哪一步独立出来？",
+            "kind": "guess",
+            "pause": "long"
+          },
+          {
+            "speaker": "A",
+            "text": "直觉是写完再通读一遍。可论文指出，一步法会把上游偏差直接带进成品。",
+            "factIds": ["f4"]
+          },
+          {
+            "speaker": "A",
+            "text": "一旦成稿已经写顺，读的人很难察觉源头少了半句。错的判断就这样被包进了流畅的话里。",
+            "factIds": ["f4"]
+          },
+          {
+            "speaker": "A",
+            "text": "我打个比方，这不是论文的话。就像配药前先核对药方，核准了再抓药。",
+            "kind": "metaphor"
+          },
+          {
+            "speaker": "A",
+            "text": "分步法的做法很朴素。先逐条核对底料，过关了再交给表达环节。这叫阶段隔离。",
+            "factIds": ["f2"],
+            "pause": "beat"
+          }
+        ]
+      },
+      {
+        "title": "实验做了什么，又管不到哪儿",
+        "summary": "机制回顾与证据边界",
+        "turns": [
+          {
+            "speaker": "A",
+            "text": "到这儿捋一遍。先取底料。再逐条核对。核准后再写表达。每步只管一件事。",
+            "kind": "midrecap"
+          },
+          {
+            "speaker": "A",
+            "text": "论文在十二组公开合成任务上跑了对照。分步法把遗漏率降了一截。",
+            "factIds": ["f3", "f5"]
+          },
+          {
+            "speaker": "A",
+            "text": "任务越长，拆开核对的优势越明显。上游有错，当场就被拦在门外。",
+            "factIds": ["f5"]
+          },
+          {
+            "speaker": "A",
+            "text": "顺带交个底。二零一八年那篇早期笔记，这次只读到了摘要，不展开细讲。",
+            "kind": "scope",
+            "factIds": ["f7"]
+          },
+          {
+            "speaker": "A",
+            "text": "作者也留了分寸。原话是这么说的。",
+            "factIds": ["f6"]
+          },
+          {
+            "speaker": "B",
+            "text": "测得的改进主要在受控基准任务下成立。",
+            "quoteId": "q2"
+          },
+          {
+            "speaker": "A",
+            "text": "这就是边界。受控任务整齐干净，现实材料往往残缺，不能直接划等号。",
+            "kind": "limits",
+            "factIds": ["f6"]
+          }
+        ]
+      },
+      {
+        "title": "回到日常复核",
+        "summary": "推论、带走一句与路上问题",
+        "turns": [
+          {
+            "speaker": "A",
+            "text": "下面这句是我的推论，不是论文的结论。日常审阅长稿时，把核事实和改文风拆成两趟，省心不少。",
+            "kind": "inference"
+          },
+          {
+            "speaker": "A",
+            "text": "前面只盯材料有没有出处。后面只管句子顺不顺耳。这是我的推论，论文里没写。",
+            "kind": "inference"
+          },
+          {
+            "speaker": "A",
+            "text": "带走一句话。先核清底料再组织表达，比一口气写完更稳。",
+            "kind": "takeaway",
+            "pause": "beat"
+          },
+          {
+            "speaker": "A",
+            "text": "留个问题路上想。你手头常做的复核工作里，哪一步最该单独拆出来？",
+            "kind": "road"
+          }
+        ]
+      }
+    ],
+    "glossary": [
+      {
+        "term": "阶段隔离",
+        "en": "Stage Isolation",
+        "definition": "把事实核对和内容表达分成独立步骤，防止上游出错连带污染成品。"
+      },
+      {
+        "term": "上游偏差",
+        "en": "Upstream Drift",
+        "definition": "在材料抽取阶段产生的误差，如果没有拦截，会一路传到最终输出。"
+      },
+      {
+        "term": "受控基准",
+        "en": "Controlled Benchmark",
+        "definition": "条件整齐、变量有限的测试任务集，适合对照但不等同复杂现场。"
+      },
+      {
+        "term": "遗漏率",
+        "en": "Omission Rate",
+        "definition": "成品中漏掉关键核对条目的比例，用来衡量流程稳不稳。"
+      }
+    ],
+    "carry": {
+      "oneLine": "先核清底料再组织表达，比一口气写完更稳。",
+      "recapQuestion": "上回说的分步法，最关键的那道隔断设在哪儿？",
+      "recapAnswer": "设在提取事实和组织表达之间，先把底料核实再写。",
+      "roadQuestion": "你手头常做的复核工作里，哪一步最该单独拆出来？"
+    }
+  }
+}

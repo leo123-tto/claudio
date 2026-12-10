@@ -95,10 +95,10 @@ export function assertPublicUrl(rawUrl) {
     throw new Error(`非法网址：${rawUrl}`);
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error(`只支持 http/https 公开网址：${rawUrl}`);
+    throw Object.assign(new Error(`只支持 http/https 公开网址：${rawUrl}`), { code: 'PODCAST_PRIVATE_URL' });
   }
   if (isPrivateHost(parsed.hostname)) {
-    throw new Error(`红线拦截：拒绝抓取内网或私有节点网址（${parsed.hostname}）`);
+    throw Object.assign(new Error(`红线拦截：拒绝抓取内网或私有节点网址（${parsed.hostname}）`), { code: 'PODCAST_PRIVATE_URL' });
   }
   return parsed.toString();
 }
@@ -108,7 +108,9 @@ export async function assertPublicUrlResolved(rawUrl, { lookupFn = dns.promises.
   const { hostname } = new URL(safeUrl);
   const cleanHost = hostname.replace(/^\[|\]$/g, '');
   if (net.isIP(cleanHost)) {
-    if (isPrivateIp(cleanHost)) throw new Error(`红线拦截：目标 IP 属于私有/保留网段（${cleanHost}）`);
+    if (isPrivateIp(cleanHost)) {
+      throw Object.assign(new Error(`红线拦截：目标 IP 属于私有/保留网段（${cleanHost}）`), { code: 'PODCAST_PRIVATE_URL' });
+    }
     return safeUrl;
   }
   let records;
@@ -122,7 +124,10 @@ export async function assertPublicUrlResolved(rawUrl, { lookupFn = dns.promises.
   for (const rec of list) {
     const addr = rec?.address || '';
     if (!addr || isPrivateIp(addr)) {
-      throw new Error(`红线拦截：网址 ${cleanHost} 解析到私有/内网 IP（${addr || 'unknown'}）`);
+      throw Object.assign(
+        new Error(`红线拦截：网址 ${cleanHost} 解析到私有/内网 IP（${addr || 'unknown'}）`),
+        { code: 'PODCAST_PRIVATE_URL' },
+      );
     }
   }
   return safeUrl;
@@ -168,6 +173,15 @@ export function htmlToText(html) {
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
+    .replace(/&#39;|&#x27;|&apos;/gi, "'")
+    .replace(/&rsquo;|&lsquo;/gi, "'")
+    .replace(/&rdquo;|&ldquo;/gi, '"')
+    .replace(/&mdash;/gi, '—')
+    .replace(/&ndash;/gi, '–')
+    .replace(/&#(\d+);/g, (_m, n) => {
+      const code = Number(n);
+      return Number.isFinite(code) && code > 0 && code < 0x10ffff ? String.fromCodePoint(code) : ' ';
+    })
     .replace(/\n{3,}/g, '\n\n')
     .replace(/[ \t]{2,}/g, ' ')
     .trim();
