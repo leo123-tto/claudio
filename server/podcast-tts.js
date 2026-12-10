@@ -2,9 +2,10 @@
 // 1. 优先走 Claudio 现成的 pc5090（Fish Drama 3），复用 server/tts/pc5090.js 的隧道与 gpuctl 拉起；
 //    不改 gpuctl 配置、不碰 Windows 动态壁纸。
 // 2. 给 DJ 让路：动用 5090 之前及每章之间检查 DJ 最近 10 分钟是否有播放/语音活动（playback.json 与 /api/status），
-//    DJ 在用时等待让路；超过等待上限则改走 gemini-3.8-flash-tts，绝不和直播口播抢 5090。
-// 3. 双主播用两个音色（默认 claudio + 另一个已注册可用音色）；只有一个可用音色时自动单人讲述，不克隆新声音。
-// 4. 30 分钟内拉不起来则自动退到 gemini-3.8-flash-tts（多说话人）。
+//    DJ 在用时等待让路，绝不和直播口播抢 5090。
+// 3. 支持混合双主播（如第一主播 5090 claudio + 第二主播 gemini:Orus）：按固定组合分别合成并用同一 loudnorm 拉齐响度；
+//    混合模式下任何失败（5090 不可用、Gemini 失败、超单期上限）直接中止报错，绝不静默回退到被排除或其它音色。
+// 4. 纯 5090 模式下 30 分钟内拉不起来可自动退到 gemini-3.8-flash-tts（多说话人）。
 // 5. 逐段合成后经 ffmpeg 统一采样率/码率拼接为一个 MP3，按章节统计真实起始时间戳回填 JSON。
 import fs from 'node:fs';
 import os from 'node:os';
@@ -22,8 +23,15 @@ import { DEFAULT_TTS_MODEL, synthesizeGeminiMultiSpeaker } from './podcast-gemin
 
 export const DEFAULT_PC5090_WAIT_MS = 30 * 60_000;
 export const DEFAULT_DJ_ACTIVE_WINDOW_MS = 10 * 60_000;
-const TURN_GAP_SEC = 0.25;
+export const DEFAULT_MAX_EPISODE_TTS_USD = 5;
+const TURN_GAP_SEC = 0.28;
 const CHAPTER_GAP_SEC = 0.7;
+const GEMINI_VOICE_RE = /^gemini:([A-Za-z][A-Za-z0-9_-]{1,39})$/i;
+
+export function parseGeminiVoiceSpec(spec) {
+  const m = String(spec || '').trim().match(GEMINI_VOICE_RE);
+  return m ? m[1] : '';
+}
 
 export function findBinary(name, envKey = '') {
   const candidates = [
@@ -76,11 +84,30 @@ function makeSilenceMp3(dest, seconds, ffmpegBin) {
   ], { stdio: 'pipe' });
 }
 
-function normalizeToMp3(src, dest, ffmpegBin) {
+function isHeaderedAudioBuffer(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 4) return false;
+  const h4 = buf.subarray(0, 4).toString('latin1');
+  if (h4 === 'RIFF' || h4 === 'fLaC' || h4 === 'OggS') return true;
+  if (buf.subarray(0, 3).toString('latin1') === 'ID3') return true;
+  if (buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0) return true;
+  return false;
+}
+
+export function normalizeToMp3(src, dest, ffmpegBin, { mimeType = '', rawBuf = null, loudnorm = false } = {}) {
+  const rawPcm = /pcm|l16/i.test(String(mimeType || '')) || (Buffer.isBuffer(rawBuf) && !isHeaderedAudioBuffer(rawBuf));
+  const inputArgs = [];
+  if (rawPcm) {
+    const rateMatch = String(mimeType || '').match(/rate=(\d+)/i);
+    const rate = rateMatch ? rateMatch[1] : '24000';
+    inputArgs.push('-f', 's16le', '-ar', rate, '-ac', '1');
+  }
+  const filterArgs = loudnorm ? ['-af', 'loudnorm=I=-16:TP=-1.5:LRA=11'] : [];
   execFileSync(ffmpegBin, [
     '-loglevel', 'error', '-y',
+    ...inputArgs,
     '-i', src,
     '-ar', '44100', '-ac', '1',
+    ...filterArgs,
     '-c:a', 'libmp3lame', '-b:a', '128k',
     dest,
   ], { stdio: 'pipe' });
@@ -193,12 +220,22 @@ export async function waitForPc5090({
   return { ready: false, reason: lastReason || '超过 30 分钟等待上限' };
 }
 
+function parseExcludeList(value) {
+  if (Array.isArray(value)) return value.map((s) => String(s || '').trim()).filter(Boolean);
+  return String(value || '').split(',').map((s) => s.trim()).filter(Boolean);
+}
+
 export async function resolvePc5090Voices({
   baseUrl,
   voiceA = process.env.PODCAST_VOICE_A || 'claudio',
   voiceB = process.env.PODCAST_VOICE_B || '',
+  excludeVoices = process.env.PODCAST_EXCLUDE_VOICES
+    ? parseExcludeList(process.env.PODCAST_EXCLUDE_VOICES)
+    : [],
   fetchFn = fetch,
 } = {}) {
+  const excluded = new Set(parseExcludeList(excludeVoices));
+  const geminiVoiceB = parseGeminiVoiceSpec(voiceB);
   let available = [];
   try {
     const res = await fetchFn(`${String(baseUrl).replace(/\/+$/, '')}/v1/references/list`, {
@@ -210,43 +247,75 @@ export async function resolvePc5090Voices({
     }
   } catch { /* 读取列表失败时按配置走 */ }
 
-  const primary = available.length && !available.includes(voiceA) ? available[0] : voiceA;
+  const allowed = available.filter((id) => !excluded.has(id));
+
+  // 混合组合（如第一主播 5090 claudio + 第二主播 gemini:Orus）：严格锁死组合，绝不静默替换成任何其他 5090 音色。
+  if (geminiVoiceB) {
+    if (excluded.has(voiceA)) {
+      throw Object.assign(new Error(`第一主播音色 ${voiceA} 在排除列表中，已中止配音`), { code: 'PODCAST_VOICE_EXCLUDED' });
+    }
+    if (available.length && !available.includes(voiceA)) {
+      throw Object.assign(new Error(`5090 未找到指定的第一主播音色 ${voiceA}（现有：${available.join(', ')}），拒绝回退到其他音色`), { code: 'PODCAST_VOICE_MISSING' });
+    }
+    const specB = `gemini:${geminiVoiceB}`;
+    return { singleHost: false, hybrid: true, voiceA, voiceB: specB, geminiVoiceB, voices: [voiceA, specB] };
+  }
+
+  if (excluded.has(voiceA) && !allowed.length) {
+    throw Object.assign(new Error(`所有 5090 音色均已被排除，无法继续配音`), { code: 'PODCAST_VOICE_EXCLUDED' });
+  }
+  const primary = allowed.length && !allowed.includes(voiceA) ? allowed[0] : voiceA;
   let secondary = '';
-  if (voiceB && (!available.length || available.includes(voiceB)) && voiceB !== primary) {
+  if (
+    voiceB
+    && !excluded.has(voiceB)
+    && (!available.length || available.includes(voiceB))
+    && voiceB !== primary
+  ) {
     secondary = voiceB;
-  } else if (available.length > 1) {
-    secondary = available.find((id) => id !== primary) || '';
+  } else if (allowed.length > 1) {
+    secondary = allowed.find((id) => id !== primary) || '';
   }
 
   if (!secondary) {
-    return { singleHost: true, voiceA: primary, voiceB: primary, voices: [primary] };
+    return { singleHost: true, hybrid: false, voiceA: primary, voiceB: primary, geminiVoiceB: '', voices: [primary] };
   }
-  return { singleHost: false, voiceA: primary, voiceB: secondary, voices: [primary, secondary] };
+  return { singleHost: false, hybrid: false, voiceA: primary, voiceB: secondary, geminiVoiceB: '', voices: [primary, secondary] };
 }
 
-async function synthTurnPc5090(text, voice, { baseUrl, fetchFn = fetch }) {
+async function synthTurnPc5090(text, voice, {
+  baseUrl,
+  fetchFn = fetch,
+  sleepFn = (ms) => new Promise((r) => setTimeout(r, ms)),
+}) {
   const lead = '[warm, natural Chinese podcast host, clear conversational tone]';
+  let lastError = null;
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    const res = await fetchFn(`${baseUrl}/v1/tts`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        text: `${lead} ${text}`,
-        reference_id: voice,
-        format: 'mp3',
-      }),
-      signal: AbortSignal.timeout(180_000),
-    });
-    if (res.ok) {
-      const buf = Buffer.from(await res.arrayBuffer());
-      if (buf.length > 500) return buf;
-    } else if (attempt === 1) {
-      const detail = await res.text().catch(() => '');
-      throw new Error(`5090 合成失败 (${res.status}): ${detail.slice(0, 240)}`);
+    try {
+      const res = await fetchFn(`${baseUrl}/v1/tts`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text: `${lead} ${text}`,
+          reference_id: voice,
+          format: 'mp3',
+        }),
+        signal: AbortSignal.timeout(180_000),
+      });
+      if (res.ok) {
+        const buf = Buffer.from(await res.arrayBuffer());
+        if (buf.length > 500) return buf;
+        lastError = new Error('5090 合成返回空音频');
+      } else {
+        const detail = await res.text().catch(() => '');
+        lastError = new Error(`5090 合成失败 (${res.status}): ${detail.slice(0, 240)}`);
+      }
+    } catch (error) {
+      lastError = error;
     }
-    await new Promise((r) => setTimeout(r, 1500));
+    if (attempt === 0) await sleepFn(1500);
   }
-  throw new Error('5090 合成返回空音频');
+  throw lastError || new Error('5090 合成返回空音频');
 }
 
 // 按最大汉字数把一章内的 turns 切成若干块，避免单次 Gemini TTS 超出输出上限。
@@ -288,6 +357,44 @@ export async function yieldToDjIfBusy({
   return { yielded: waited > 0, checks: maxChecks, stillBusy: true };
 }
 
+async function synthTurnGeminiSingle(text, voiceName, {
+  apiKey,
+  model,
+  budget,
+  fetchFn = fetch,
+  sleepFn = (ms) => new Promise((r) => setTimeout(r, ms)),
+}) {
+  let lastError = null;
+  const retryDelays = [2000, 6000];
+  for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
+    try {
+      const res = await synthesizeGeminiMultiSpeaker({
+        apiKey,
+        turns: [{ speaker: 'B', text }],
+        voices: { A: 'Kore', B: voiceName },
+        model,
+        budget,
+        fetchFn,
+      });
+      if (!Buffer.isBuffer(res.audioBuffer) || res.audioBuffer.length < 500) {
+        throw Object.assign(new Error(`Gemini TTS (${voiceName}) 返回空或过短音频`), { code: 'PODCAST_GEMINI_VOICE_FAILED' });
+      }
+      return res;
+    } catch (error) {
+      lastError = error;
+      // 预算上限或鉴权/参数错误立刻中止，不重试
+      if (error?.code === 'PODCAST_MONTHLY_CAP' || /\((400|401|403|404)\)/.test(String(error?.message || ''))) {
+        throw error;
+      }
+      if (attempt < retryDelays.length) await sleepFn(retryDelays[attempt]);
+    }
+  }
+  throw Object.assign(
+    new Error(`Gemini 第二主播（${voiceName}）合成失败（不回退到其他音色）：${lastError?.message || lastError}`),
+    { code: lastError?.code || 'PODCAST_GEMINI_VOICE_FAILED' },
+  );
+}
+
 export async function synthesizeEpisodeAudio({
   chapters,
   outputPath,
@@ -296,18 +403,39 @@ export async function synthesizeEpisodeAudio({
   ttsMode = 'auto', // 'auto' | 'pc5090' | 'gemini'
   pc5090Cfg = currentPc5090Config(),
   pc5090WaitMs = DEFAULT_PC5090_WAIT_MS,
+  voiceConfig = null,
+  maxEpisodeTtsUsd = Number(process.env.PODCAST_MAX_EPISODE_TTS_USD ?? DEFAULT_MAX_EPISODE_TTS_USD) || DEFAULT_MAX_EPISODE_TTS_USD,
   geminiApiKey = '',
-  geminiVoices = { A: 'Kore', B: 'Puck' },
+  geminiVoices = { A: 'Kore', B: 'Orus' },
   geminiTtsModel = process.env.PODCAST_TTS_FALLBACK_MODEL || DEFAULT_TTS_MODEL,
   budget,
   djCheckFn = () => checkDjActivity({ dataDir }),
   djCheckEveryTurns = 4,
   fetchFn = fetch,
+  waitForPc5090Fn = waitForPc5090,
+  sleepFn = (ms) => new Promise((r) => setTimeout(r, ms)),
   onProgress = () => {},
 } = {}) {
   const ffmpegBin = findBinary('ffmpeg', 'FFMPEG_BIN');
   const ffprobeBin = findBinary('ffprobe', 'FFPROBE_BIN');
   if (!ffmpegBin) throw new Error('找不到 ffmpeg，无法拼接听讲 MP3');
+
+  const envExclude = parseExcludeList(process.env.PODCAST_EXCLUDE_VOICES);
+  const profileExclude = parseExcludeList(voiceConfig?.exclude);
+  const mergedExclude = [...new Set([...profileExclude, ...envExclude])];
+  const configuredVoiceA = process.env.PODCAST_VOICE_A || voiceConfig?.voiceA || 'claudio';
+  const configuredVoiceB = process.env.PODCAST_VOICE_B || voiceConfig?.voiceB || '';
+  const hybridGeminiVoiceB = parseGeminiVoiceSpec(configuredVoiceB);
+
+  // 混合组合（5090 第一主播 + Gemini 第二主播，如 claudio + gemini:Orus）：启动前即校验 key 与月预算
+  if (hybridGeminiVoiceB && ttsMode !== 'gemini') {
+    if (!geminiApiKey) {
+      throw Object.assign(new Error(`第二主播 ${configuredVoiceB} 缺少听讲专用 Gemini API key，已中止（不回退其他音色）`), {
+        code: 'PODCAST_GEMINI_KEY_MISSING',
+      });
+    }
+    budget?.assertMonthlyBudget();
+  }
 
   fs.mkdirSync(workDir, { recursive: true });
   const gapTurn = path.join(workDir, 'gap-turn.mp3');
@@ -324,11 +452,28 @@ export async function synthesizeEpisodeAudio({
   if (ttsMode === 'gemini') {
     provider = geminiTtsModel;
   } else {
-    const check = await waitForPc5090({ cfg: pc5090Cfg, maxWaitMs: pc5090WaitMs, djCheckFn, fetchFn, onProgress });
+    const check = await waitForPc5090Fn({ cfg: pc5090Cfg, maxWaitMs: pc5090WaitMs, djCheckFn, fetchFn, onProgress });
     if (check.ready) {
-      pcVoices = await resolvePc5090Voices({ baseUrl: pc5090Cfg.baseUrl, fetchFn });
+      pcVoices = await resolvePc5090Voices({
+        baseUrl: pc5090Cfg.baseUrl,
+        voiceA: configuredVoiceA,
+        voiceB: configuredVoiceB,
+        excludeVoices: mergedExclude,
+        fetchFn,
+      });
       voicesUsed = pcVoices.voices;
-      onProgress(`使用 5090 Fish Drama 3 配音，音色：${voicesUsed.join(' + ')}`);
+      if (pcVoices.hybrid) {
+        provider = `pc5090+${geminiTtsModel}`;
+        onProgress(`使用混合配音：第一主播 5090（${pcVoices.voiceA}）+ 第二主播 ${geminiTtsModel}（${pcVoices.geminiVoiceB}），单期上限 $${maxEpisodeTtsUsd.toFixed(2)}`);
+      } else {
+        onProgress(`使用 5090 Fish Drama 3 配音，音色：${voicesUsed.join(' + ')}`);
+      }
+    } else if (hybridGeminiVoiceB) {
+      // 老板选定固定组合（claudio + Orus）：5090 不可用时不静默换成别的组合，也不回退到任何被排除音色
+      throw Object.assign(
+        new Error(`5090 第一主播（${configuredVoiceA}）不可用，已中止本期配音（不切换其他音色组合）：${check.reason}`),
+        { code: 'PODCAST_PC5090_UNAVAILABLE' },
+      );
     } else if (ttsMode === 'pc5090') {
       throw new Error(`5090 语音不可用：${check.reason}`);
     } else {
@@ -343,11 +488,12 @@ export async function synthesizeEpisodeAudio({
   let ttsUsd = 0;
   let segIndex = 0;
 
-  if (provider === 'pc5090') {
+  if (provider === 'pc5090' || pcVoices?.hybrid) {
+    const isHybrid = Boolean(pcVoices?.hybrid);
     for (const [ci, ch] of chapters.entries()) {
       // 章间再次检查 DJ 是否突然开播，有则短等让路，避免和直播口播打架
       if (ci > 0) {
-        await yieldToDjIfBusy({ djCheckFn, maxChecks: 10, waitMs: 30_000, onProgress, label: '章间' });
+        await yieldToDjIfBusy({ djCheckFn, maxChecks: 10, waitMs: 30_000, sleepFn, onProgress, label: '章间' });
         segmentFiles.push(gapChapter);
         cursorSec += gapChapterDur;
       }
@@ -359,28 +505,58 @@ export async function synthesizeEpisodeAudio({
       onProgress(`配音第 ${ci + 1}/${chapters.length} 章：${ch.title}（${ch.turns.length} 段）`);
       for (const [ti, turn] of ch.turns.entries()) {
         if (ti > 0) {
-          // 章内每 djCheckEveryTurns 段再检一次 DJ 活跃状态，避免整章（约 1 分钟）持续占卡
+          // 章内每 djCheckEveryTurns 段再检一次 DJ 活跃状态，避免整章持续占卡
           if (djCheckEveryTurns > 0 && ti % djCheckEveryTurns === 0) {
-            await yieldToDjIfBusy({ djCheckFn, maxChecks: 5, waitMs: 30_000, onProgress, label: '章内' });
+            await yieldToDjIfBusy({ djCheckFn, maxChecks: 5, waitMs: 30_000, sleepFn, onProgress, label: '章内' });
           }
           segmentFiles.push(gapTurn);
           cursorSec += gapTurnDur;
         }
-        const voice = turn.speaker === 'B' ? pcVoices.voiceB : pcVoices.voiceA;
-        const rawMp3 = await synthTurnPc5090(turn.text, voice, { baseUrl: pc5090Cfg.baseUrl, fetchFn });
-        const rawFile = path.join(workDir, `seg-${String(segIndex).padStart(4, '0')}.raw.mp3`);
         const normFile = path.join(workDir, `seg-${String(segIndex).padStart(4, '0')}.mp3`);
-        segIndex += 1;
-        fs.writeFileSync(rawFile, rawMp3);
-        normalizeToMp3(rawFile, normFile, ffmpegBin);
-        fs.rmSync(rawFile, { force: true });
+        if (isHybrid && turn.speaker === 'B') {
+          if (ttsUsd >= maxEpisodeTtsUsd) {
+            throw Object.assign(
+              new Error(`本期 Gemini TTS 费用已达单次上限（$${ttsUsd.toFixed(4)} / $${maxEpisodeTtsUsd.toFixed(2)}），已中止配音`),
+              { code: 'PODCAST_EPISODE_TTS_CAP' },
+            );
+          }
+          const { audioBuffer, mimeType, cost } = await synthTurnGeminiSingle(turn.text, pcVoices.geminiVoiceB, {
+            apiKey: geminiApiKey,
+            model: geminiTtsModel,
+            budget,
+            fetchFn,
+            sleepFn,
+          });
+          ttsUsd = Math.round((ttsUsd + cost.usd) * 10000) / 10000;
+          if (ttsUsd > maxEpisodeTtsUsd) {
+            throw Object.assign(
+              new Error(`本期 Gemini TTS 费用超过单次上限（$${ttsUsd.toFixed(4)} > $${maxEpisodeTtsUsd.toFixed(2)}），已中止配音`),
+              { code: 'PODCAST_EPISODE_TTS_CAP' },
+            );
+          }
+          const rawFile = path.join(workDir, `seg-${String(segIndex).padStart(4, '0')}.raw`);
+          segIndex += 1;
+          fs.writeFileSync(rawFile, audioBuffer);
+          normalizeToMp3(rawFile, normFile, ffmpegBin, { mimeType, rawBuf: audioBuffer, loudnorm: true });
+          fs.rmSync(rawFile, { force: true });
+        } else {
+          const voice = turn.speaker === 'B' ? pcVoices.voiceB : pcVoices.voiceA;
+          const rawMp3 = await synthTurnPc5090(turn.text, voice, { baseUrl: pc5090Cfg.baseUrl, fetchFn, sleepFn });
+          const rawFile = path.join(workDir, `seg-${String(segIndex).padStart(4, '0')}.raw.mp3`);
+          segIndex += 1;
+          fs.writeFileSync(rawFile, rawMp3);
+          normalizeToMp3(rawFile, normFile, ffmpegBin, { loudnorm: isHybrid });
+          fs.rmSync(rawFile, { force: true });
+        }
         segmentFiles.push(normFile);
         cursorSec += probeDurationSec(normFile, { ffprobeBin });
       }
     }
   } else {
     if (!geminiApiKey) throw new Error('退回 Gemini TTS 时缺少 Gemini API key');
-    voicesUsed = [geminiVoices.A || 'Kore', geminiVoices.B || 'Puck'];
+    const resolvedGeminiB = hybridGeminiVoiceB || geminiVoices.B || 'Orus';
+    const effectiveGeminiVoices = { A: geminiVoices.A || 'Kore', B: resolvedGeminiB };
+    voicesUsed = [effectiveGeminiVoices.A, effectiveGeminiVoices.B];
     onProgress(`使用 ${geminiTtsModel} 多说话人配音，音色：${voicesUsed.join(' + ')}`);
     for (const [ci, ch] of chapters.entries()) {
       if (ci > 0) {
@@ -399,20 +575,32 @@ export async function synthesizeEpisodeAudio({
           segmentFiles.push(gapTurn);
           cursorSec += gapTurnDur;
         }
-        const { audioBuffer, cost } = await synthesizeGeminiMultiSpeaker({
+        if (ttsUsd >= maxEpisodeTtsUsd) {
+          throw Object.assign(
+            new Error(`本期 Gemini TTS 费用已达单次上限（$${ttsUsd.toFixed(4)} / $${maxEpisodeTtsUsd.toFixed(2)}），已中止配音`),
+            { code: 'PODCAST_EPISODE_TTS_CAP' },
+          );
+        }
+        const { audioBuffer, mimeType, cost } = await synthesizeGeminiMultiSpeaker({
           apiKey: geminiApiKey,
           turns: block,
-          voices: geminiVoices,
+          voices: effectiveGeminiVoices,
           model: geminiTtsModel,
           budget,
           fetchFn,
         });
         ttsUsd = Math.round((ttsUsd + cost.usd) * 10000) / 10000;
-        const rawWav = path.join(workDir, `seg-${String(segIndex).padStart(4, '0')}.wav`);
+        if (ttsUsd > maxEpisodeTtsUsd) {
+          throw Object.assign(
+            new Error(`本期 Gemini TTS 费用超过单次上限（$${ttsUsd.toFixed(4)} > $${maxEpisodeTtsUsd.toFixed(2)}），已中止配音`),
+            { code: 'PODCAST_EPISODE_TTS_CAP' },
+          );
+        }
+        const rawWav = path.join(workDir, `seg-${String(segIndex).padStart(4, '0')}.raw`);
         const normFile = path.join(workDir, `seg-${String(segIndex).padStart(4, '0')}.mp3`);
         segIndex += 1;
         fs.writeFileSync(rawWav, audioBuffer);
-        normalizeToMp3(rawWav, normFile, ffmpegBin);
+        normalizeToMp3(rawWav, normFile, ffmpegBin, { mimeType, rawBuf: audioBuffer, loudnorm: true });
         fs.rmSync(rawWav, { force: true });
         segmentFiles.push(normFile);
         cursorSec += probeDurationSec(normFile, { ffprobeBin });

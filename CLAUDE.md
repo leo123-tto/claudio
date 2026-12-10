@@ -143,11 +143,12 @@ claudio/
 │  ├─ song-tags.js           # 歌曲标签 cache/song-tags.json：6 维受控词表（语种 / 年代 / 曲风 / 情绪 / 节奏 / 人声编曲）；语种年代曲风先按网易云规则直出，其余交盒子本地模型后台按批打（一次一批、前台在忙就让、去重、失败重试），词表外的词丢掉
 │  ├─ tag-profile.js         # 私有加权：喜欢 / 不喜欢 / 听完 / 秒切 / 重播 / 收藏给歌、歌手、标签打分（从事件现算，隐性 30 天半衰期、明确表态 120 天留 25% 底），场景分桶 70/30；标签分 = 收藏先验 0–30 + 收听口碑 ±50 + 明确表态（每次 +20 / −22，语种 / 年代这类大类减半，平滑封顶 ±100），语种 ×0.6 年代 ×0.7；私人匹配分排出给大脑的 12 首（主力 8 / 邻近 3 / 意外 1，每位歌手最多 2 首，约 12% 换进一首 14 天没放的收藏）；手动偏置 cache/tag-overrides.json（多推 / 少推 / 屏蔽）
 │  ├─ private-recs.js        # 上面三件的接线（只在个人版）：buildPromptBundle 用的私有候选、后台打标的启动和排队、标签定向提名、GET / POST /api/taste/tags
-│  ├─ podcasts.js            # 每周听讲（只个人版，公用版 404）：数据目录 podcasts/ 读写（含完整台词 script.json）、JSON 校验、下两期预告、进度与音频流
+│  ├─ podcasts.js            # 每周听讲：数据目录 podcasts/ 读写（含完整台词 script.json）、JSON 校验、下两期预告、进度与音频流；个人版与公用版共用一套节目，公用版只读已通过内容检查（publicPublish=true 且实时复检通过）的脱敏期数
+│  ├─ podcast-content-guard.js # 每周听讲上线前内容检查（内置通用规则 + 外置 podcasts/content-blocklist.txt，不进仓库）：命中敏感词时拦截公用版发布并写告警日志
 │  ├─ podcast-topics.js      # 听讲课程表队列（podcasts/topics.json）与外置听众画像（podcasts/profile.json）
 │  ├─ podcast-papers.js      # 免费学术库检索（OpenAlex / Semantic Scholar / arXiv）：奠基论文硬校验、过滤低引冷门预印本与强相关性筛全文，经安全重定向下载合法 OA 全文
-│  ├─ podcast-gemini.js      # Gemini 客户端：强制显式 GEMINI_API_KEY_FILE（不静默回退）、响应即入账、写稿与备选配音
-│  ├─ podcast-tts.js         # 听讲配音拼接：配音前、章间及每 4 句检 DJ 最近 10 分钟活跃度让路，优先本地 Fish Drama 3，不行退回 Gemini TTS；ffmpeg 拼单一 MP3 并回填章节时间戳
+│  ├─ podcast-gemini.js      # Gemini 客户端：强制显式 GEMINI_API_KEY_FILE（不静默回退）、响应即入账、通用写稿与备选配音
+│  ├─ podcast-tts.js         # 听讲配音拼接：配音前、章间及每 4 句检 DJ 最近 10 分钟活跃度让路，优先本地 Fish Drama 3（支持混合双主播与失败不回退）；ffmpeg 拼单一 MP3 并回填章节时间戳
 │  ├─ podcast-budget.js      # 独立费用与配额护栏（加文件锁 budget.lock）：Deep Research 每周最多 2 次、月度上限、逐期写 podcasts/cost.log
 │  ├─ podcast-input.js       # 手动模式公开输入白名单（只收 podcasts/inbox/ 内 realpath 真实文件或经 DNS + 逐跳重定向私网 IP 校验的公开网址）
 │  ├─ familiarity.js         # 隐性关系进度：第一次听 / 熟客 / 老友 / 只对你，只升不降，界面不出现数字；注入的只是「怎么说话」
@@ -331,10 +332,10 @@ MVP 4 条 → 全功能 6 条：
 | POST | `/api/insert` | 个人版点一下插队：`{kind: 'plaza'\|'friend', id}`，服务端取歌做成一期回 `{episode}`，网页交叉渐变放、放完接回 | ✅ |
 | POST | `/api/events` | 网页上报行为。`play_heartbeat`（每 30 秒）和 `play_stopped`（点停止 / 点不喜欢）只进听歌账本、不进流水日志也不打分；`play_completed` / `skip` 带 `playId`、`deltaSec`、实听的 `listenedSec`；`undo_dislike` 解开禁播并撤掉那条不喜欢；`dislike` 回 `tags`（浮条报标签名用） | ✅ |
 | GET | `/api/stats` | 听歌统计：today / week（含 7 天柱）/ total / discoveries / likeRate / topArtists / busyHours | ✅ |
-| GET | `/api/podcasts` | 每周听讲（只个人版，公用版 404）：期列表（含进度与听完状态）+ 下两期课程表预告 `upcoming` | ✅ |
-| GET | `/api/podcasts/:id` | 单期听讲详情（提要、真实时间戳章节、中英文名词卡、论文来源清单、音频地址、进度） | ✅ |
-| GET | `/api/podcasts/:id/audio` | 单期 MP3 音频流（支持 Range 拖动） | ✅ |
-| POST | `/api/podcasts/:id/progress` | 保存听讲播放进度、倍速与是否听完（写 `podcasts/progress.json`） | ✅ |
+| GET | `/api/podcasts` | 每周听讲：期列表 + 下两期预告 `upcoming`。公用版需鉴权、只读已通过内容检查的脱敏期数、不含试音/私有字段 | ✅ |
+| GET | `/api/podcasts/:id` | 单期听讲详情（提要、真实时间戳章节、中英文名词卡、论文来源清单、音频地址；公用版剥离私有字段，未过审 404） | ✅ |
+| GET | `/api/podcasts/:id/audio` | 单期 MP3 音频流（支持 Range 拖动；公用版需鉴权并复用 `/media` 同套并发与带宽限流） | ✅ |
+| POST | `/api/podcasts/:id/progress` | 保存听讲播放进度、倍速与是否听完（只个人版，写 `podcasts/progress.json`；公用版 404） | ✅ |
 | GET | `/api/taste` | 读用户口味档案（标签偏好见 `/api/taste/tags`） | 未实现 |
 | GET | `/api/plan/today` | 今日节目编排 | 未实现 |
 
@@ -357,6 +358,9 @@ MVP 4 条 → 全功能 6 条：
 | POST | `/guest/find` | `{"ncmId?","title","artist","duration?","level"}` | 只问音源插件（绑定的人自己放不了时用） |
 | POST | `/guest/lyric` | `{"id"}` | 插件歌曲的歌词 |
 | POST | `/guest/levels` | `{"id"}` | 音质菜单：这首按运营者的账号能要哪几档（没绑定的人用） |
+| GET | `/guest/podcasts` | 无 | 公用版只读听讲列表（只含已过审脱敏期数与过滤后的下两期预告） |
+| GET | `/guest/podcasts/:id` | 无 | 公用版单期听讲脱敏详情（未过审回 404） |
+| GET / HEAD | `/guest/podcasts/:id/audio` | `Range?` | 公用版单期听讲音频流（支持 Range 206 / 416，公用版复用 `/media` 限流） |
 
 `/guest/*` 只回歌的信息和播放地址，只搜歌、取地址，不碰播放记录、收藏、记忆、音频缓存。公用版设 `PUBLIC_BORROW_OWNER=0` 关掉。
 

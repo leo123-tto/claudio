@@ -16,7 +16,8 @@ import { createMemberStore, parseVaultKey } from './members.js';
 import { createFriendStore, loadWords } from './friends.js';
 import { startOwnerServer } from './friends-routes.js';
 import { createNcmClient } from './ncm-public.js';
-import { createOwnerChannel } from '../ncm-shared.js';
+import { createOwnerChannel, createRemotePodcastClient } from '../ncm-shared.js';
+import { createPodcastStore } from '../podcasts.js';
 
 const env = process.env;
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
@@ -75,6 +76,14 @@ const turnstileSiteKey = env.PUBLIC_TURNSTILE_SITEKEY || '';
 const turnstileSecret = turnstileSiteKey ? (env.PUBLIC_TURNSTILE_SECRET || readSecretFile(env.PUBLIC_TURNSTILE_SECRET_FILE)) : '';
 if (!turnstileSecret || !turnstileSiteKey) log('turnstile-off', '', turnstileSiteKey ? 'no-secret' : 'no-sitekey');
 
+// 每周听讲（公用版只读收听）：优先读 PUBLIC_PODCASTS_DIR（独立部署/自测），否则经主实例 8099 只读读取已通过内容检查的期数；
+// PUBLIC_PODCASTS=0 关闭听讲；不触发任何付费调用、不开放试音或管理入口。
+const podcasts = env.PUBLIC_PODCASTS === '0'
+  ? null
+  : env.PUBLIC_PODCASTS_DIR
+    ? createPodcastStore({ dir: path.resolve(env.PUBLIC_PODCASTS_DIR) })
+    : (env.NCM_SHARED_URL ? createRemotePodcastClient(env.NCM_SHARED_URL) : null);
+
 const { app, recommendFriend } = createPublicApp({
   hub,
   ncm,
@@ -93,6 +102,7 @@ const { app, recommendFriend } = createPublicApp({
   friendWords,
   ownerName,
   plaza: env.PUBLIC_PLAZA !== '0',
+  podcasts,
   log,
 });
 

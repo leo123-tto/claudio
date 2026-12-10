@@ -6,9 +6,11 @@
 // - 网页优先直接从音乐 CDN 取（见 app.js 的 directUrl），这里是退路：直链失效、浏览器直连放不了时才走。
 // - 先放 20 秒音频（至少 2 MB）让歌快点起来、攒够缓冲，之后按码率 4 倍限速（家里上行要分给所有人；
 //   经 Cloudflare 隧道绕美国，带宽忽高忽低，2 倍时一掉速就卡）；每人同时最多 3 路，断开就停上游。
+import fs from 'node:fs';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { isLevel, minLevel } from '../quality-levels.js';
+import { parseByteRange } from '../ncm-shared.js';
 
 const URL_TTL = 10 * 60_000;
 const BURST = 2 * 1024 * 1024;
@@ -113,5 +115,117 @@ export function createMediaProxy({ ncm, members, qualityFor, fetchFn = fetch, ma
     return entry && { gain: entry.gain, level: entry.level, bitrate: entry.bitrate, url: entry.url, ...(entry.quality ? { quality: entry.quality } : {}) };
   }
 
-  return { remember, handle, meta, streams };
+  function acquireSlot(memberId, res) {
+    const open = streams.get(memberId) || 0;
+    if (open >= maxStreams) return null;
+    streams.set(memberId, open + 1);
+    const controller = new AbortController();
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      controller.abort();
+      const left = (streams.get(memberId) || 1) - 1;
+      if (left > 0) streams.set(memberId, left); else streams.delete(memberId);
+    };
+    res.once('close', release);
+    return { controller, release };
+  }
+
+  // 共用同一套并发路数上限（maxStreams）与带宽限速（throttle）：公用版听讲音频与 /media 共享限流。
+  async function streamUpstream(req, res, openUpstream, { bitrate = 128_000, cacheControl = 'private, no-cache' } = {}) {
+    const memberId = req.member.id;
+    const slot = acquireSlot(memberId, res);
+    if (!slot) return res.status(429).end();
+    const { controller, release } = slot;
+    try {
+      const upstream = await openUpstream({
+        range: req.headers.range ? String(req.headers.range) : '',
+        method: req.method,
+        signal: controller.signal,
+      });
+      if (!upstream || upstream.status === 404) {
+        release();
+        return res.status(404).end();
+      }
+      if (upstream.status === 416) {
+        const cr = upstream.headers.get('content-range');
+        if (cr) res.setHeader('Content-Range', cr);
+        release();
+        return res.status(416).end();
+      }
+      if (!(upstream.status === 200 || upstream.status === 206)) {
+        release();
+        return res.status(upstream.status === 503 ? 503 : 502).end();
+      }
+      res.status(upstream.status);
+      for (const name of PASS_HEADERS) {
+        const value = upstream.headers.get(name);
+        if (value) res.setHeader(name, value);
+      }
+      res.setHeader('Cache-Control', cacheControl);
+      if (req.method === 'HEAD' || !upstream.body) {
+        release();
+        return res.end();
+      }
+      const audioBytesPerSec = (bitrate || 128_000) / 8;
+      const bytesPerSec = Math.max(128 * 1024, audioBytesPerSec * RATE_X);
+      const burst = Math.max(BURST, audioBytesPerSec * BURST_SECONDS);
+      await pipeline(throttle(Readable.fromWeb(upstream.body), { bytesPerSec, burst }), res);
+      release();
+    } catch (error) {
+      const aborted = controller.signal.aborted;
+      release();
+      if (aborted) return;
+      log('media-failed', memberId, error.code || error.name);
+      if (!res.headersSent) res.status(error.code === 'PODCAST_BUSY' || error.code === 'NCM_BUSY' ? 503 : 502).end();
+      else res.destroy();
+    }
+  }
+
+  async function streamLocalFile(req, res, filePath, { bitrate = 128_000, cacheControl = 'private, no-cache' } = {}) {
+    const memberId = req.member.id;
+    const slot = acquireSlot(memberId, res);
+    if (!slot) return res.status(429).end();
+    const { controller, release } = slot;
+    let fileStream = null;
+    controller.signal.addEventListener('abort', () => fileStream?.destroy(), { once: true });
+    try {
+      let stat;
+      try { stat = fs.statSync(filePath); } catch { release(); return res.status(404).end(); }
+      const range = parseByteRange(req.headers.range, stat.size);
+      if (!range.ok) {
+        res.setHeader('Content-Range', `bytes */${stat.size}`);
+        release();
+        return res.status(416).end();
+      }
+      res.status(range.partial ? 206 : 200);
+      res.setHeader('Content-Type', 'audio/mpeg');
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Content-Length', String(range.end - range.start + 1));
+      res.setHeader('Last-Modified', stat.mtime.toUTCString());
+      res.setHeader('ETag', `W/"${stat.size}-${Math.trunc(stat.mtimeMs)}"`);
+      res.setHeader('Cache-Control', cacheControl);
+      if (range.partial) res.setHeader('Content-Range', `bytes ${range.start}-${range.end}/${stat.size}`);
+      if (req.method === 'HEAD') {
+        release();
+        return res.end();
+      }
+      fileStream = fs.createReadStream(filePath, { start: range.start, end: range.end });
+      const audioBytesPerSec = (bitrate || 128_000) / 8;
+      const bytesPerSec = Math.max(128 * 1024, audioBytesPerSec * RATE_X);
+      const burst = Math.max(BURST, audioBytesPerSec * BURST_SECONDS);
+      await pipeline(throttle(fileStream, { bytesPerSec, burst }), res);
+      release();
+    } catch (error) {
+      const aborted = controller.signal.aborted;
+      release();
+      if (aborted) return;
+      log('media-failed', memberId, error.code || error.name);
+      if (!res.headersSent) res.status(502).end();
+      else res.destroy();
+    }
+  }
+
+  return { remember, handle, meta, streams, streamUpstream, streamLocalFile };
 }

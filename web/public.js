@@ -287,7 +287,8 @@ function bindLyrics(song) {
 
 // ---- 对话条、沉浸歌词（和个人版同一份）----
 const SHEETS = ['accountBackdrop', 'historyBackdrop', 'qrBackdrop'];
-const sheetOpen = () => SHEETS.some((id) => !$(id).classList.contains('hidden'));
+const sheetOpen = () => SHEETS.some((id) => !$(id).classList.contains('hidden'))
+  || Boolean($('podcastBackdrop') && !$('podcastBackdrop').classList.contains('hidden'));
 const chatStrip = createChatStrip({ chat: $('chat'), log: $('chatLog'), toggle: $('chatToggle'), onChange: () => immersive.idleHider.refresh() });
 const immersive = wireImmersive({
   button: $('fullscreenBtn'),
@@ -617,11 +618,24 @@ setPlaying(false);
 
 audio.addEventListener('playing', () => {
   setPlaying(true);
+  try { window.dispatchEvent(new CustomEvent('claudio:dj-play')); } catch { /* 测试环境无 CustomEvent */ }
   if (!heartbeatTimer) startHeartbeat($('playBtn').dataset.takeover === '1');
   delete $('playBtn').dataset.takeover;
   if (mode === 'song' && current && !current.reported) {
     current.reported = true;
     api('/api/play/started', { method: 'POST', body: { id: current.id, title: current.title, artist: current.artist, cover: current.cover, ...(current.rec ? { rec: current.rec.id } : {}) } }).catch(() => {});
+  }
+});
+// 放每周听讲时暂停公用版 DJ 节目（听完不自动接歌，同时释放同时在播名额）
+window.addEventListener('claudio:podcast-play', () => {
+  wantPlay = false;
+  clearTimeout(retryTimer);
+  stopPlazaAsk();
+  if (!talk.paused) talk.pause();
+  if (!audio.paused) {
+    audio.pause();
+    stopHeartbeat();
+    api('/api/play/stop', { method: 'POST' }).catch(() => {});
   }
 });
 audio.addEventListener('pause', () => setPlaying(false));

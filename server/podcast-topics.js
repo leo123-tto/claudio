@@ -76,7 +76,7 @@ function writeJsonAtomic(file, data) {
   }
 }
 
-// 从数据目录读取听众个人画像与各领域落点（podcasts/profile.json，不进仓库）；不存在时回落通用默认。
+// 从数据目录读取听众个人画像、领域落点与音色偏好（podcasts/profile.json，不进仓库）；不存在时回落通用默认。
 export function loadPodcastProfile({ dir = config.paths.podcasts } = {}) {
   const file = path.join(dir, 'profile.json');
   const raw = readJsonSafe(file, null);
@@ -88,7 +88,15 @@ export function loadPodcastProfile({ dir = config.paths.podcasts } = {}) {
       if (text) domainFocus[k] = text;
     }
   }
-  return { file, audience, domainFocus };
+  const rawVoices = raw?.voices && typeof raw.voices === 'object' ? raw.voices : {};
+  const voices = {
+    voiceA: String(rawVoices.voiceA || '').trim(),
+    voiceB: String(rawVoices.voiceB || '').trim(),
+    exclude: Array.isArray(rawVoices.exclude)
+      ? rawVoices.exclude.map((s) => String(s || '').trim()).filter(Boolean)
+      : [],
+  };
+  return { file, audience, domainFocus, voices };
 }
 
 export function normalizeDomain(input) {

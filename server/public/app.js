@@ -20,6 +20,7 @@ import { appVersion } from '../version.js';
 import { chatWhen } from '../chat-mode.js';
 import { config } from '../config.js';
 import { KIND_LABEL, NOTE_KINDS, buildNote, mergeInferredNotes, patchNote, pickMentionable, validateMemoryRef } from '../notebook.js';
+import { SAFE_PODCAST_ID } from '../podcasts.js';
 
 const COOKIE = 'dj_dev';
 // 申请凭据：申请时 hub 发的一次性凭据，只放在申请人这个浏览器的 httpOnly cookie 里；批准后换成设备
@@ -136,7 +137,7 @@ function sendError(res, error) {
     const status = error.status >= 400 && error.status < 600 ? error.status : 500;
     return res.status(status).json({ error: error.reason, message: REASONS[error.reason] || '请求没成功' });
   }
-  if (error instanceof BrainBusyError || error instanceof NcmBusyError) {
+  if (error instanceof BrainBusyError || error instanceof NcmBusyError || error?.code === 'PODCAST_BUSY') {
     return res.status(503).json({ error: 'busy', message: error.message });
   }
   return res.status(500).json({ error: 'server_error', message: '出了点问题，稍后再试' });
@@ -160,6 +161,7 @@ export function createPublicApp({
   friends = null, // 好友互荐的存储（friends.js）；不给就不开这个功能
   friendWords = () => [], // 附言 / 昵称的本地敏感词表（数据目录里，不进仓库）
   plaza = true, // 广场（PUBLIC_PLAZA=0 关）；要先开好友
+  podcasts = null, // 每周听讲只读源（本地 store 或 8099 远端只读客户端）；不给就不开听讲（404）
   ownerName = '站长',
   fetchFn = fetch,
   log = () => {},
@@ -400,10 +402,48 @@ export function createPublicApp({
 
   // 菜单里看设备数要准：先丢掉这台的核验缓存再核一次
   // 网页（web/，和个人版同一份）先问这个：公用版只露出配额、最近听过、账号这几样，播放引擎用 public.js
-  app.get('/api/mode', (req, res) => res.json({ mode: 'public', features: { quota: true, history: true, account: true, drive: true, notebook: true, ...(friends ? { friends: true } : {}), ...(friends && plaza ? { plaza: true } : {}), ...(config.chat.enabled ? { chatMode: true } : {}) },
+  app.get('/api/mode', (req, res) => res.json({ mode: 'public', features: { quota: true, history: true, account: true, drive: true, notebook: true, ...(podcasts ? { podcasts: true } : {}), ...(friends ? { friends: true } : {}), ...(friends && plaza ? { plaza: true } : {}), ...(config.chat.enabled ? { chatMode: true } : {}) },
     chat: { bed: config.chat.bed, idleMs: config.chat.idleMs }, version: appVersion() }));
   if (friends) mountFriendRoutes(app, { auth, friends, recommend: recommendFriend, members, failLimiter, clientIp, words: friendWords, ownerName, plaza });
   if (friends) mountSharedPlay();
+
+  // ---- 每周听讲（公用版只读收听：列表、详情、章节、名词卡、论文与音频流；复用现有限流，不开试音/生成/管理/写进度）----
+  if (podcasts) {
+    app.get('/api/podcasts', auth, async (_req, res) => {
+      try {
+        res.setHeader('Cache-Control', 'no-store');
+        if (typeof podcasts.openAudio === 'function') {
+          const { episodes, upcoming } = await podcasts.listPublic();
+          return res.json({ ok: true, episodes, upcoming });
+        }
+        const episodes = podcasts.listPublic();
+        const upcoming = typeof podcasts.upcomingPublic === 'function' ? podcasts.upcomingPublic(2) : [];
+        return res.json({ ok: true, episodes, upcoming });
+      } catch (error) { sendError(res, error); }
+    });
+
+    app.get('/api/podcasts/:id', auth, async (req, res) => {
+      const id = String(req.params.id || '');
+      if (!SAFE_PODCAST_ID.test(id)) return res.status(404).json({ error: 'not_found', message: '没找到这一期听讲' });
+      try {
+        const episode = await podcasts.getPublic(id);
+        if (!episode) return res.status(404).json({ error: 'not_found', message: '没找到这一期听讲' });
+        res.setHeader('Cache-Control', 'no-store');
+        return res.json({ ok: true, episode });
+      } catch (error) { sendError(res, error); }
+    });
+
+    app.get('/api/podcasts/:id/audio', auth, async (req, res) => {
+      const id = String(req.params.id || '');
+      if (!SAFE_PODCAST_ID.test(id)) return res.status(404).end();
+      if (typeof podcasts.openAudio === 'function') {
+        return media.streamUpstream(req, res, (opts) => podcasts.openAudio(id, opts));
+      }
+      const file = typeof podcasts.audioPathPublic === 'function' ? podcasts.audioPathPublic(id) : null;
+      if (!file) return res.status(404).end();
+      return media.streamLocalFile(req, res, file);
+    });
+  }
 
   app.get('/api/me', (req, res, next) => {
     const token = parseCookies(req.headers.cookie)[COOKIE];

@@ -2,9 +2,11 @@
 // 老板的实例开一个只听本机的小服务管名额（NCM_SHARED_SERVE=127.0.0.1:8099），别的实例搜索前来要
 // （NCM_SHARED_URL=http://127.0.0.1:8099）。服务不在（老板实例重启）就按自己的每分钟上限照常搜。
 // 不放在 8090：那个端口经 Tailscale serve 对 tailnet 开着。
+import fs from 'node:fs';
 import http from 'node:http';
 import { plainText } from './tts/tags.js';
 import { LEVELS as QUALITY_LEVELS } from './quality-levels.js';
+import { SAFE_PODCAST_ID } from './podcasts.js';
 
 const MAX_BODY = 2048;
 const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
@@ -77,12 +79,90 @@ async function handleGuest(guest, route, body, reply, { urlTimes }) {
   return reply(404, { ok: false });
 }
 
-export function startSlotServer(address, { grant, cool, tts = null, guest = null }) {
+// 解析单段 HTTP Range 头（bytes=start-end / bytes=start- / bytes=-suffix），支持 Safari 首包探测 bytes=0-1。
+export function parseByteRange(rangeHeader, totalSize) {
+  if (!Number.isFinite(totalSize) || totalSize <= 0) return { ok: false, status: 416 };
+  const raw = String(rangeHeader || '').trim();
+  if (!raw) return { ok: true, partial: false, start: 0, end: totalSize - 1 };
+  const m = /^bytes=(\d*)-(\d*)$/i.exec(raw);
+  if (!m || (!m[1] && !m[2])) return { ok: false, status: 416 };
+  let start;
+  let end;
+  if (!m[1]) {
+    const suffix = Number(m[2]);
+    if (!Number.isFinite(suffix) || suffix <= 0) return { ok: false, status: 416 };
+    start = Math.max(0, totalSize - suffix);
+    end = totalSize - 1;
+  } else {
+    start = Number(m[1]);
+    end = m[2] ? Math.min(Number(m[2]), totalSize - 1) : totalSize - 1;
+  }
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= totalSize || start > end) {
+    return { ok: false, status: 416 };
+  }
+  return { ok: true, partial: true, start, end };
+}
+
+function handleGuestPodcasts(podcasts, req, res, reply) {
+  const url = new URL(req.url || '/', 'http://127.0.0.1');
+  const pathname = url.pathname;
+  if (pathname === '/guest/podcasts') {
+    return reply(200, {
+      ok: true,
+      episodes: podcasts.listPublic(),
+      upcoming: podcasts.upcomingPublic(2),
+    });
+  }
+  const audioMatch = /^\/guest\/podcasts\/([^/]+)\/audio$/.exec(pathname);
+  if (audioMatch) {
+    const id = decodeURIComponent(audioMatch[1]);
+    if (!SAFE_PODCAST_ID.test(id)) return reply(404, { ok: false });
+    const file = podcasts.audioPathPublic(id);
+    if (!file) return reply(404, { ok: false });
+    let stat;
+    try { stat = fs.statSync(file); } catch { return reply(404, { ok: false }); }
+    const range = parseByteRange(req.headers.range, stat.size);
+    if (!range.ok) {
+      res.writeHead(416, { 'content-range': `bytes */${stat.size}` });
+      return res.end();
+    }
+    const headers = {
+      'content-type': 'audio/mpeg',
+      'accept-ranges': 'bytes',
+      'content-length': String(range.end - range.start + 1),
+      'last-modified': stat.mtime.toUTCString(),
+      etag: `W/"${stat.size}-${Math.trunc(stat.mtimeMs)}"`,
+      'cache-control': 'private, no-cache',
+      ...(range.partial ? { 'content-range': `bytes ${range.start}-${range.end}/${stat.size}` } : {}),
+    };
+    res.writeHead(range.partial ? 206 : 200, headers);
+    if (req.method === 'HEAD') return res.end();
+    const stream = fs.createReadStream(file, { start: range.start, end: range.end });
+    res.once('close', () => stream.destroy());
+    stream.on('error', () => { if (!res.headersSent) res.writeHead(500); res.destroy(); });
+    return stream.pipe(res);
+  }
+  const detailMatch = /^\/guest\/podcasts\/([^/]+)$/.exec(pathname);
+  if (detailMatch) {
+    const id = decodeURIComponent(detailMatch[1]);
+    if (!SAFE_PODCAST_ID.test(id)) return reply(404, { ok: false });
+    const episode = podcasts.getPublic(id);
+    if (!episode) return reply(404, { ok: false });
+    return reply(200, { ok: true, episode });
+  }
+  return reply(404, { ok: false });
+}
+
+export function startSlotServer(address, { grant, cool, tts = null, guest = null, podcasts = null }) {
   const urlTimes = [];
   const { host, port } = parseAddress(address);
   const server = http.createServer((req, res) => {
     const reply = (status, body) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
-    if (!LOOPBACK.has(req.socket.remoteAddress) || req.method !== 'POST') return reply(403, { ok: false });
+    if (!LOOPBACK.has(req.socket.remoteAddress)) return reply(403, { ok: false });
+    if (podcasts && (req.method === 'GET' || req.method === 'HEAD') && req.url?.startsWith('/guest/podcasts')) {
+      return handleGuestPodcasts(podcasts, req, res, reply);
+    }
+    if (req.method !== 'POST') return reply(403, { ok: false });
     let raw = '';
     req.setEncoding('utf8');
     req.on('data', (chunk) => { raw += chunk; if (raw.length > MAX_BODY) req.destroy(); });
@@ -171,5 +251,55 @@ export function createOwnerChannel(url, { fetchFn = fetch } = {}) {
     async find(song, { signal } = {}) { return (await ask('/guest/find', song, 25_000, signal)).song || null; },
     async lyric(id, { signal } = {}) { return (await ask('/guest/lyric', { id }, 6_000, signal)).lrc || ''; },
     async levels(id, { signal } = {}) { return (await ask('/guest/levels', { id }, 6_000, signal)).levels || null; },
+  };
+}
+
+// 公用版经本机 8099 只读读取已通过内容检查的每周听讲（不挂老板目录、不碰私密配置、不触发任何付费调用）。
+export function createRemotePodcastClient(url, { fetchFn = fetch } = {}) {
+  async function getJson(route, timeout = 8_000) {
+    let res;
+    try {
+      res = await fetchFn(new URL(route, url), {
+        method: 'GET',
+        signal: AbortSignal.timeout(timeout),
+      });
+    } catch (error) {
+      throw Object.assign(new Error('听讲服务暂时连不上，稍后再试'), { code: 'PODCAST_BUSY', cause: error });
+    }
+    if (res.status === 404) return null;
+    const data = await res.json().catch(() => ({}));
+    if (res.status >= 500 || !res.ok || !data.ok) {
+      throw Object.assign(new Error('听讲服务暂时不可用，稍后再试'), { code: 'PODCAST_BUSY' });
+    }
+    return data;
+  }
+
+  return {
+    async listPublic() {
+      const data = await getJson('/guest/podcasts');
+      return {
+        episodes: Array.isArray(data?.episodes) ? data.episodes : [],
+        upcoming: Array.isArray(data?.upcoming) ? data.upcoming : [],
+      };
+    },
+    async getPublic(id) {
+      if (!SAFE_PODCAST_ID.test(String(id || ''))) return null;
+      const data = await getJson(`/guest/podcasts/${encodeURIComponent(id)}`);
+      return data?.episode || null;
+    },
+    async openAudio(id, { range = '', method = 'GET', signal } = {}) {
+      if (!SAFE_PODCAST_ID.test(String(id || ''))) return null;
+      const headers = range ? { Range: String(range) } : {};
+      try {
+        return await fetchFn(new URL(`/guest/podcasts/${encodeURIComponent(id)}/audio`, url), {
+          method: method === 'HEAD' ? 'HEAD' : 'GET',
+          headers,
+          signal,
+        });
+      } catch (error) {
+        signal?.throwIfAborted();
+        throw Object.assign(new Error('听讲音频暂时连不上，稍后再试'), { code: 'PODCAST_BUSY', cause: error });
+      }
+    },
   };
 }

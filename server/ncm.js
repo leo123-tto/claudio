@@ -93,9 +93,9 @@ function grantRemote() {
   markSent();
   return { ok: true };
 }
-export function startSharedLimitServer(address = config.ncm.sharedServe, { tts = null } = {}) {
+export function startSharedLimitServer(address = config.ncm.sharedServe, { tts = null, podcasts = null } = {}) {
   const guest = { search: guestSearch, songUrl: guestSongUrl, find: guestFind, lyric: guestLyric, levels: guestLevels };
-  return address ? startSlotServer(address, { grant: grantRemote, cool: coolSearch, tts, guest }) : null;
+  return address ? startSlotServer(address, { grant: grantRemote, cool: coolSearch, tts, guest, podcasts }) : null;
 }
 export const grantRemoteForTests = grantRemote;
 

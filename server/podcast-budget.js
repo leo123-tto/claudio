@@ -6,6 +6,7 @@
 // 4. 写稿 / 课程表 / TTS 拿到模型响应后立即入账（在 JSON.parse 之前），坏 JSON 也照实记账。
 // 注意：本模块按公开价目做本地估算，防止超出赠金后扣费仍须在 Google 控制台配独立项目预算告警 / 配额。
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { config } from './config.js';
@@ -52,6 +53,27 @@ export function beijingMonthKey(now = new Date()) {
 export function beijingDateStr(now = new Date()) {
   const shifted = new Date(now.getTime() + BEIJING_OFFSET_MS);
   return `${shifted.getUTCFullYear()}-${String(shifted.getUTCMonth() + 1).padStart(2, '0')}-${String(shifted.getUTCDate()).padStart(2, '0')}`;
+}
+
+export function beijingTimeHM(now = new Date()) {
+  const shifted = new Date(now.getTime() + BEIJING_OFFSET_MS);
+  return `${String(shifted.getUTCHours()).padStart(2, '0')}:${String(shifted.getUTCMinutes()).padStart(2, '0')}`;
+}
+
+// 失败时向巡检日志目录（默认 ~/.local/state/simo-morning/<日期>.log）写一行「问题」，便于后续跟进处理。
+export function appendMorningAlert({
+  message,
+  status = '问题',
+  topic = '听讲配音',
+  dir = process.env.PODCAST_ALERT_LOG_DIR || path.join(os.homedir(), '.local', 'state', 'simo-morning'),
+  now = new Date(),
+} = {}) {
+  const cleanMsg = String(message || '未知错误').replace(/[\r\n\t]+/g, ' ').trim().slice(0, 300);
+  const file = path.join(dir, `${beijingDateStr(now)}.log`);
+  fs.mkdirSync(dir, { recursive: true });
+  const line = `${beijingTimeHM(now)} ${topic} ${status} ${cleanMsg}`;
+  fs.appendFileSync(file, `${line}\n`, { mode: 0o600 });
+  return { file, line };
 }
 
 export function estimateCost(model, usage = {}, { fallbackInputChars = 0, fallbackOutputChars = 0 } = {}) {

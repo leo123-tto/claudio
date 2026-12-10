@@ -1,15 +1,71 @@
-// 每周听讲（只个人版）：数据读写、结构校验、下期预告与 HTTP 接口。
+// 每周听讲：数据读写、结构校验、上线前内容检查过滤、下期预告与个人版 HTTP 接口。
 // 音频、结构化 JSON、课程表存数据目录下的 podcasts/（不进仓库、不进公开快照）。
-// 公用版（CLAUDIO_MODE=public）拒绝挂载，接口不存在（404）。
+// 个人版与公用版共用同一份节目：公用版只读已通过内容检查（publicPublish=true 且实时复检通过）的脱敏期数，
+// 通过 server/public/app.js 独立挂载只读接口；本文件的 mountPodcastRoutes 仍仅供个人版使用（公用模式拒绝挂载）。
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { config } from './config.js';
 import { createTopicQueue } from './podcast-topics.js';
+import {
+  loadContentBlocklist,
+  resolveBlocklistPath,
+  scanPodcastContent,
+  scanUpcomingTopic,
+} from './podcast-content-guard.js';
 
 export const SAFE_PODCAST_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{2,79}$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const ALLOWED_RATES = new Set([1, 1.25, 1.5]);
+
+export function toPublicListItem(meta) {
+  return {
+    id: meta.id,
+    date: meta.date,
+    kind: meta.kind || 'knowledge',
+    domain: meta.domain || '',
+    title: meta.title,
+    summary: meta.summary,
+    durationSec: meta.durationSec,
+    chapterCount: meta.chapters.length,
+    glossaryCount: meta.glossary.length,
+    sourceCount: meta.sources.length,
+    createdAt: meta.createdAt || '',
+    ...(meta.revoicedAt ? { revoicedAt: meta.revoicedAt } : {}),
+  };
+}
+
+export function toPublicEpisode(meta) {
+  return {
+    id: meta.id,
+    date: meta.date,
+    kind: meta.kind || 'knowledge',
+    domain: meta.domain || '',
+    title: meta.title,
+    summary: meta.summary,
+    durationSec: meta.durationSec,
+    chapters: meta.chapters.map((ch) => ({
+      title: ch.title,
+      startSec: ch.startSec,
+      ...(ch.summary ? { summary: ch.summary } : {}),
+    })),
+    glossary: meta.glossary.map((g) => ({
+      term: g.term,
+      ...(g.en ? { en: g.en } : {}),
+      definition: g.definition,
+    })),
+    sources: meta.sources.map((s) => ({
+      title: s.title,
+      ...(s.authors ? { authors: s.authors } : {}),
+      ...(s.year ? { year: s.year } : {}),
+      url: s.url,
+      ...(s.readScope ? { readScope: s.readScope } : {}),
+    })),
+    audioUrl: `/api/podcasts/${encodeURIComponent(meta.id)}/audio${meta.revoicedAt ? `?v=${encodeURIComponent(meta.revoicedAt)}` : ''}`,
+    createdAt: meta.createdAt || '',
+    ...(meta.revoicedAt ? { revoicedAt: meta.revoicedAt } : {}),
+  };
+}
 
 export function isValidHttpUrl(value) {
   try {
@@ -130,9 +186,14 @@ export function normalizeProgress(input = {}, durationSec = 0) {
   };
 }
 
-export function createPodcastStore({ dir = config.paths.podcasts } = {}) {
+export function createPodcastStore({ dir = config.paths.podcasts, blocklistFile = '' } = {}) {
   const progressFile = path.join(dir, 'progress.json');
   const topicQueue = createTopicQueue({ dir });
+  const publicGuardCache = new Map(); // id -> { sig, approved }
+
+  function mtimeOf(file) {
+    try { return fs.statSync(file).mtimeMs || 0; } catch { return 0; }
+  }
 
   function readAllProgress() {
     const data = readJsonSafe(progressFile, {});
@@ -155,6 +216,25 @@ export function createPodcastStore({ dir = config.paths.podcasts } = {}) {
     const meta = readJsonSafe(metaFile);
     if (!meta || !validateEpisode(meta).ok) return null;
     return meta;
+  }
+
+  // 公用版二次防线：默认拒绝（必须显式标记 publicPublish === true），且按文件 mtime 实时复检稿件与词表。
+  function readPublicEpisodeRaw(id) {
+    const meta = readEpisodeRaw(id);
+    if (!meta || meta.publicPublish !== true) return null;
+    const epDir = episodeDir(id);
+    const metaFile = path.join(epDir, 'episode.json');
+    const scriptFile = path.join(epDir, path.basename(String(meta.scriptFile || 'script.json')));
+    const resolvedBlocklist = resolveBlocklistPath({ dir, blocklistFile });
+    const sig = `${mtimeOf(metaFile)}|${mtimeOf(scriptFile)}|${mtimeOf(resolvedBlocklist)}`;
+    const cached = publicGuardCache.get(id);
+    if (cached && cached.sig === sig) {
+      return cached.approved ? meta : null;
+    }
+    const script = fs.existsSync(scriptFile) ? readJsonSafe(scriptFile, null) : null;
+    const scan = scanPodcastContent({ episode: meta, script, dir, blocklistFile });
+    publicGuardCache.set(id, { sig, approved: scan.passed });
+    return scan.passed ? meta : null;
   }
 
   function list() {
@@ -181,6 +261,7 @@ export function createPodcastStore({ dir = config.paths.podcasts } = {}) {
         glossaryCount: meta.glossary.length,
         sourceCount: meta.sources.length,
         createdAt: meta.createdAt || '',
+        ...(typeof meta.publicPublish === 'boolean' ? { publicPublish: meta.publicPublish } : {}),
         progress: prog ? {
           positionSec: Number(prog.positionSec) || 0,
           finished: Boolean(prog.finished),
@@ -197,8 +278,35 @@ export function createPodcastStore({ dir = config.paths.podcasts } = {}) {
     return episodes;
   }
 
+  function listPublic() {
+    if (!fs.existsSync(dir)) return [];
+    const entries = fs.readdirSync(dir, { withFileTypes: true });
+    const episodes = [];
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !SAFE_PODCAST_ID.test(entry.name)) continue;
+      const meta = readPublicEpisodeRaw(entry.name);
+      if (!meta) continue;
+      episodes.push(toPublicListItem(meta));
+    }
+    episodes.sort((a, b) => {
+      const byDate = String(b.date).localeCompare(String(a.date));
+      if (byDate !== 0) return byDate;
+      return String(b.createdAt || b.id).localeCompare(String(a.createdAt || a.id));
+    });
+    return episodes;
+  }
+
   function upcoming(limit = 2) {
     return topicQueue.upcoming(limit);
+  }
+
+  function upcomingPublic(limit = 2) {
+    const raw = topicQueue.upcoming(limit + 8);
+    if (!raw.length) return [];
+    const loaded = loadContentBlocklist({ dir, blocklistFile });
+    return raw
+      .filter((t) => scanUpcomingTopic(t, { blocklistEntries: loaded.entries }).passed)
+      .slice(0, limit);
   }
 
   function get(id) {
@@ -207,7 +315,7 @@ export function createPodcastStore({ dir = config.paths.podcasts } = {}) {
     const prog = readAllProgress()[meta.id] || null;
     return {
       ...meta,
-      audioUrl: `/api/podcasts/${encodeURIComponent(meta.id)}/audio`,
+      audioUrl: `/api/podcasts/${encodeURIComponent(meta.id)}/audio${meta.revoicedAt ? `?v=${encodeURIComponent(meta.revoicedAt)}` : ''}`,
       progress: prog ? {
         positionSec: Number(prog.positionSec) || 0,
         finished: Boolean(prog.finished),
@@ -217,11 +325,22 @@ export function createPodcastStore({ dir = config.paths.podcasts } = {}) {
     };
   }
 
+  function getPublic(id) {
+    const meta = readPublicEpisodeRaw(id);
+    return meta ? toPublicEpisode(meta) : null;
+  }
+
   function audioPath(id) {
     const epDir = episodeDir(id);
     if (!epDir) return null;
     const file = path.join(epDir, 'audio.mp3');
     return fs.existsSync(file) ? file : null;
+  }
+
+  function audioPathPublic(id) {
+    const meta = readPublicEpisodeRaw(id);
+    if (!meta) return null;
+    return audioPath(meta.id);
   }
 
   // 原子落盘一期听讲：先写临时目录，验证 JSON，连同完整台词 script.json 一起改名，避免服务端读到半成品。
@@ -278,7 +397,75 @@ export function createPodcastStore({ dir = config.paths.podcasts } = {}) {
     return next;
   }
 
-  return { dir, topicQueue, list, upcoming, get, audioPath, saveEpisode, saveProgress };
+  function auditionDir() {
+    return path.resolve(dir, 'audition');
+  }
+
+  // 临时试音包（只在数据目录存在 podcasts/audition/audition.json 时暴露；老板选完删目录即自动消失）
+  function audition() {
+    const aDir = auditionDir();
+    const manifestFile = path.join(aDir, 'audition.json');
+    if (!fs.existsSync(manifestFile)) return null;
+    const raw = readJsonSafe(manifestFile);
+    if (!raw || typeof raw !== 'object' || !Array.isArray(raw.items)) return null;
+    const items = [];
+    for (const item of raw.items) {
+      const id = String(item?.id || '').trim();
+      const audioFile = path.basename(String(item?.audioFile || ''));
+      if (!SAFE_PODCAST_ID.test(id) || !audioFile) continue;
+      const fullPath = path.resolve(aDir, audioFile);
+      if (!fullPath.startsWith(aDir + path.sep) || !fs.existsSync(fullPath)) continue;
+      items.push({
+        id,
+        name: String(item.name || id).trim(),
+        originalName: String(item.originalName || '').trim(),
+        source: String(item.source || '').trim(),
+        voiceId: String(item.voiceId || '').trim(),
+        url: isValidHttpUrl(item.url) ? String(item.url).trim() : '',
+        style: String(item.style || '').trim(),
+        note: String(item.note || '').trim(),
+        durationSec: Number(item.durationSec) || 0,
+        audioUrl: `/api/podcasts/audition/${encodeURIComponent(id)}/audio`,
+      });
+    }
+    if (!items.length) return null;
+    return {
+      title: String(raw.title || '第二主播男声试音').trim(),
+      subtitle: String(raw.subtitle || '').trim(),
+      scriptExcerpt: String(raw.scriptExcerpt || '').trim(),
+      howToSwitch: String(raw.howToSwitch || '').trim(),
+      items,
+    };
+  }
+
+  function auditionAudioPath(id) {
+    if (!SAFE_PODCAST_ID.test(String(id || ''))) return null;
+    const aDir = auditionDir();
+    const raw = readJsonSafe(path.join(aDir, 'audition.json'));
+    if (!raw || !Array.isArray(raw.items)) return null;
+    const item = raw.items.find((x) => String(x?.id || '') === String(id));
+    if (!item?.audioFile) return null;
+    const fullPath = path.resolve(aDir, path.basename(String(item.audioFile)));
+    if (!fullPath.startsWith(aDir + path.sep) || !fs.existsSync(fullPath)) return null;
+    return fullPath;
+  }
+
+  return {
+    dir,
+    topicQueue,
+    list,
+    listPublic,
+    upcoming,
+    upcomingPublic,
+    get,
+    getPublic,
+    audioPath,
+    audioPathPublic,
+    saveEpisode,
+    saveProgress,
+    audition,
+    auditionAudioPath,
+  };
 }
 
 export function mountPodcastRoutes(app, { store = createPodcastStore() } = {}) {
@@ -287,7 +474,14 @@ export function mountPodcastRoutes(app, { store = createPodcastStore() } = {}) {
 
   app.get('/api/podcasts', (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    res.json({ ok: true, episodes: store.list(), upcoming: store.upcoming(2) });
+    res.json({ ok: true, episodes: store.list(), upcoming: store.upcoming(2), audition: store.audition() });
+  });
+
+  app.get('/api/podcasts/audition/:id/audio', (req, res) => {
+    const file = store.auditionAudioPath(req.params.id);
+    if (!file) return res.status(404).json({ ok: false, error: '试音音频不存在' });
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    res.sendFile(file);
   });
 
   app.get('/api/podcasts/:id', (req, res) => {
@@ -300,7 +494,7 @@ export function mountPodcastRoutes(app, { store = createPodcastStore() } = {}) {
   app.get('/api/podcasts/:id/audio', (req, res) => {
     const file = store.audioPath(req.params.id);
     if (!file) return res.status(404).json({ ok: false, error: '音频文件不存在' });
-    res.setHeader('Cache-Control', 'private, max-age=3600');
+    res.setHeader('Cache-Control', 'private, no-cache');
     res.sendFile(file);
   });
 

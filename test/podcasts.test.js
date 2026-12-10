@@ -11,6 +11,14 @@ import express from 'express';
 
 import { createPodcastStore, mountPodcastRoutes, validateEpisode } from '../server/podcasts.js';
 import {
+  loadContentBlocklist,
+  scanPodcastContent,
+  scanUpcomingTopic,
+  summarizeContentHits,
+} from '../server/podcast-content-guard.js';
+import { createRemotePodcastClient, parseByteRange, startSlotServer } from '../server/ncm-shared.js';
+import {
+  appendMorningAlert,
   beijingWeekKey,
   CONSERVATIVE_DR_NO_USAGE_FLOOR_USD,
   CONSERVATIVE_DR_PRECHARGE_USD,
@@ -49,7 +57,10 @@ import {
 import {
   checkDjActivity,
   chunkTurnsForGemini,
+  findBinary,
+  parseGeminiVoiceSpec,
   resolvePc5090Voices,
+  synthesizeEpisodeAudio,
   waitForPc5090,
   yieldToDjIfBusy,
 } from '../server/podcast-tts.js';
@@ -213,6 +224,45 @@ test('个人版听讲接口：列表（带下两期预告）、详情、音频�
 
       assert.equal((await fetch(`${base}/api/podcasts/missing-ep`)).status, 404);
       assert.equal((await fetch(`${base}/api/podcasts/..%2Fetc/audio`)).status, 404);
+      assert.equal(listJson.audition, null);
+      assert.equal((await fetch(`${base}/api/podcasts/audition/fish-01/audio`)).status, 404);
+
+      // 临时试音包：数据目录存在 audition/audition.json 时暴露，删目录后自动消失
+      const audDir = path.join(dir, 'audition');
+      fs.mkdirSync(audDir, { recursive: true });
+      const fakeAudMp3 = Buffer.from('ID3\x03\x00\x00\x00\x00\x00\x00' + 'B'.repeat(512));
+      fs.writeFileSync(path.join(audDir, 'fish-01.mp3'), fakeAudMp3);
+      fs.writeFileSync(path.join(audDir, 'audition.json'), JSON.stringify({
+        title: '第二主播男声试音',
+        subtitle: '30 秒对谈样音',
+        items: [
+          {
+            id: 'fish-01',
+            name: '候选 1 · 温润播客',
+            source: 'Fish Audio',
+            voiceId: 'abc123',
+            url: 'https://fish.audio/m/abc123',
+            style: '温润从容',
+            durationSec: 28,
+            audioFile: 'fish-01.mp3',
+          },
+          {
+            id: '../escape',
+            name: '非法越权',
+            audioFile: '../progress.json',
+          },
+        ],
+      }));
+      const withAud = await (await fetch(`${base}/api/podcasts`)).json();
+      assert.equal(withAud.audition.items.length, 1);
+      assert.equal(withAud.audition.items[0].audioUrl, '/api/podcasts/audition/fish-01/audio');
+      const audAudioRes = await fetch(`${base}/api/podcasts/audition/fish-01/audio`);
+      assert.equal(audAudioRes.status, 200);
+      assert.equal(Buffer.from(await audAudioRes.arrayBuffer()).length, fakeAudMp3.length);
+      assert.equal((await fetch(`${base}/api/podcasts/audition/..%2Fprogress/audio`)).status, 404);
+      fs.rmSync(audDir, { recursive: true, force: true });
+      const withoutAud = await (await fetch(`${base}/api/podcasts`)).json();
+      assert.equal(withoutAud.audition, null);
     } finally {
       server.close();
     }
@@ -253,6 +303,7 @@ test('公用版完全隔离：/api/mode 不含 podcasts，所有 /api/podcasts �
       assert.equal((await fetch(`${base}/api/podcasts`)).status, 404);
       assert.equal((await fetch(`${base}/api/podcasts/2026-12-09-ai-01`)).status, 404);
       assert.equal((await fetch(`${base}/api/podcasts/2026-12-09-ai-01/audio`)).status, 404);
+      assert.equal((await fetch(`${base}/api/podcasts/audition/fish-01/audio`)).status, 404);
       assert.equal((await fetch(`${base}/api/podcasts/2026-12-09-ai-01/progress`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -710,6 +761,51 @@ test('音色选择、文稿标准化、切块与播放器辅助函数', async ()
   assert.equal(one.singleHost, true);
   assert.deepEqual(one.voices, ['claudio']);
 
+  // 排除指定音色（如听众本人声音），自动挑下一个可用非排除音色；显式指定第二主播时按配置生效
+  const skipExcluded = await resolvePc5090Voices({
+    baseUrl: 'http://tts.test',
+    voiceA: 'claudio',
+    voiceB: '',
+    excludeVoices: ['owner_voice'],
+    fetchFn: async () => ({ ok: true, json: async () => ({ reference_ids: ['claudio', 'owner_voice', 'host_b', 'host_c'] }) }),
+  });
+  assert.equal(skipExcluded.singleHost, false);
+  assert.notEqual(skipExcluded.voiceB, 'owner_voice');
+  assert.deepEqual(skipExcluded.voices, ['claudio', 'host_b']);
+
+  const explicitHost = await resolvePc5090Voices({
+    baseUrl: 'http://tts.test',
+    voiceA: 'claudio',
+    voiceB: 'host_c',
+    excludeVoices: ['owner_voice'],
+    fetchFn: async () => ({ ok: true, json: async () => ({ reference_ids: ['claudio', 'owner_voice', 'host_b', 'host_c'] }) }),
+  });
+  assert.deepEqual(explicitHost.voices, ['claudio', 'host_c']);
+
+  const rejectExcludedEvenIfSet = await resolvePc5090Voices({
+    baseUrl: 'http://tts.test',
+    voiceA: 'claudio',
+    voiceB: 'owner_voice',
+    excludeVoices: ['owner_voice'],
+    fetchFn: async () => ({ ok: true, json: async () => ({ reference_ids: ['claudio', 'owner_voice', 'host_c'] }) }),
+  });
+  assert.deepEqual(rejectExcludedEvenIfSet.voices, ['claudio', 'host_c']);
+
+  // 外置 profile.json 支持持久化音色配置（voiceA / voiceB / exclude）
+  const profDir = tmp();
+  try {
+    fs.writeFileSync(path.join(profDir, 'profile.json'), JSON.stringify({
+      audience: '测试听众',
+      voices: { voiceA: 'claudio', voiceB: 'host_c', exclude: ['owner_voice'] },
+    }));
+    const loadedProf = loadPodcastProfile({ dir: profDir });
+    assert.equal(loadedProf.voices.voiceA, 'claudio');
+    assert.equal(loadedProf.voices.voiceB, 'host_c');
+    assert.deepEqual(loadedProf.voices.exclude, ['owner_voice']);
+  } finally {
+    fs.rmSync(profDir, { recursive: true, force: true });
+  }
+
   const chunks = chunkTurnsForGemini([
     { speaker: 'A', text: '甲'.repeat(400) },
     { speaker: 'B', text: '乙'.repeat(400) },
@@ -734,4 +830,697 @@ test('音色选择、文稿标准化、切块与播放器辅助函数', async ()
   assert.equal(formatClock(3661), '1:01:01');
   assert.equal(formatDurationLabel(960), '16 分钟');
   assert.equal(activeChapterIndex([{ startSec: 0 }, { startSec: 120 }, { startSec: 300 }], 150), 1);
+
+  // 重配后的音频链接带版本号避免客户端缓存旧音频
+  const rvDir = tmp();
+  try {
+    const rvStore = createPodcastStore({ dir: rvDir });
+    const fakeMp3 = Buffer.from('ID3\x03\x00\x00\x00\x00\x00\x00' + 'C'.repeat(512));
+    const savedRv = rvStore.saveEpisode(makeSampleEpisode({ revoicedAt: '2026-12-10T07:00:00.000Z' }), fakeMp3, { strictKnowledge: true });
+    assert.equal(savedRv.audioUrl, '/api/podcasts/2026-12-09-ai-01/audio?v=2026-12-10T07%3A00%3A00.000Z');
+  } finally {
+    fs.rmSync(rvDir, { recursive: true, force: true });
+  }
+});
+
+test('混合配音（5090 claudio + gemini:Orus）：解析、端到端 PCM 拼接与预算入账、失败严格不回退、巡检告警日志', async () => {
+  // 1. parseGeminiVoiceSpec 解析
+  assert.equal(parseGeminiVoiceSpec('gemini:Orus'), 'Orus');
+  assert.equal(parseGeminiVoiceSpec('  GEMINI:Charon '), 'Charon');
+  assert.equal(parseGeminiVoiceSpec('host_b'), '');
+  assert.equal(parseGeminiVoiceSpec(''), '');
+
+  // 2. resolvePc5090Voices 混合模式：锁死组合，voiceA 缺失或被排除时直接报错、绝不换用其他 5090 音色
+  const hybrid = await resolvePc5090Voices({
+    baseUrl: 'http://tts.test',
+    voiceA: 'claudio',
+    voiceB: 'gemini:Orus',
+    excludeVoices: ['owner_voice', 'host_old'],
+    fetchFn: async () => ({ ok: true, json: async () => ({ reference_ids: ['claudio', 'owner_voice', 'host_old'] }) }),
+  });
+  assert.equal(hybrid.hybrid, true);
+  assert.equal(hybrid.singleHost, false);
+  assert.equal(hybrid.voiceA, 'claudio');
+  assert.equal(hybrid.voiceB, 'gemini:Orus');
+  assert.equal(hybrid.geminiVoiceB, 'Orus');
+  assert.deepEqual(hybrid.voices, ['claudio', 'gemini:Orus']);
+
+  await assert.rejects(() => resolvePc5090Voices({
+    baseUrl: 'http://tts.test',
+    voiceA: 'claudio',
+    voiceB: 'gemini:Orus',
+    excludeVoices: ['owner_voice'],
+    fetchFn: async () => ({ ok: true, json: async () => ({ reference_ids: ['owner_voice', 'host_b'] }) }),
+  }), { code: 'PODCAST_VOICE_MISSING' });
+
+  await assert.rejects(() => resolvePc5090Voices({
+    baseUrl: 'http://tts.test',
+    voiceA: 'owner_voice',
+    voiceB: 'gemini:Orus',
+    excludeVoices: ['owner_voice'],
+    fetchFn: async () => ({ ok: true, json: async () => ({ reference_ids: ['claudio', 'owner_voice'] }) }),
+  }), { code: 'PODCAST_VOICE_EXCLUDED' });
+
+  // 3. 巡检失败告警日志：按北京时间写 HH:MM 听讲配音 问题 <原因> 且权限 0600
+  const alertDir = path.join(tmp(), 'simo-morning');
+  try {
+    const fixedNow = new Date('2026-12-10T15:05:00.000Z'); // 北京时间 23:05
+    const res = appendMorningAlert({
+      message: 'Orus 合成失败\nHTTP 500\t重试耗尽',
+      dir: alertDir,
+      now: fixedNow,
+    });
+    assert.equal(path.basename(res.file), '2026-12-10.log');
+    assert.equal(res.line, '23:05 听讲配音 问题 Orus 合成失败 HTTP 500 重试耗尽');
+    assert.equal(fs.readFileSync(res.file, 'utf8'), `${res.line}\n`);
+    assert.equal(fs.statSync(res.file).mode & 0o777, 0o600);
+  } finally {
+    fs.rmSync(path.dirname(alertDir), { recursive: true, force: true });
+  }
+
+  // 4. 端到端合成与严格不回退断言（需要本机 ffmpeg）
+  const ffmpegBin = findBinary('ffmpeg', 'FFMPEG_BIN');
+  assert.ok(ffmpegBin, '测试环境应有 ffmpeg');
+  const dir = tmp();
+  const prevVoiceA = process.env.PODCAST_VOICE_A;
+  const prevVoiceB = process.env.PODCAST_VOICE_B;
+  const prevExcl = process.env.PODCAST_EXCLUDE_VOICES;
+  delete process.env.PODCAST_VOICE_A;
+  delete process.env.PODCAST_VOICE_B;
+  delete process.env.PODCAST_EXCLUDE_VOICES;
+  try {
+    // 构造真实可解码的 0.5 秒 MP3（模拟 5090 Speaker A）和 0.5 秒 24kHz s16le 无头原始 PCM（模拟 Gemini Orus Speaker B）
+    const { execFileSync } = await import('node:child_process');
+    const sampleMp3Path = path.join(dir, 'sample-a.mp3');
+    execFileSync(ffmpegBin, [
+      '-loglevel', 'error', '-y',
+      '-f', 'lavfi', '-i', 'sine=frequency=440:duration=0.6',
+      '-ar', '44100', '-ac', '1', '-c:a', 'libmp3lame', '-b:a', '128k',
+      sampleMp3Path,
+    ]);
+    const sampleMp3Buf = fs.readFileSync(sampleMp3Path);
+    const samplePcmBuf = Buffer.alloc(24000 * 2 * 0.6); // 0.6s 24kHz 16-bit mono PCM (no RIFF header)
+    for (let i = 0; i < samplePcmBuf.length / 2; i += 1) {
+      samplePcmBuf.writeInt16LE(Math.round(Math.sin((2 * Math.PI * 220 * i) / 24000) * 6000), i * 2);
+    }
+
+    const chapters = [
+      {
+        title: '第一章 测试',
+        turns: [
+          { speaker: 'A', text: '第一主播开场。' },
+          { speaker: 'B', text: '第二主播接话。' },
+        ],
+      },
+      {
+        title: '第二章 展开',
+        turns: [
+          { speaker: 'A', text: '继续追问。' },
+          { speaker: 'B', text: '拆解机制。' },
+        ],
+      },
+    ];
+
+    const budget = createBudgetGuard({ dir, monthlyCapUsd: 90 });
+    const pcCalls = [];
+    const gemCalls = [];
+    const outPath = path.join(dir, 'ep-hybrid.mp3');
+
+    const res = await synthesizeEpisodeAudio({
+      chapters,
+      outputPath: outPath,
+      workDir: path.join(dir, 'work-ok'),
+      dataDir: dir,
+      ttsMode: 'auto',
+      pc5090Cfg: { baseUrl: 'http://tts.test' },
+      voiceConfig: { voiceA: 'claudio', voiceB: 'gemini:Orus', exclude: ['owner_voice', 'host_old'] },
+      geminiApiKey: 'test-key-hybrid',
+      budget,
+      djCheckFn: async () => ({ active: false }),
+      waitForPc5090Fn: async () => ({ ready: true }),
+      sleepFn: async () => {},
+      fetchFn: async (url, init = {}) => {
+        if (String(url).endsWith('/v1/references/list')) {
+          return { ok: true, json: async () => ({ reference_ids: ['claudio', 'owner_voice', 'host_old'] }) };
+        }
+        if (String(url).endsWith('/v1/tts')) {
+          const body = JSON.parse(init.body);
+          pcCalls.push(body);
+          return { ok: true, arrayBuffer: async () => sampleMp3Buf };
+        }
+        if (String(url).includes(':generateContent')) {
+          const body = JSON.parse(init.body);
+          gemCalls.push(body);
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({
+              candidates: [{
+                content: {
+                  parts: [{
+                    inlineData: {
+                      mimeType: 'audio/L16;codec=pcm;rate=24000',
+                      data: samplePcmBuf.toString('base64'),
+                    },
+                  }],
+                },
+              }],
+              usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 2000 },
+            }),
+          };
+        }
+        throw new Error(`unexpected url: ${url}`);
+      },
+    });
+
+    assert.equal(res.ttsProvider, 'pc5090+gemini-3.8-flash-tts');
+    assert.deepEqual(res.voices, ['claudio', 'gemini:Orus']);
+    assert.equal(pcCalls.length, 2);
+    assert.ok(pcCalls.every((c) => c.reference_id === 'claudio'));
+    assert.equal(gemCalls.length, 2);
+    assert.ok(gemCalls.every((c) => c.generationConfig?.speechConfig?.voiceConfig?.prebuiltVoiceConfig?.voiceName === 'Orus'));
+    assert.ok(gemCalls.every((c) => !c.generationConfig?.speechConfig?.multiSpeakerVoiceConfig));
+    assert.equal(fs.existsSync(outPath), true);
+    assert.ok(res.durationSec >= 2);
+    assert.equal(res.chapters.length, 2);
+    assert.equal(res.chapters[0].startSec, 0);
+    assert.ok(res.chapters[1].startSec >= 1);
+    assert.ok(res.ttsUsd > 0 && res.ttsUsd < 1);
+    assert.equal(budget.snapshot().monthSpentUsd, res.ttsUsd);
+
+    // 5. 失败分支 1：缺少 Gemini key -> 立刻报错，不调 5090、不回退
+    let pcTouched = 0;
+    await assert.rejects(() => synthesizeEpisodeAudio({
+      chapters,
+      outputPath: path.join(dir, 'ep-nokey.mp3'),
+      workDir: path.join(dir, 'work-nokey'),
+      dataDir: dir,
+      ttsMode: 'auto',
+      pc5090Cfg: { baseUrl: 'http://tts.test' },
+      voiceConfig: { voiceA: 'claudio', voiceB: 'gemini:Orus', exclude: ['owner_voice'] },
+      geminiApiKey: '',
+      budget,
+      waitForPc5090Fn: async () => { pcTouched += 1; return { ready: true }; },
+      sleepFn: async () => {},
+    }), { code: 'PODCAST_GEMINI_KEY_MISSING' });
+    assert.equal(pcTouched, 0);
+
+    // 6. 失败分支 2：5090 不可用 -> 直接报错 PODCAST_PC5090_UNAVAILABLE，绝不偷偷换成 Gemini 双人组合
+    let gemFallbackCalls = 0;
+    await assert.rejects(() => synthesizeEpisodeAudio({
+      chapters,
+      outputPath: path.join(dir, 'ep-no5090.mp3'),
+      workDir: path.join(dir, 'work-no5090'),
+      dataDir: dir,
+      ttsMode: 'auto',
+      pc5090Cfg: { baseUrl: 'http://tts.test' },
+      voiceConfig: { voiceA: 'claudio', voiceB: 'gemini:Orus', exclude: ['owner_voice'] },
+      geminiApiKey: 'test-key-hybrid',
+      budget,
+      waitForPc5090Fn: async () => ({ ready: false, reason: '5090 offline' }),
+      sleepFn: async () => {},
+      fetchFn: async () => { gemFallbackCalls += 1; throw new Error('should not be called'); },
+    }), { code: 'PODCAST_PC5090_UNAVAILABLE' });
+    assert.equal(gemFallbackCalls, 0);
+
+    // 7. 失败分支 3：Orus 合成 HTTP 500 -> 重试后报错 PODCAST_GEMINI_VOICE_FAILED，绝不回退到任何 5090 音色
+    const pcVoicesCalledOnFail = [];
+    let orusAttempts = 0;
+    await assert.rejects(() => synthesizeEpisodeAudio({
+      chapters: [chapters[0]],
+      outputPath: path.join(dir, 'ep-orus-fail.mp3'),
+      workDir: path.join(dir, 'work-orus-fail'),
+      dataDir: dir,
+      ttsMode: 'auto',
+      pc5090Cfg: { baseUrl: 'http://tts.test' },
+      voiceConfig: { voiceA: 'claudio', voiceB: 'gemini:Orus', exclude: ['owner_voice', 'host_old'] },
+      geminiApiKey: 'test-key-hybrid',
+      budget,
+      djCheckFn: async () => ({ active: false }),
+      waitForPc5090Fn: async () => ({ ready: true }),
+      sleepFn: async () => {},
+      fetchFn: async (url, init = {}) => {
+        if (String(url).endsWith('/v1/references/list')) {
+          return { ok: true, json: async () => ({ reference_ids: ['claudio', 'owner_voice', 'host_old'] }) };
+        }
+        if (String(url).endsWith('/v1/tts')) {
+          pcVoicesCalledOnFail.push(JSON.parse(init.body).reference_id);
+          return { ok: true, arrayBuffer: async () => sampleMp3Buf };
+        }
+        if (String(url).includes(':generateContent')) {
+          orusAttempts += 1;
+          return { ok: false, status: 500, text: async () => 'upstream 500' };
+        }
+        throw new Error(`unexpected url: ${url}`);
+      },
+    }), { code: 'PODCAST_GEMINI_VOICE_FAILED' });
+    assert.equal(orusAttempts, 3);
+    assert.deepEqual(pcVoicesCalledOnFail, ['claudio']);
+
+    // 8. 失败分支 4：单期 TTS 费用超过 maxEpisodeTtsUsd 上限 -> 立刻中止 PODCAST_EPISODE_TTS_CAP
+    await assert.rejects(() => synthesizeEpisodeAudio({
+      chapters,
+      outputPath: path.join(dir, 'ep-cap.mp3'),
+      workDir: path.join(dir, 'work-cap'),
+      dataDir: dir,
+      ttsMode: 'auto',
+      pc5090Cfg: { baseUrl: 'http://tts.test' },
+      voiceConfig: { voiceA: 'claudio', voiceB: 'gemini:Orus', exclude: ['owner_voice'] },
+      maxEpisodeTtsUsd: 0.01,
+      geminiApiKey: 'test-key-hybrid',
+      budget,
+      djCheckFn: async () => ({ active: false }),
+      waitForPc5090Fn: async () => ({ ready: true }),
+      sleepFn: async () => {},
+      fetchFn: async (url) => {
+        if (String(url).endsWith('/v1/references/list')) {
+          return { ok: true, json: async () => ({ reference_ids: ['claudio'] }) };
+        }
+        if (String(url).endsWith('/v1/tts')) {
+          return { ok: true, arrayBuffer: async () => sampleMp3Buf };
+        }
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            candidates: [{ content: { parts: [{ inlineData: { mimeType: 'audio/L16;codec=pcm;rate=24000', data: samplePcmBuf.toString('base64') } }] } }],
+            usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 2000 }, // ~$0.018 > $0.01 cap
+          }),
+        };
+      },
+    }), { code: 'PODCAST_EPISODE_TTS_CAP' });
+  } finally {
+    if (prevVoiceA === undefined) delete process.env.PODCAST_VOICE_A;
+    else process.env.PODCAST_VOICE_A = prevVoiceA;
+    if (prevVoiceB === undefined) delete process.env.PODCAST_VOICE_B;
+    else process.env.PODCAST_VOICE_B = prevVoiceB;
+    if (prevExcl === undefined) delete process.env.PODCAST_EXCLUDE_VOICES;
+    else process.env.PODCAST_EXCLUDE_VOICES = prevExcl;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('写稿提示词与上线前内容检查：通用法律人视角、拦截内部业务/律所名/客户名/私事并脱敏汇总', () => {
+  const prompt = buildScriptPrompt({
+    sourceText: 'sample academic paper',
+    domain: 'AI',
+    topicTitle: '梯度下降与反向传播',
+    whyUseful: '理解参数更新与过拟合',
+  });
+  assert.match(prompt, /律师\s*\/\s*法律人/);
+  assert.match(prompt, /公开内容边界/);
+  assert.match(prompt, /我们律所/);
+  assert.match(prompt, /具体客户名称/);
+  assert.match(prompt, /私事/);
+
+  const dir = tmp();
+  try {
+    const blocklistFile = path.join(dir, 'content-blocklist.txt');
+    fs.writeFileSync(blocklistFile, [
+      '# 私有敏感词表测试',
+      '律所名:星辰示例律所',
+      '客户名:蓝海示例科技',
+      '个人产品:内部看板测试名',
+      '单', // 少于 2 字自动忽略
+    ].join('\n'), { mode: 0o600 });
+
+    const loaded = loadContentBlocklist({ dir });
+    assert.equal(loaded.exists, true);
+    assert.equal(loaded.entries.length, 3);
+
+    // 1. 干净通用法律人稿件 -> 通过
+    const cleanEp = makeSampleEpisode({
+      summary: '拆解梯度下降与反向传播原理，帮助律师与法律团队在合同审查和文书辅助场景里评估微调与知识库检索的成本边界。',
+      publicPublish: true,
+    });
+    const cleanScript = {
+      id: cleanEp.id,
+      title: cleanEp.title,
+      chapters: [
+        {
+          title: '怎么用到工作与决策里',
+          turns: [
+            { speaker: 'A', text: '在法律实务中，不少律师团队和很多大型律师事务所会思考要不要拿历史合同范本做微调，还是先搭检索增强。' },
+            { speaker: 'B', text: '从反向传播的底层规律看，数据质量和评估标准比盲目堆样本重要得多。' },
+          ],
+        },
+      ],
+    };
+    const okScan = scanPodcastContent({ episode: cleanEp, script: cleanScript, dir });
+    assert.equal(okScan.passed, true);
+    assert.equal(okScan.hits.length, 0);
+    assert.equal(okScan.blocklistCount, 3);
+
+    // 2. 命中内置规则：简介提「律所十年」、台词提「我们律所」「所里」「具体案号」「个人私事」「业余写代码」
+    const dirtyEp = makeSampleEpisode({
+      summary: '结合律所十年文书归档场景讲模型微调，帮所里避开踩坑。',
+    });
+    const dirtyScript = {
+      id: dirtyEp.id,
+      title: dirtyEp.title,
+      chapters: [
+        {
+          title: '第四章',
+          turns: [
+            { speaker: 'A', text: '我们律所在办案件（2026）沪01民终1234号里遇到过长文档问题，我太太也常听。' },
+            { speaker: 'B', text: '而且我在家里盒子和业余写代码时也测过，蓝海示例科技和星辰示例律所的合作项目里用过内部看板测试名。' },
+            { speaker: 'A', text: '星河示范律师事务所也有类似讨论。' },
+          ],
+        },
+      ],
+    };
+    const badScan = scanPodcastContent({ episode: dirtyEp, script: dirtyScript, dir });
+    assert.equal(badScan.passed, false);
+    assert.ok(badScan.categories.includes('律所内部业务'));
+    assert.ok(badScan.categories.includes('律所内部指代'));
+    assert.ok(badScan.categories.includes('具体律所名'));
+    assert.ok(badScan.categories.includes('具体案号'));
+    assert.ok(badScan.categories.includes('个人私事与家人'));
+    assert.ok(badScan.categories.includes('私有产品与内部部署'));
+    assert.ok(badScan.categories.includes('律所名'));
+    assert.ok(badScan.categories.includes('客户名'));
+    assert.ok(badScan.categories.includes('个人产品'));
+
+    // 脱敏汇总只含分类与字段位置，绝不把客户名/律所名原文写进汇总
+    const summary = summarizeContentHits(badScan.hits);
+    assert.ok(!summary.includes('蓝海示例科技'));
+    assert.ok(!summary.includes('星辰示例律所'));
+    assert.ok(!summary.includes('内部看板测试名'));
+    assert.match(summary, /命中/);
+
+    // 3. 下期预告过滤
+    assert.equal(scanUpcomingTopic({ title: 'Transformer 与长合同阅读', why: '理解注意力机制与上下文窗口开销' }, { dir }).passed, true);
+    assert.equal(scanUpcomingTopic({ title: 'SFT 指令微调', why: '避免拿十年归档文书盲目做全量微调' }, { dir }).passed, false);
+    assert.equal(scanUpcomingTopic({ title: '星辰示例律所案例', why: '分享内部经验' }, { dir }).passed, false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('公用版只读接入每周听讲：沿用邀请鉴权、8099 只读脱敏、未过审拦截、Range 206、复用现有限流(429)、禁试音与写入(404)', async () => {
+  const dir = tmp();
+  const pubDir = tmp();
+  try {
+    const store = createPodcastStore({ dir });
+    const fakeMp3 = Buffer.from('ID3\x03\x00\x00\x00\x00\x00\x00' + 'M'.repeat(4096));
+
+    // 1. 已通过内容检查的公开期（带敏感私有字段 cost / ttsProvider / voices / scriptFile，公用版必须剥离）
+    store.saveEpisode(makeSampleEpisode({
+      id: '2026-12-10-ai-01',
+      date: '2026-12-10',
+      title: '神经网络怎么学：面向法律人的微调底层原理',
+      summary: '拆解梯度下降与反向传播，帮律师与法律团队理清模型微调的数据质量、算力成本与评估框架。',
+      publicPublish: true,
+      cost: { currency: 'USD', totalUsd: 0.38, breakdown: { researchUsd: 0, scriptUsd: 0.3, ttsUsd: 0.08 } },
+      ttsProvider: 'pc5090+gemini-3.8-flash-tts',
+      voices: ['claudio', 'gemini:Orus'],
+      revoicedAt: '2026-12-10T08:00:00.000Z',
+    }), fakeMp3, {
+      script: {
+        id: '2026-12-10-ai-01',
+        title: '神经网络怎么学：面向法律人的微调底层原理',
+        chapters: [{ title: '第一章', turns: [{ speaker: 'A', text: '面向广大法律人的公开音频课程，讲清梯度下降。' }] }],
+      },
+      strictKnowledge: true,
+    });
+    store.saveProgress('2026-12-10-ai-01', { positionSec: 120, playbackRate: 1.25 });
+
+    // 2. 未带 publicPublish 的老期数（默认拒绝，绝不出现在公用版）
+    store.saveEpisode(makeSampleEpisode({
+      id: '2026-12-09-legacy',
+      date: '2026-12-09',
+      title: '旧版未复检节目',
+    }), fakeMp3, { strictKnowledge: true });
+
+    // 3. publicPublish=false 被内容检查拦截的期数（个人版可见，公用版 404）
+    store.saveEpisode(makeSampleEpisode({
+      id: '2026-12-09-blocked',
+      date: '2026-12-09',
+      title: '命中敏感词期数',
+      summary: '涉及我们律所内部归档数据的分析。',
+      publicPublish: false,
+    }), fakeMp3, { strictKnowledge: true });
+
+    // 4. 即使个人目录存在试音包，公用版也不得暴露
+    const audDir = path.join(dir, 'audition');
+    fs.mkdirSync(audDir, { recursive: true });
+    fs.writeFileSync(path.join(audDir, 'fish-01.mp3'), fakeMp3);
+    fs.writeFileSync(path.join(audDir, 'audition.json'), JSON.stringify({
+      title: '试音',
+      items: [{ id: 'fish-01', name: '候选1', audioFile: 'fish-01.mp3' }],
+    }));
+
+    // 5. 课程表预告：一条干净、一条含敏感词
+    store.topicQueue.add({ domain: 'AI', title: 'Transformer 与长合同阅读', why: '理解注意力机制与上下文窗口显存开销' });
+    store.topicQueue.add({ domain: 'AI', title: 'SFT 指令微调', why: '避免拿十年归档文书盲目做全量微调' });
+    store.topicQueue.add({ domain: '心理', title: '锚定效应与谈判心理', why: '看清第一报价如何影响谈判空间' });
+
+    // 6. 起个人版 8099 本机回环服务 + 公用版远程客户端
+    const slotServer = startSlotServer('127.0.0.1:0', {
+      grant: () => ({ ok: true }),
+      cool: () => {},
+      podcasts: store,
+    });
+    await new Promise((r) => (slotServer.listening ? r() : slotServer.once('listening', r)));
+    const slotBase = `http://127.0.0.1:${slotServer.address().port}`;
+    const remotePodcasts = createRemotePodcastClient(slotBase);
+
+    const members = createMemberStore({ root: path.join(pubDir, 'members'), vaultKey: parseVaultKey('33'.repeat(32)) });
+    let consumeCalls = 0;
+    const hub = {
+      verify: async (token) => {
+        if (token === 'valid-dev-token') {
+          return {
+            device_id: 'dev_1',
+            member: { id: 'mem_00000001', name: '林律', remaining: 50, daily_total: 50, devices: 1, max_devices: 3, expires: '2027-01-01' },
+          };
+        }
+        throw Object.assign(new Error('invalid'), { status: 403, reason: 'invalid' });
+      },
+      consume: async () => { consumeCalls += 1; return { remaining: 49 }; },
+      forget: () => {},
+    };
+    const ncm = { search: async () => [], resolve: async () => null };
+    const brain = { ask: async () => ({ say: '', play: [] }), gate: { full: false } };
+
+    const { app } = createPublicApp({
+      hub,
+      ncm,
+      brain,
+      members,
+      webRoot: path.resolve(import.meta.dirname, '../web'),
+      cookieSecure: false,
+      podcasts: remotePodcasts,
+    });
+    const pubServer = http.createServer(app);
+    await new Promise((r) => pubServer.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${pubServer.address().port}`;
+    const authHeaders = { Cookie: 'dj_dev=valid-dev-token' };
+
+    try {
+      // 8099 上非 /guest/podcasts 的 GET 依旧 403
+      assert.equal((await fetch(`${slotBase}/slot`, { method: 'GET' })).status, 403);
+
+      // /api/mode 下发 podcasts: true
+      const modeRes = await (await fetch(`${base}/api/mode`)).json();
+      assert.equal(modeRes.mode, 'public');
+      assert.equal(modeRes.features.podcasts, true);
+
+      // 未登录访问听讲接口一律 401（不另开口子）
+      assert.equal((await fetch(`${base}/api/podcasts`)).status, 401);
+      assert.equal((await fetch(`${base}/api/podcasts/2026-12-10-ai-01`)).status, 401);
+      assert.equal((await fetch(`${base}/api/podcasts/2026-12-10-ai-01/audio`)).status, 401);
+
+      // 已登录读列表：只见已过审的 1 期，不含试音、不含 cost/ttsProvider/voices/progress，预告过滤掉含「十年归档」的条目
+      const listRes = await fetch(`${base}/api/podcasts`, { headers: authHeaders });
+      assert.equal(listRes.status, 200);
+      const listJson = await listRes.json();
+      assert.equal(listJson.ok, true);
+      assert.equal(listJson.episodes.length, 1);
+      assert.equal(listJson.episodes[0].id, '2026-12-10-ai-01');
+      assert.equal('audition' in listJson, false);
+      assert.equal('cost' in listJson.episodes[0], false);
+      assert.equal('ttsProvider' in listJson.episodes[0], false);
+      assert.equal('voices' in listJson.episodes[0], false);
+      assert.equal('progress' in listJson.episodes[0], false);
+      assert.deepEqual(listJson.upcoming.map((u) => u.title), ['Transformer 与长合同阅读', '锚定效应与谈判心理']);
+
+      // 已登录读详情：有章节/名词卡/论文/带版本音频地址，无私有字段
+      const detailRes = await fetch(`${base}/api/podcasts/2026-12-10-ai-01`, { headers: authHeaders });
+      assert.equal(detailRes.status, 200);
+      const detailJson = await detailRes.json();
+      assert.equal(detailJson.episode.chapters.length, 5);
+      assert.equal(detailJson.episode.glossary.length, 12);
+      assert.equal(detailJson.episode.sources.length, 2);
+      assert.equal(detailJson.episode.audioUrl, '/api/podcasts/2026-12-10-ai-01/audio?v=2026-12-10T08%3A00%3A00.000Z');
+      assert.equal('cost' in detailJson.episode, false);
+      assert.equal('ttsProvider' in detailJson.episode, false);
+      assert.equal('voices' in detailJson.episode, false);
+      assert.equal('progress' in detailJson.episode, false);
+      assert.equal('scriptFile' in detailJson.episode, false);
+
+      // 未过审 / 老版未标记 / 越权路径均 404
+      assert.equal((await fetch(`${base}/api/podcasts/2026-12-09-legacy`, { headers: authHeaders })).status, 404);
+      assert.equal((await fetch(`${base}/api/podcasts/2026-12-09-blocked`, { headers: authHeaders })).status, 404);
+      assert.equal((await fetch(`${base}/api/podcasts/2026-12-09-blocked/audio`, { headers: authHeaders })).status, 404);
+      assert.equal((await fetch(`${base}/api/podcasts/..%2Fprogress`, { headers: authHeaders })).status, 404);
+
+      // 试音、写入进度、生成/管理入口一律 404
+      assert.equal((await fetch(`${base}/api/podcasts/audition/fish-01/audio`, { headers: authHeaders })).status, 404);
+      assert.equal((await fetch(`${base}/api/podcasts/2026-12-10-ai-01/progress`, {
+        method: 'POST',
+        headers: { ...authHeaders, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ positionSec: 50 }),
+      })).status, 404);
+      assert.equal((await fetch(`${base}/api/podcasts/generate`, { method: 'POST', headers: authHeaders })).status, 404);
+
+      // 音频流：完整 200 + Safari 首包探测 Range 206 + 越界 416 + HEAD
+      const fullAudio = await fetch(`${base}/api/podcasts/2026-12-10-ai-01/audio`, { headers: authHeaders });
+      assert.equal(fullAudio.status, 200);
+      assert.equal(fullAudio.headers.get('accept-ranges'), 'bytes');
+      assert.equal(fullAudio.headers.get('content-type'), 'audio/mpeg');
+      assert.equal(Buffer.from(await fullAudio.arrayBuffer()).length, fakeMp3.length);
+
+      const probe206 = await fetch(`${base}/api/podcasts/2026-12-10-ai-01/audio`, {
+        headers: { ...authHeaders, Range: 'bytes=0-1' },
+      });
+      assert.equal(probe206.status, 206);
+      assert.equal(probe206.headers.get('content-range'), `bytes 0-1/${fakeMp3.length}`);
+      assert.equal(Buffer.from(await probe206.arrayBuffer()).length, 2);
+
+      const badRange = await fetch(`${base}/api/podcasts/2026-12-10-ai-01/audio`, {
+        headers: { ...authHeaders, Range: 'bytes=999999-' },
+      });
+      assert.equal(badRange.status, 416);
+
+      const headRes = await fetch(`${base}/api/podcasts/2026-12-10-ai-01/audio`, {
+        method: 'HEAD',
+        headers: authHeaders,
+      });
+      assert.equal(headRes.status, 200);
+      assert.equal(Number(headRes.headers.get('content-length')), fakeMp3.length);
+
+      // 零额外额度/费用消耗
+      assert.equal(consumeCalls, 0);
+
+      // 实时词表二次防线：后来往 content-blocklist.txt 新增敏感词，已过审期数立刻对公用版下线
+      fs.writeFileSync(path.join(dir, 'content-blocklist.txt'), '自定义拦截:公开音频课程\n', { mode: 0o600 });
+      const afterBlockList = await (await fetch(`${base}/api/podcasts`, { headers: authHeaders })).json();
+      assert.equal(afterBlockList.episodes.length, 0);
+      assert.equal((await fetch(`${base}/api/podcasts/2026-12-10-ai-01`, { headers: authHeaders })).status, 404);
+      assert.equal((await fetch(`${base}/api/podcasts/2026-12-10-ai-01/audio`, { headers: authHeaders })).status, 404);
+
+      // 撤销临时测试词后恢复
+      fs.rmSync(path.join(dir, 'content-blocklist.txt'), { force: true });
+      assert.equal((await fetch(`${base}/api/podcasts/2026-12-10-ai-01`, { headers: authHeaders })).status, 200);
+    } finally {
+      pubServer.close();
+      slotServer.close();
+    }
+
+    // 7. 并发流限流（复用 media.js maxStreams=3）：第 4 路并发听讲音频返回 429
+    const slowReleases = [];
+    const slowPodcasts = {
+      listPublic: async () => ({ episodes: [], upcoming: [] }),
+      getPublic: async () => null,
+      openAudio: async (_id, { signal }) => {
+        const stream = new ReadableStream({
+          start(controller) {
+            controller.enqueue(new Uint8Array(64));
+            slowReleases.push(() => { try { controller.close(); } catch { /* ignore */ } });
+            signal?.addEventListener('abort', () => { try { controller.close(); } catch { /* ignore */ } }, { once: true });
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { 'content-type': 'audio/mpeg', 'accept-ranges': 'bytes' },
+        });
+      },
+    };
+    const { app: limitApp } = createPublicApp({
+      hub,
+      ncm,
+      brain,
+      members,
+      webRoot: path.resolve(import.meta.dirname, '../web'),
+      cookieSecure: false,
+      podcasts: slowPodcasts,
+    });
+    const limitServer = http.createServer(limitApp);
+    await new Promise((r) => limitServer.listen(0, '127.0.0.1', r));
+    const limitBase = `http://127.0.0.1:${limitServer.address().port}`;
+    const controllers = [new AbortController(), new AbortController(), new AbortController()];
+    try {
+      const opened = await Promise.all(controllers.map((c) => fetch(`${limitBase}/api/podcasts/2026-12-10-ai-01/audio`, {
+        headers: authHeaders,
+        signal: c.signal,
+      })));
+      assert.deepEqual(opened.map((r) => r.status), [200, 200, 200]);
+      const fourth = await fetch(`${limitBase}/api/podcasts/2026-12-10-ai-01/audio`, { headers: authHeaders });
+      assert.equal(fourth.status, 429);
+    } finally {
+      for (const c of controllers) c.abort();
+      for (const rel of slowReleases) rel();
+      limitServer.close();
+    }
+
+    // 8. parseByteRange 边界用例 & 本地 store 直连流式播放 & --check CLI & 前端联动源码检查
+    const { app: localApp } = createPublicApp({
+      hub,
+      ncm,
+      brain,
+      members,
+      webRoot: path.resolve(import.meta.dirname, '../web'),
+      cookieSecure: false,
+      podcasts: store,
+    });
+    const localServer = http.createServer(localApp);
+    await new Promise((r) => localServer.listen(0, '127.0.0.1', r));
+    const localBase = `http://127.0.0.1:${localServer.address().port}`;
+    try {
+      const lList = await (await fetch(`${localBase}/api/podcasts`, { headers: authHeaders })).json();
+      assert.equal(lList.episodes.length, 1);
+      const l206 = await fetch(`${localBase}/api/podcasts/2026-12-10-ai-01/audio`, {
+        headers: { ...authHeaders, Range: 'bytes=0-3' },
+      });
+      assert.equal(l206.status, 206);
+      assert.equal(l206.headers.get('content-range'), `bytes 0-3/${fakeMp3.length}`);
+      assert.equal(Buffer.from(await l206.arrayBuffer()).length, 4);
+      assert.equal((await fetch(`${localBase}/api/podcasts/2026-12-10-ai-01/audio`, {
+        headers: { ...authHeaders, Range: 'bytes=999999-' },
+      })).status, 416);
+    } finally {
+      localServer.close();
+    }
+
+    // --check 离线复检命令：干净期返回 0，敏感期返回 2
+    const dataRootForCli = tmp();
+    try {
+      fs.cpSync(dir, path.join(dataRootForCli, 'podcasts'), { recursive: true });
+      const { spawnSync } = await import('node:child_process');
+      const scriptPath = path.resolve(import.meta.dirname, '../scripts/generate-podcast.mjs');
+      const okCli = spawnSync(process.execPath, [scriptPath, '--check', '2026-12-10-ai-01', '--data-dir', dataRootForCli], { encoding: 'utf8' });
+      assert.equal(okCli.status, 0, okCli.stderr);
+      assert.equal(JSON.parse(okCli.stdout).passed, true);
+      const badCli = spawnSync(process.execPath, [scriptPath, '--check', '2026-12-09-blocked', '--data-dir', dataRootForCli], { encoding: 'utf8' });
+      assert.equal(badCli.status, 2, badCli.stderr);
+      assert.equal(JSON.parse(badCli.stdout).passed, false);
+    } finally {
+      fs.rmSync(dataRootForCli, { recursive: true, force: true });
+    }
+
+    assert.deepEqual(parseByteRange('', 100), { ok: true, partial: false, start: 0, end: 99 });
+    assert.deepEqual(parseByteRange('bytes=0-1', 100), { ok: true, partial: true, start: 0, end: 1 });
+    assert.deepEqual(parseByteRange('bytes=90-', 100), { ok: true, partial: true, start: 90, end: 99 });
+    assert.deepEqual(parseByteRange('bytes=-10', 100), { ok: true, partial: true, start: 90, end: 99 });
+    assert.equal(parseByteRange('bytes=100-', 100).ok, false);
+    assert.equal(parseByteRange('bytes=50-10', 100).ok, false);
+
+    const publicJs = fs.readFileSync(path.resolve(import.meta.dirname, '../web/public.js'), 'utf8');
+    assert.match(publicJs, /claudio:podcast-play/);
+    assert.match(publicJs, /claudio:dj-play/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(pubDir, { recursive: true, force: true });
+  }
 });

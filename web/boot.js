@@ -2,7 +2,7 @@
 // 界面（index.html / styles.css / ui.js / lyrics.js / window-mode.js）两版同一份；播放引擎两个：
 // 个人版 app.js（后台备节目、两路交叉淡入、口播、接力）、公用版 public.js（单个 <audio> 顺序放）。
 // 带 data-cap 的控件默认藏着，对应功能开着才露出来，没有的功能不会先闪一下。
-const VERSION = 63;
+const VERSION = 65;
 // 只有服务明确回 404（老的个人版服务，还没有这个接口）才按个人版全开。别的失败（隧道 502、超时、断网）
 // 不猜：停在启动画面，退避重试——猜错了会让公用版的朋友看到老板的设置和按钮。
 const PERSONAL = {
@@ -61,9 +61,9 @@ if (features.notebook) {
   import(`./notebook-drawer.js?v=${VERSION}`).then(({ initNotebookDrawer }) => initNotebookDrawer()).catch(() => {});
 }
 
-// 每周听讲（只个人版）：公用版不暴露 capabilities、不加载脚本
+// 每周听讲（两版共用；公用版只读收听，不开试音、管理与进度上报）
 if (features.podcasts) {
-  import(`./podcasts.js?v=${VERSION}`).then(({ initPodcasts }) => initPodcasts()).catch(() => {});
+  import(`./podcasts.js?v=${VERSION}`).then(({ initPodcasts }) => initPodcasts({ readOnly: cfg.mode === 'public' })).catch(() => {});
 }
 
 // 驾驶模式（两版共用，只管界面；三个大键转给播放引擎原来的按钮）

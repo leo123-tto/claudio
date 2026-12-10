@@ -1899,6 +1899,7 @@ function broadcast(msg) {
 void ncm.sources.ready();
 if (process.env.CLAUDIO_NO_LISTEN !== '1') ncm.startSharedLimitServer(undefined, {
   tts: (text) => (getSettings().tts.provider === 'pc5090' ? synthesizeGuestLine(text, { timeout: 20_000 }) : null),
+  podcasts: podcastStore,
 });
 if (process.env.CLAUDIO_NO_LISTEN !== '1') server.listen(config.port, config.host || undefined, () => {
   console.log(`🎙️  Claudio on http://${config.host || 'localhost'}:${config.port}  (TTS=${getSettings().tts.provider}, NCM=${config.ncm.base})`);
