@@ -77,11 +77,18 @@ import {
   checkDjActivity,
   chunkTurnsForGemini,
   computeChaptersSha256,
+  DEFAULT_PC5090_QUOTE_TEMPERATURE,
+  DEFAULT_PC5090_QUOTE_TOP_P,
+  DEFAULT_PC5090_TEMPERATURE,
+  DEFAULT_PC5090_TOP_P,
   findBinary,
   gapAfter,
   GAPS,
+  normalizePc5090Text,
   parseGeminiVoiceSpec,
+  resolvePc5090Lead,
   resolvePc5090Voices,
+  splitTextForPc5090,
   synthesizeEpisodeAudio,
   waitForPc5090,
   yieldToDjIfBusy,
@@ -2858,6 +2865,153 @@ test('5090 语音档被其他任务占用时排队等待不失败，且中途 50
     else process.env.PODCAST_VOICE_B = prevVoiceB;
     if (prevExcl === undefined) delete process.env.PODCAST_EXCLUDE_VOICES;
     else process.env.PODCAST_EXCLUDE_VOICES = prevExcl;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('5090 Drama 3 本地双声部参数（temperature/top_p、默认无重型 lead、标点归一化与长轮切分、降级告警）', async () => {
+  // 1. 纯文本规范与切分
+  assert.equal(normalizePc5090Text('先留个钩子，'), '先留个钩子。');
+  assert.equal(normalizePc5090Text('论文原文这样写：'), '论文原文这样写。');
+  assert.equal(normalizePc5090Text('故事停在这里——'), '故事停在这里。');
+  assert.equal(normalizePc5090Text('“好消息，”'), '“好消息。”');
+  assert.equal(normalizePc5090Text('主讲[warm]轻松地说。'), '主讲轻松地说。');
+
+  assert.equal(resolvePc5090Lead(''), '');
+  assert.equal(resolvePc5090Lead('none'), '');
+  assert.equal(resolvePc5090Lead('0'), '');
+  assert.equal(resolvePc5090Lead('[warm]'), '[warm]');
+
+  const shortPieces = splitTextForPc5090('这是一段不超过上限的短话。', 48);
+  assert.deepEqual(shortPieces, ['这是一段不超过上限的短话。']);
+
+  const longTurn = '一九五七年那台机器刚接通电源的时候，实验室里没有人敢打包票它能认出两张完全不同的卡片。结果不过半个小时，它靠着反复调旋钮，真把整组样本分开了，大家才意识到这套思路走得通。';
+  const longPieces = splitTextForPc5090(longTurn, 48);
+  assert.ok(longPieces.length >= 2, `期望长轮被切分，实际 ${longPieces.length}`);
+  assert.ok(longPieces.every((p) => !/[,，:：;；—–-]$/.test(p)));
+
+  // 2. 双 5090 音色端到端合成：无需 Gemini key、按角色传 temperature/top_p、默认不塞 lead、长轮切分、响应头降级记告警
+  const dir = tmp();
+  const savedEnv = {
+    PODCAST_VOICE_A: process.env.PODCAST_VOICE_A,
+    PODCAST_VOICE_B: process.env.PODCAST_VOICE_B,
+    PODCAST_EXCLUDE_VOICES: process.env.PODCAST_EXCLUDE_VOICES,
+    PODCAST_PC5090_LEAD: process.env.PODCAST_PC5090_LEAD,
+    PODCAST_PC5090_TEMPERATURE: process.env.PODCAST_PC5090_TEMPERATURE,
+    PODCAST_PC5090_TOP_P: process.env.PODCAST_PC5090_TOP_P,
+  };
+  for (const k of Object.keys(savedEnv)) delete process.env[k];
+
+  try {
+    const { execFileSync } = await import('node:child_process');
+    const ffmpegBin = findBinary('ffmpeg', 'FFMPEG_BIN');
+    const sampleMp3Path = path.join(dir, 'sample.mp3');
+    execFileSync(ffmpegBin, [
+      '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'sine=frequency=330:duration=0.4',
+      '-ar', '44100', '-ac', '1', '-c:a', 'libmp3lame', '-b:a', '128k', sampleMp3Path,
+    ]);
+    const sampleMp3Buf = fs.readFileSync(sampleMp3Path);
+
+    const reqBodies = [];
+    const logs = [];
+    const res = await synthesizeEpisodeAudio({
+      chapters: [{
+        title: '第一章',
+        turns: [
+          { speaker: 'A', text: '先看个反常现象，' },
+          { speaker: 'B', text: '原文如是记载：' },
+          { speaker: 'A', text: longTurn },
+        ],
+      }],
+      outputPath: path.join(dir, 'dual-5090.mp3'),
+      workDir: path.join(dir, 'work-dual'),
+      dataDir: dir,
+      formatVersion: 3,
+      quoteVoice: 'voice',
+      pc5090Cfg: { baseUrl: 'http://tts.test' },
+      voiceConfig: { voiceA: 'pod-f3', voiceB: 'pod-m1', exclude: ['owner_voice'] },
+      geminiApiKey: '',
+      djCheckFn: async () => ({ active: false }),
+      occupancyCheckFn: async () => ({ busy: false, reason: '' }),
+      waitForPc5090Fn: async () => ({ ready: true }),
+      sleepFn: async () => {},
+      onProgress: (msg) => logs.push(msg),
+      fetchFn: async (url, init = {}) => {
+        if (String(url).endsWith('/v1/references/list')) {
+          return { ok: true, json: async () => ({ reference_ids: ['pod-f3', 'pod-m1'] }) };
+        }
+        if (String(url).endsWith('/v1/tts')) {
+          const body = JSON.parse(init.body);
+          reqBodies.push(body);
+          const degraded = reqBodies.length === 1;
+          return {
+            ok: true,
+            headers: {
+              get: (h) => {
+                if (h.toLowerCase() === 'x-tts-degraded') return degraded ? '1' : '0';
+                if (h.toLowerCase() === 'x-tts-engine') return degraded ? 's2pro' : 'drama3-int4';
+                return null;
+              },
+            },
+            arrayBuffer: async () => sampleMp3Buf,
+          };
+        }
+        throw new Error(`不应请求外部接口: ${url}`);
+      },
+    });
+
+    assert.equal(res.ttsProvider, 'pc5090');
+    assert.deepEqual(res.voices, ['pod-f3', 'pod-m1']);
+    assert.equal(res.ttsUsd, 0);
+    assert.equal(fs.existsSync(res.audioPath), true);
+    assert.equal(fs.existsSync(path.join(res.runDir, 'gap-0_16.mp3')), true);
+
+    assert.ok(reqBodies.length >= 4, `第 3 轮应被切分，实际共 ${reqBodies.length} 次合成`);
+    assert.equal(reqBodies[0].reference_id, 'pod-f3');
+    assert.equal(reqBodies[0].text, '先看个反常现象。');
+    assert.equal(reqBodies[0].temperature, DEFAULT_PC5090_TEMPERATURE);
+    assert.equal(reqBodies[0].top_p, DEFAULT_PC5090_TOP_P);
+    assert.ok(!reqBodies[0].text.startsWith('['));
+
+    assert.equal(reqBodies[1].reference_id, 'pod-m1');
+    assert.equal(reqBodies[1].text, '原文如是记载。');
+    assert.equal(reqBodies[1].temperature, DEFAULT_PC5090_QUOTE_TEMPERATURE);
+    assert.equal(reqBodies[1].top_p, DEFAULT_PC5090_QUOTE_TOP_P);
+
+    assert.ok(logs.some((m) => m.includes('降级状态') && m.includes('s2pro')));
+
+    // 3. 环境变量覆盖 lead 与采样参数生效，设为 "" 或 none 时置空
+    process.env.PODCAST_PC5090_LEAD = '[gentle]';
+    process.env.PODCAST_PC5090_TEMPERATURE = '0.82';
+    process.env.PODCAST_PC5090_TOP_P = '0.88';
+    const overrideBodies = [];
+    await synthesizeEpisodeAudio({
+      chapters: [{ title: '章一', turns: [{ speaker: 'A', text: '测试覆盖。' }] }],
+      outputPath: path.join(dir, 'override.mp3'),
+      workDir: path.join(dir, 'work-override'),
+      dataDir: dir,
+      formatVersion: 3,
+      quoteVoice: 'narrator',
+      pc5090Cfg: { baseUrl: 'http://tts.test' },
+      voiceConfig: { voiceA: 'pod-f3', exclude: ['owner_voice'] },
+      djCheckFn: async () => ({ active: false }),
+      occupancyCheckFn: async () => ({ busy: false, reason: '' }),
+      waitForPc5090Fn: async () => ({ ready: true }),
+      sleepFn: async () => {},
+      fetchFn: async (url, init = {}) => {
+        if (String(url).endsWith('/v1/references/list')) return { ok: true, json: async () => ({ reference_ids: ['pod-f3'] }) };
+        overrideBodies.push(JSON.parse(init.body));
+        return { ok: true, arrayBuffer: async () => sampleMp3Buf };
+      },
+    });
+    assert.equal(overrideBodies[0].text, '[gentle] 测试覆盖。');
+    assert.equal(overrideBodies[0].temperature, 0.82);
+    assert.equal(overrideBodies[0].top_p, 0.88);
+  } finally {
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

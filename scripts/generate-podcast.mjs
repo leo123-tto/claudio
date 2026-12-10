@@ -260,11 +260,14 @@ async function main() {
   const profile = loadPodcastProfile({ dir: podcastsDir });
   const budget = createBudgetGuard({ dir: podcastsDir });
   const quoteVoice = args.quoteVoice || (process.env.PODCAST_QUOTE_VOICE === 'narrator' ? 'narrator' : 'voice');
+  const effectiveVoiceA = process.env.PODCAST_VOICE_A || profile.voices?.voiceA || 'claudio';
   const effectiveVoiceB = quoteVoice === 'narrator' ? '' : (process.env.PODCAST_VOICE_B || profile.voices?.voiceB || '');
-  const needsGeminiVoice = Boolean(parseGeminiVoiceSpec(effectiveVoiceB));
+  const needsGeminiVoice = args.tts === 'gemini'
+    || Boolean(parseGeminiVoiceSpec(effectiveVoiceA))
+    || Boolean(parseGeminiVoiceSpec(effectiveVoiceB));
   const isManualScript = Boolean(args.scriptPath && args.briefPath);
-  const skipGeminiKey = (args.revoice && (quoteVoice === 'narrator' || (args.tts === 'pc5090' && !needsGeminiVoice)))
-    || (isManualScript && (args.dryRun || quoteVoice === 'narrator' || (args.tts === 'pc5090' && !needsGeminiVoice)));
+  const skipGeminiKey = (args.revoice && !needsGeminiVoice)
+    || (isManualScript && (args.dryRun || !needsGeminiVoice));
   const apiKey = skipGeminiKey ? '' : readGeminiApiKey();
 
   const today = beijingDateStr();

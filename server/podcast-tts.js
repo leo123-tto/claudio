@@ -25,7 +25,13 @@ export const DEFAULT_PC5090_WAIT_MS = Number(process.env.PODCAST_PC5090_WAIT_MS)
 const DEFAULT_PC5090_TURN_RETRY_DELAYS = [5000, 15000, 30000, 45000, 60000];
 export const DEFAULT_DJ_ACTIVE_WINDOW_MS = 10 * 60_000;
 export const DEFAULT_MAX_EPISODE_TTS_USD = 5;
-export const DEFAULT_PC5090_LEAD = '[calm, warm Chinese storyteller, unhurried, conversational, not a news anchor]';
+export const DEFAULT_PC5090_LEAD = '';
+export const DEFAULT_PC5090_TEMPERATURE = 0.78;
+export const DEFAULT_PC5090_TOP_P = 0.85;
+export const DEFAULT_PC5090_QUOTE_TEMPERATURE = 0.74;
+export const DEFAULT_PC5090_QUOTE_TOP_P = 0.83;
+export const DEFAULT_PC5090_MAX_CHARS = 48;
+const SUBTURN_GAP_SEC = 0.16;
 export const DEFAULT_GEMINI_QUOTE_STYLE = 'calm, even, slightly slow, reading a document aloud';
 export const GAPS = {
   turn: 0.45,
@@ -60,6 +66,101 @@ export function computeChaptersSha256(chapters) {
 export function parseGeminiVoiceSpec(spec) {
   const m = String(spec || '').trim().match(GEMINI_VOICE_RE);
   return m ? m[1] : '';
+}
+
+export function resolvePc5090Lead(value) {
+  const raw = value !== undefined && value !== null
+    ? value
+    : (process.env.PODCAST_PC5090_LEAD !== undefined ? process.env.PODCAST_PC5090_LEAD : DEFAULT_PC5090_LEAD);
+  const trimmed = String(raw || '').trim();
+  if (!trimmed || /^(0|off|none|false)$/i.test(trimmed)) return '';
+  return trimmed;
+}
+
+function parseSamplingParam(value, envKey, fallback, { min = 0.05, max = 1.5 } = {}) {
+  const raw = value !== undefined && value !== null && value !== ''
+    ? value
+    : (envKey && process.env[envKey] !== undefined && process.env[envKey] !== '' ? process.env[envKey] : fallback);
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(max, Math.max(min, num));
+}
+
+function parseMaxCharsParam(value, envKey, fallback) {
+  const raw = value !== undefined && value !== null && value !== ''
+    ? value
+    : (envKey && process.env[envKey] !== undefined && process.env[envKey] !== '' ? process.env[envKey] : fallback);
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num < 0) return fallback;
+  return Math.floor(num);
+}
+
+// Drama 3 标点规范：剥离内联演出标记，把句末弱标点（逗号/冒号/分号/破折号等）收成句号，防止 EOS 卡死拖音。
+export function normalizePc5090Text(text) {
+  const stripped = (stripTags(text) || String(text || '').trim()).replace(/\s+/g, ' ').trim();
+  if (!stripped) return '';
+  return stripped.replace(/[,，:：;；、—–-]+(?=[”」』）》\]"']*$)/, '。');
+}
+
+function spokenCharLen(text) {
+  let n = 0;
+  for (const ch of String(text || '')) {
+    if (/[\u4e00-\u9fff\u3400-\u4dbf]/.test(ch)) n += 1;
+    else if (/[A-Za-z0-9]/.test(ch)) n += 0.5;
+    else if (/\S/.test(ch)) n += 0.35;
+  }
+  return n;
+}
+
+function splitKeepingDelim(str, re) {
+  const raw = str.split(re);
+  const out = [];
+  for (let i = 0; i < raw.length; i += 2) {
+    const piece = `${raw[i] || ''}${raw[i + 1] || ''}`.trim();
+    if (piece) out.push(piece);
+  }
+  return out;
+}
+
+// Drama 3 防长段塌缩：单轮超出 maxChars 等效字数时按句末标点切分，单句仍超长再按子句切分。
+export function splitTextForPc5090(text, maxChars = DEFAULT_PC5090_MAX_CHARS) {
+  const clean = normalizePc5090Text(text);
+  if (!clean) return [];
+  if (!maxChars || maxChars <= 0 || spokenCharLen(clean) <= maxChars) return [clean];
+
+  const sentences = splitKeepingDelim(clean, /([。！？!?；;]+[”」』）》\]"']*)/);
+  const units = [];
+  for (const sent of sentences) {
+    if (spokenCharLen(sent) <= maxChars) {
+      units.push(sent);
+    } else {
+      units.push(...splitKeepingDelim(sent, /([，,、：:——]+[”」』）》\]"']*)/));
+    }
+  }
+
+  const chunks = [];
+  let cur = '';
+  for (const u of units) {
+    if (!cur) {
+      cur = u;
+    } else if (spokenCharLen(cur + u) <= maxChars) {
+      cur += u;
+    } else {
+      chunks.push(normalizePc5090Text(cur));
+      cur = u;
+    }
+  }
+  if (cur) chunks.push(normalizePc5090Text(cur));
+
+  if (chunks.length >= 2 && spokenCharLen(chunks[chunks.length - 1]) < 4) {
+    const tail = chunks.pop();
+    if (spokenCharLen(chunks[chunks.length - 1] + tail) <= maxChars + 6) {
+      chunks[chunks.length - 1] = normalizePc5090Text(`${chunks[chunks.length - 1]}${tail}`);
+    } else {
+      chunks.push(tail);
+    }
+  }
+  return chunks.filter(Boolean);
 }
 
 export function findBinary(name, envKey = '') {
@@ -453,7 +554,9 @@ export async function resolvePc5090Voices({
 
 async function synthTurnPc5090(text, voice, {
   baseUrl,
-  lead = process.env.PODCAST_PC5090_LEAD || DEFAULT_PC5090_LEAD,
+  lead = resolvePc5090Lead(),
+  temperature = parseSamplingParam(undefined, 'PODCAST_PC5090_TEMPERATURE', DEFAULT_PC5090_TEMPERATURE),
+  topP = parseSamplingParam(undefined, 'PODCAST_PC5090_TOP_P', DEFAULT_PC5090_TOP_P, { min: 0.1, max: 1 }),
   fetchFn = fetch,
   sleepFn = (ms) => new Promise((r) => setTimeout(r, ms)),
   retryDelays = DEFAULT_PC5090_TURN_RETRY_DELAYS,
@@ -461,8 +564,9 @@ async function synthTurnPc5090(text, voice, {
   waitForLaneFn = null,
   onProgress = () => {},
 }) {
-  const cleanText = stripTags(text) || String(text || '').trim();
-  const promptText = lead ? `${lead} ${cleanText}` : cleanText;
+  const cleanText = normalizePc5090Text(text);
+  const cleanLead = resolvePc5090Lead(lead);
+  const promptText = cleanLead ? `${cleanLead} ${cleanText}` : cleanText;
   let lastError = null;
   for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
     try {
@@ -473,10 +577,17 @@ async function synthTurnPc5090(text, voice, {
           text: promptText,
           reference_id: voice,
           format: 'mp3',
+          temperature,
+          top_p: topP,
         }),
         signal: AbortSignal.timeout(timeoutMs),
       });
       if (res.ok) {
+        const degraded = res.headers?.get?.('x-tts-degraded');
+        if (degraded && degraded !== '0' && degraded !== 'false') {
+          const engine = res.headers?.get?.('x-tts-engine') || 'unknown';
+          onProgress(`警告：5090 语音引擎处于降级状态（engine=${engine}, degraded=${degraded}）`);
+        }
         const buf = Buffer.from(await res.arrayBuffer());
         if (buf.length > 500) return buf;
         lastError = new Error('5090 合成返回空音频');
@@ -632,7 +743,12 @@ export async function synthesizeEpisodeAudio({
   singleHost = false,
   quoteVoice = process.env.PODCAST_QUOTE_VOICE || 'voice',
   formatVersion = 0,
-  pc5090Lead = process.env.PODCAST_PC5090_LEAD || DEFAULT_PC5090_LEAD,
+  pc5090Lead = undefined,
+  pc5090Temperature = undefined,
+  pc5090TopP = undefined,
+  pc5090QuoteTemperature = undefined,
+  pc5090QuoteTopP = undefined,
+  pc5090MaxChars = undefined,
   geminiQuoteStyle = DEFAULT_GEMINI_QUOTE_STYLE,
   ttsMode = 'auto', // 'auto' | 'pc5090' | 'gemini'
   pc5090Cfg = currentPc5090Config(),
@@ -671,6 +787,12 @@ export async function synthesizeEpisodeAudio({
   const effectiveSingleHost = Boolean(singleHost || effectiveQuoteVoice === 'narrator');
   const isV3 = Number(formatVersion) >= 3;
   const scriptSha256 = computeChaptersSha256(chapters);
+  const effectivePc5090Lead = resolvePc5090Lead(pc5090Lead);
+  const effectiveTempA = parseSamplingParam(pc5090Temperature, 'PODCAST_PC5090_TEMPERATURE', DEFAULT_PC5090_TEMPERATURE);
+  const effectiveTopPA = parseSamplingParam(pc5090TopP, 'PODCAST_PC5090_TOP_P', DEFAULT_PC5090_TOP_P, { min: 0.1, max: 1 });
+  const effectiveTempB = parseSamplingParam(pc5090QuoteTemperature, 'PODCAST_PC5090_QUOTE_TEMPERATURE', DEFAULT_PC5090_QUOTE_TEMPERATURE);
+  const effectiveTopPB = parseSamplingParam(pc5090QuoteTopP, 'PODCAST_PC5090_QUOTE_TOP_P', DEFAULT_PC5090_QUOTE_TOP_P, { min: 0.1, max: 1 });
+  const effectivePc5090MaxChars = parseMaxCharsParam(pc5090MaxChars, 'PODCAST_PC5090_MAX_CHARS', DEFAULT_PC5090_MAX_CHARS);
 
   const configuredVoiceA = process.env.PODCAST_VOICE_A || voiceConfig?.voiceA || 'claudio';
   const configuredVoiceB = effectiveSingleHost ? '' : (process.env.PODCAST_VOICE_B || voiceConfig?.voiceB || '');
@@ -751,9 +873,12 @@ export async function synthesizeEpisodeAudio({
     voicesUsed = pcVoices.voices;
     if (pcVoices.hybrid) {
       provider = `pc5090+${geminiTtsModel}`;
-      onProgress(`使用混合配音：第一主播 5090（${pcVoices.voiceA}）+ 第二主播 ${geminiTtsModel}（${pcVoices.geminiVoiceB}），单期上限 $${maxEpisodeTtsUsd.toFixed(2)}`);
+      onProgress(`使用混合配音：第一主播 5090（${pcVoices.voiceA}，temp=${effectiveTempA}, top_p=${effectiveTopPA}）+ 第二主播 ${geminiTtsModel}（${pcVoices.geminiVoiceB}），单期上限 $${maxEpisodeTtsUsd.toFixed(2)}`);
     } else {
-      onProgress(`使用 5090 Fish Drama 3 配音，音色：${voicesUsed.join(' + ')}`);
+      const samplingNote = pcVoices.singleHost
+        ? `temp=${effectiveTempA}, top_p=${effectiveTopPA}`
+        : `temp=${effectiveTempA}/${effectiveTempB}, top_p=${effectiveTopPA}/${effectiveTopPB}`;
+      onProgress(`使用 5090 Fish Drama 3 配音，音色：${voicesUsed.join(' + ')}（${samplingNote}）`);
     }
   }
 
@@ -811,8 +936,8 @@ export async function synthesizeEpisodeAudio({
           segmentFiles.push(gapObj.file);
           cursorSec += gapObj.dur;
         }
-        const normFile = path.join(runDir, `seg-${String(segIndex).padStart(4, '0')}.mp3`);
         if (isHybrid && turn.speaker === 'B') {
+          const normFile = path.join(runDir, `seg-${String(segIndex).padStart(4, '0')}.mp3`);
           if (ttsUsd >= maxEpisodeTtsUsd) {
             throw Object.assign(
               new Error(`本期 Gemini TTS 费用已达单次上限（$${ttsUsd.toFixed(4)} / $${maxEpisodeTtsUsd.toFixed(2)}），已中止配音`),
@@ -846,25 +971,43 @@ export async function synthesizeEpisodeAudio({
           fs.writeFileSync(rawFile, audioBuffer);
           normalizeToMp3(rawFile, normFile, ffmpegBin, { mimeType, rawBuf: audioBuffer, loudnorm: true });
           fs.rmSync(rawFile, { force: true });
+          segmentFiles.push(normFile);
+          cursorSec += probeDurationSec(normFile, { ffprobeBin });
         } else {
-          const voice = !pcVoices.singleHost && turn.speaker === 'B' ? pcVoices.voiceB : pcVoices.voiceA;
-          const rawMp3 = await synthTurnPc5090(turn.text, voice, {
-            baseUrl: pc5090Cfg.baseUrl,
-            lead: pc5090Lead,
-            fetchFn,
-            sleepFn,
-            retryDelays: pc5090TurnRetryDelays,
-            waitForLaneFn: waitForLaneMidEpisode,
-            onProgress,
-          });
-          const rawFile = path.join(runDir, `seg-${String(segIndex).padStart(4, '0')}.raw.mp3`);
-          segIndex += 1;
-          fs.writeFileSync(rawFile, rawMp3);
-          normalizeToMp3(rawFile, normFile, ffmpegBin, { loudnorm: isHybrid });
-          fs.rmSync(rawFile, { force: true });
+          const isQuoteRole = !pcVoices.singleHost && turn.speaker === 'B';
+          const voice = isQuoteRole ? pcVoices.voiceB : pcVoices.voiceA;
+          const turnTemp = isQuoteRole ? effectiveTempB : effectiveTempA;
+          const turnTopP = isQuoteRole ? effectiveTopPB : effectiveTopPA;
+          const usePc5090Loudnorm = isHybrid || isV3 || !pcVoices.singleHost;
+          const pieces = splitTextForPc5090(turn.text, effectivePc5090MaxChars);
+          const effectivePieces = pieces.length ? pieces : [String(turn.text || '').trim()];
+          for (const [pi, pieceText] of effectivePieces.entries()) {
+            if (pi > 0) {
+              const subGap = getSilence(SUBTURN_GAP_SEC);
+              segmentFiles.push(subGap.file);
+              cursorSec += subGap.dur;
+            }
+            const pieceNormFile = path.join(runDir, `seg-${String(segIndex).padStart(4, '0')}.mp3`);
+            const rawMp3 = await synthTurnPc5090(pieceText, voice, {
+              baseUrl: pc5090Cfg.baseUrl,
+              lead: effectivePc5090Lead,
+              temperature: turnTemp,
+              topP: turnTopP,
+              fetchFn,
+              sleepFn,
+              retryDelays: pc5090TurnRetryDelays,
+              waitForLaneFn: waitForLaneMidEpisode,
+              onProgress,
+            });
+            const rawFile = path.join(runDir, `seg-${String(segIndex).padStart(4, '0')}.raw.mp3`);
+            segIndex += 1;
+            fs.writeFileSync(rawFile, rawMp3);
+            normalizeToMp3(rawFile, pieceNormFile, ffmpegBin, { loudnorm: usePc5090Loudnorm });
+            fs.rmSync(rawFile, { force: true });
+            segmentFiles.push(pieceNormFile);
+            cursorSec += probeDurationSec(pieceNormFile, { ffprobeBin });
+          }
         }
-        segmentFiles.push(normFile);
-        cursorSec += probeDurationSec(normFile, { ffprobeBin });
       }
     }
   } else {

@@ -149,7 +149,7 @@ claudio/
 │  ├─ podcast-papers.js      # 免费学术库检索（OpenAlex / Semantic Scholar / arXiv）与钉住来源抓取（PDF + 网页）：奠基论文硬校验、三档 readScope（fulltext / abstract_only / metadata_only）、摘录 60k 与全文不截断 searchableText
 │  ├─ podcast-gemini.js      # Gemini 客户端：强制显式 GEMINI_API_KEY_FILE（不静默回退）、响应即入账、消化与四数组原句比对、说书式写稿、质量闸门（lint → 低温度事实复核）与备选配音
 │  ├─ podcast-lint.js        # 听讲 v3 纯代码文稿检查（L1–L13）与外置扩展禁词 podcasts/lint-extra.txt
-│  ├─ podcast-tts.js         # 听讲配音拼接：严格音色白名单（不自动替换、排除名单为空拒绝运行）、五档停顿表（GAPS / gapAfter）、引文声开关（quoteVoice）、scriptSha256、DJ 让路、独立 runDir、ffmpeg 拼单一 MP3 并回填章节时间戳
+│  ├─ podcast-tts.js         # 听讲配音拼接：严格音色白名单（不自动替换、排除名单为空拒绝运行）、Drama 3 本地双声部采样参数（0.78/0.85 与 0.74/0.83、默认无重型 lead、标点归一、长轮切分与统一响度）、五档停顿表（GAPS / gapAfter）、引文声开关（quoteVoice）、scriptSha256、DJ 让路、独立 runDir、ffmpeg 拼单一 MP3 并回填章节时间戳
 │  ├─ podcast-budget.js      # 独立费用与配额护栏（加文件锁 budget.lock）：Deep Research 每周最多 2 次、月度上限、逐期写 podcasts/cost.log
 │  ├─ podcast-input.js       # 手动模式公开输入白名单（只收 podcasts/inbox/ 内 realpath 真实文件或经 DNS + 逐跳重定向私网 IP 校验的公开网址）
 │  ├─ familiarity.js         # 隐性关系进度：第一次听 / 熟客 / 老友 / 只对你，只升不降，界面不出现数字；注入的只是「怎么说话」
