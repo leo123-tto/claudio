@@ -2929,7 +2929,7 @@ test('5090 Drama 3 本地双声部参数（temperature/top_p、默认无重型 l
       formatVersion: 3,
       quoteVoice: 'voice',
       pc5090Cfg: { baseUrl: 'http://tts.test' },
-      voiceConfig: { voiceA: 'pod-f3', voiceB: 'pod-m1', exclude: ['owner_voice'] },
+      voiceConfig: { voiceA: 'pod-f3', voiceB: 'pod-m6', exclude: ['owner_voice'] },
       geminiApiKey: '',
       djCheckFn: async () => ({ active: false }),
       occupancyCheckFn: async () => ({ busy: false, reason: '' }),
@@ -2938,7 +2938,7 @@ test('5090 Drama 3 本地双声部参数（temperature/top_p、默认无重型 l
       onProgress: (msg) => logs.push(msg),
       fetchFn: async (url, init = {}) => {
         if (String(url).endsWith('/v1/references/list')) {
-          return { ok: true, json: async () => ({ reference_ids: ['pod-f3', 'pod-m1'] }) };
+          return { ok: true, json: async () => ({ reference_ids: ['pod-f3', 'pod-m6'] }) };
         }
         if (String(url).endsWith('/v1/tts')) {
           const body = JSON.parse(init.body);
@@ -2961,7 +2961,7 @@ test('5090 Drama 3 本地双声部参数（temperature/top_p、默认无重型 l
     });
 
     assert.equal(res.ttsProvider, 'pc5090');
-    assert.deepEqual(res.voices, ['pod-f3', 'pod-m1']);
+    assert.deepEqual(res.voices, ['pod-f3', 'pod-m6']);
     assert.equal(res.ttsUsd, 0);
     assert.equal(fs.existsSync(res.audioPath), true);
     assert.equal(fs.existsSync(path.join(res.runDir, 'gap-0_16.mp3')), true);
@@ -2973,7 +2973,7 @@ test('5090 Drama 3 本地双声部参数（temperature/top_p、默认无重型 l
     assert.equal(reqBodies[0].top_p, DEFAULT_PC5090_TOP_P);
     assert.ok(!reqBodies[0].text.startsWith('['));
 
-    assert.equal(reqBodies[1].reference_id, 'pod-m1');
+    assert.equal(reqBodies[1].reference_id, 'pod-m6');
     assert.equal(reqBodies[1].text, '原文如是记载。');
     assert.equal(reqBodies[1].temperature, DEFAULT_PC5090_QUOTE_TEMPERATURE);
     assert.equal(reqBodies[1].top_p, DEFAULT_PC5090_QUOTE_TOP_P);
