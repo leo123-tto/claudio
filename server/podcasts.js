@@ -16,7 +16,117 @@ import {
 
 export const SAFE_PODCAST_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{2,79}$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-const ALLOWED_RATES = new Set([1, 1.25, 1.5]);
+const ALLOWED_RATES = new Set([0.85, 0.9, 1, 1.25, 1.5]);
+const HOST_NOTE_KINDS = new Set(['inference', 'metaphor', 'limits', 'scope']);
+
+function spokenWeight(text) {
+  let n = 0;
+  for (const ch of String(text || '')) {
+    if (/[\u4e00-\u9fff\u3400-\u4dbf]/.test(ch)) n += 1;
+    else if (/[A-Za-z0-9]/.test(ch)) n += 0.5;
+    else if (/\S/.test(ch)) n += 0.35;
+  }
+  return Math.max(1, n);
+}
+
+function estimateGapSec(prevTurn, nextTurn) {
+  if (prevTurn?.pause === 'long') return 1.3;
+  if (prevTurn?.pause === 'beat') return 0.9;
+  if (nextTurn?.speaker === 'B' || prevTurn?.speaker === 'B') return 0.5;
+  return 0.45;
+}
+
+export function extractEpisodeAnnotations({ meta, script, brief }) {
+  const chapters = Array.isArray(script?.chapters) ? script.chapters : [];
+  if (!chapters.length) return { quotes: [], hostNotes: [] };
+  const metaChapters = Array.isArray(meta?.chapters) ? meta.chapters : [];
+  const totalDur = Number(meta?.durationSec) || 0;
+  const briefQuotes = Array.isArray(brief?.quotes) ? brief.quotes : [];
+  const quoteById = new Map(briefQuotes.filter((q) => q?.id).map((q) => [String(q.id), q]));
+
+  const quotes = [];
+  const hostNotes = [];
+
+  for (let ci = 0; ci < chapters.length; ci += 1) {
+    const ch = chapters[ci] || {};
+    const turns = Array.isArray(ch.turns) ? ch.turns : [];
+    if (!turns.length) continue;
+
+    const chStart = Number(metaChapters[ci]?.startSec ?? ch.startSec) || 0;
+    const nextStart = ci + 1 < metaChapters.length
+      ? Number(metaChapters[ci + 1]?.startSec) || 0
+      : totalDur;
+    const chEnd = ci + 1 < metaChapters.length
+      ? Math.max(chStart, nextStart - 1.2)
+      : Math.max(chStart, nextStart);
+    const chSpan = Math.max(0, chEnd - chStart);
+
+    let totalGaps = 0;
+    for (let ti = 1; ti < turns.length; ti += 1) {
+      totalGaps += estimateGapSec(turns[ti - 1], turns[ti]);
+    }
+    const weights = turns.map((t) => spokenWeight(t?.text));
+    const totalWeight = weights.reduce((a, b) => a + b, 0) || 1;
+    const spokenSpan = Math.max(0, chSpan - Math.min(totalGaps, chSpan * 0.4));
+    const gapScale = totalGaps > 0 && totalGaps > chSpan * 0.4 ? (chSpan * 0.4) / totalGaps : 1;
+
+    let cursor = chStart;
+    for (let ti = 0; ti < turns.length; ti += 1) {
+      const turn = turns[ti] || {};
+      if (ti > 0) cursor += estimateGapSec(turns[ti - 1], turn) * gapScale;
+      const startSec = Number.isFinite(Number(turn.startSec)) && Number(turn.startSec) >= 0
+        ? Math.round(Number(turn.startSec) * 10) / 10
+        : Math.round(cursor * 10) / 10;
+
+      const text = String(turn.text || '').trim();
+      const qid = String(turn.quoteId || '').trim();
+      if (turn.speaker === 'B' || qid) {
+        const bq = (qid && quoteById.get(qid))
+          || briefQuotes.find((q) => String(q?.zh || '').trim() === text)
+          || null;
+        if (text) {
+          quotes.push({
+            id: qid || String(bq?.id || `q${quotes.length + 1}`),
+            zh: String(bq?.zh || text).trim(),
+            ...(bq?.quote ? { quote: String(bq.quote).trim() } : {}),
+            ...(bq?.who ? { who: String(bq.who).trim() } : {}),
+            ...(Number(bq?.sourceIndex) > 0 ? { sourceIndex: Number(bq.sourceIndex) } : {}),
+            chapterIndex: ci,
+            startSec,
+          });
+        }
+      } else if (turn.speaker === 'A' && HOST_NOTE_KINDS.has(String(turn.kind || '')) && text) {
+        hostNotes.push({
+          kind: String(turn.kind),
+          text,
+          chapterIndex: ci,
+          startSec,
+        });
+      }
+
+      cursor += (weights[ti] / totalWeight) * spokenSpan;
+    }
+  }
+
+  return { quotes, hostNotes };
+}
+
+function sanitizeSourcePublic(s) {
+  return {
+    title: s.title,
+    ...(s.authors ? { authors: s.authors } : {}),
+    ...(s.journal ? { journal: s.journal } : {}),
+    ...(s.volume ? { volume: s.volume } : {}),
+    ...(s.issue ? { issue: s.issue } : {}),
+    ...(s.pages ? { pages: s.pages } : {}),
+    ...(s.citation ? { citation: s.citation } : {}),
+    ...(s.doi ? { doi: s.doi } : {}),
+    ...(s.year ? { year: s.year } : {}),
+    url: s.url,
+    ...(s.readScope ? { readScope: s.readScope } : {}),
+    ...(s.kind ? { kind: s.kind } : {}),
+  };
+}
 
 export function toPublicListItem(meta) {
   return {
@@ -28,6 +138,10 @@ export function toPublicListItem(meta) {
     title: meta.title,
     summary: meta.summary,
     durationSec: meta.durationSec,
+    chapters: (meta.chapters || []).map((ch) => ({
+      title: ch.title,
+      startSec: ch.startSec,
+    })),
     chapterCount: meta.chapters.length,
     glossaryCount: meta.glossary.length,
     sourceCount: meta.sources.length,
@@ -44,6 +158,25 @@ export function toPublicEpisode(meta) {
     if (oneLine) pubCarry.oneLine = oneLine;
     if (roadQuestion) pubCarry.roadQuestion = roadQuestion;
   }
+  const quotes = Array.isArray(meta.quotes)
+    ? meta.quotes.map((q) => ({
+      id: String(q.id || ''),
+      zh: String(q.zh || ''),
+      ...(q.quote ? { quote: String(q.quote) } : {}),
+      ...(q.who ? { who: String(q.who) } : {}),
+      ...(Number(q.sourceIndex) > 0 ? { sourceIndex: Number(q.sourceIndex) } : {}),
+      ...(Number.isInteger(q.chapterIndex) ? { chapterIndex: q.chapterIndex } : {}),
+      startSec: Math.max(0, Number(q.startSec) || 0),
+    })).filter((q) => q.zh)
+    : [];
+  const hostNotes = Array.isArray(meta.hostNotes)
+    ? meta.hostNotes.map((n) => ({
+      kind: String(n.kind || ''),
+      text: String(n.text || ''),
+      ...(Number.isInteger(n.chapterIndex) ? { chapterIndex: n.chapterIndex } : {}),
+      startSec: Math.max(0, Number(n.startSec) || 0),
+    })).filter((n) => HOST_NOTE_KINDS.has(n.kind) && n.text)
+    : [];
   return {
     id: meta.id,
     date: meta.date,
@@ -63,14 +196,9 @@ export function toPublicEpisode(meta) {
       ...(g.en ? { en: g.en } : {}),
       definition: g.definition,
     })),
-    sources: meta.sources.map((s) => ({
-      title: s.title,
-      ...(s.authors ? { authors: s.authors } : {}),
-      ...(s.year ? { year: s.year } : {}),
-      url: s.url,
-      ...(s.readScope ? { readScope: s.readScope } : {}),
-      ...(s.kind ? { kind: s.kind } : {}),
-    })),
+    sources: meta.sources.map(sanitizeSourcePublic),
+    ...(quotes.length ? { quotes } : {}),
+    ...(hostNotes.length ? { hostNotes } : {}),
     ...(Object.keys(pubCarry).length ? { carry: pubCarry } : {}),
     audioUrl: `/api/podcasts/${encodeURIComponent(meta.id)}/audio${meta.revoicedAt ? `?v=${encodeURIComponent(meta.revoicedAt)}` : ''}`,
     createdAt: meta.createdAt || '',
@@ -190,10 +318,14 @@ export function normalizeProgress(input = {}, durationSec = 0) {
   const rawRate = Number(input.playbackRate);
   const playbackRate = ALLOWED_RATES.has(rawRate) ? rawRate : 1;
   const finished = Boolean(input.finished) || (durationSec > 10 && positionSec >= durationSec - 5);
+  const audioVersion = String(input.audioVersion || '').trim();
   return {
     positionSec: finished && durationSec > 0 ? Math.round(durationSec) : positionSec,
     finished,
     playbackRate,
+    ...(audioVersion ? { audioVersion } : {}),
+    ...(input.rescaledNotice ? { rescaledNotice: true } : {}),
+    ...(input.updatedNotice ? { updatedNotice: true } : {}),
     updatedAt: new Date().toISOString(),
   };
 }
@@ -273,15 +405,23 @@ export function createPodcastStore({ dir = config.paths.podcasts, blocklistFile 
         durationSec: meta.durationSec,
         ttsProvider: meta.ttsProvider || '',
         voices: Array.isArray(meta.voices) ? meta.voices : [],
+        chapters: (meta.chapters || []).map((ch) => ({
+          title: ch.title,
+          startSec: ch.startSec,
+        })),
         chapterCount: meta.chapters.length,
         glossaryCount: meta.glossary.length,
         sourceCount: meta.sources.length,
         createdAt: meta.createdAt || '',
+        ...(meta.revoicedAt ? { revoicedAt: meta.revoicedAt } : {}),
         ...(typeof meta.publicPublish === 'boolean' ? { publicPublish: meta.publicPublish } : {}),
         progress: prog ? {
           positionSec: Number(prog.positionSec) || 0,
           finished: Boolean(prog.finished),
           playbackRate: ALLOWED_RATES.has(Number(prog.playbackRate)) ? Number(prog.playbackRate) : 1,
+          ...(prog.audioVersion ? { audioVersion: String(prog.audioVersion) } : {}),
+          ...(prog.rescaledNotice ? { rescaledNotice: true } : {}),
+          ...(prog.updatedNotice ? { updatedNotice: true } : {}),
           updatedAt: prog.updatedAt || '',
         } : { positionSec: 0, finished: false, playbackRate: 1, updatedAt: '' },
       });
@@ -329,9 +469,28 @@ export function createPodcastStore({ dir = config.paths.podcasts, blocklistFile 
     return raw;
   }
 
-  function get(id) {
-    const meta = readEpisodeRaw(id);
+  function attachAnnotations(id, meta) {
     if (!meta) return null;
+    if (Array.isArray(meta.quotes) && Array.isArray(meta.hostNotes)) return meta;
+    const epDir = episodeDir(id);
+    if (!epDir) return meta;
+    const scriptFile = path.join(epDir, path.basename(String(meta.scriptFile || 'script.json')));
+    const briefFile = path.join(epDir, path.basename(String(meta.briefFile || 'brief.json')));
+    const script = fs.existsSync(scriptFile) ? readJsonSafe(scriptFile, null) : null;
+    if (!script) return meta;
+    const brief = fs.existsSync(briefFile) ? readJsonSafe(briefFile, null) : null;
+    const { quotes, hostNotes } = extractEpisodeAnnotations({ meta, script, brief });
+    return {
+      ...meta,
+      ...(quotes.length ? { quotes } : {}),
+      ...(hostNotes.length ? { hostNotes } : {}),
+    };
+  }
+
+  function get(id) {
+    const raw = readEpisodeRaw(id);
+    if (!raw) return null;
+    const meta = attachAnnotations(id, raw);
     const prog = readAllProgress()[meta.id] || null;
     return {
       ...meta,
@@ -340,14 +499,18 @@ export function createPodcastStore({ dir = config.paths.podcasts, blocklistFile 
         positionSec: Number(prog.positionSec) || 0,
         finished: Boolean(prog.finished),
         playbackRate: ALLOWED_RATES.has(Number(prog.playbackRate)) ? Number(prog.playbackRate) : 1,
+        ...(prog.audioVersion ? { audioVersion: String(prog.audioVersion) } : {}),
+        ...(prog.rescaledNotice ? { rescaledNotice: true } : {}),
+        ...(prog.updatedNotice ? { updatedNotice: true } : {}),
         updatedAt: prog.updatedAt || '',
       } : { positionSec: 0, finished: false, playbackRate: 1, updatedAt: '' },
     };
   }
 
   function getPublic(id) {
-    const meta = readPublicEpisodeRaw(id);
-    return meta ? toPublicEpisode(meta) : null;
+    const raw = readPublicEpisodeRaw(id);
+    if (!raw) return null;
+    return toPublicEpisode(attachAnnotations(id, raw));
   }
 
   function audioPath(id) {
@@ -441,6 +604,54 @@ export function createPodcastStore({ dir = config.paths.podcasts, blocklistFile 
     return true;
   }
 
+  // 重配音（同稿换声导致总时长变化）时按比例换算原进度，避免多端旧进度跳错或误标已听完。
+  function rescaleProgress(id, prevDurationSec, nextDurationSec, audioVersion = '') {
+    if (!SAFE_PODCAST_ID.test(String(id || ''))) return null;
+    const all = readAllProgress();
+    const prev = all[id];
+    if (!prev) return null;
+    const prevDur = Number(prevDurationSec) || 0;
+    const nextDur = Number(nextDurationSec) || 0;
+    const prevPos = Number(prev.positionSec) || 0;
+    let nextPos = 0;
+    let rescaledNotice = false;
+    if (prev.finished && nextDur > 0) {
+      nextPos = Math.round(nextDur);
+    } else if (prevPos > 0 && prevDur > 0 && nextDur > 0) {
+      const scaled = (prevPos / prevDur) * nextDur;
+      nextPos = Math.min(Math.max(0, nextDur - 5), Math.round(scaled * 10) / 10);
+      rescaledNotice = true;
+    }
+    const next = normalizeProgress({
+      positionSec: nextPos,
+      finished: Boolean(prev.finished),
+      playbackRate: prev.playbackRate ?? 1,
+      audioVersion: String(audioVersion || '').trim(),
+      rescaledNotice,
+    }, nextDur);
+    all[id] = next;
+    writeJsonAtomic(progressFile, all, 0o600);
+    return next;
+  }
+
+  // 整期重写（稿件内容已更换）时标记为重新听，并推进 updatedAt 覆盖客户端旧缓存。
+  function resetProgressForUpdate(id, audioVersion = '') {
+    if (!SAFE_PODCAST_ID.test(String(id || ''))) return null;
+    const all = readAllProgress();
+    const prev = all[id];
+    if (!prev) return null;
+    const next = normalizeProgress({
+      positionSec: 0,
+      finished: false,
+      playbackRate: prev.playbackRate ?? 1,
+      audioVersion: String(audioVersion || '').trim(),
+      updatedNotice: true,
+    }, 0);
+    all[id] = next;
+    writeJsonAtomic(progressFile, all, 0o600);
+    return next;
+  }
+
   function saveProgress(id, patch) {
     const meta = readEpisodeRaw(id);
     if (!meta) return null;
@@ -450,10 +661,44 @@ export function createPodcastStore({ dir = config.paths.podcasts, blocklistFile 
       positionSec: patch?.positionSec ?? prev.positionSec ?? 0,
       finished: patch?.finished ?? false,
       playbackRate: patch?.playbackRate ?? prev.playbackRate ?? 1,
+      audioVersion: patch?.audioVersion || meta.revoicedAt || meta.createdAt || prev.audioVersion || '',
     }, meta.durationSec);
     all[meta.id] = next;
     writeJsonAtomic(progressFile, all, 0o600);
     return next;
+  }
+
+  // 仅个人版：从 cost.log 读取最近一次未恢复的生成失败记录（忽略 revoice），供列表底栏温和提示。
+  function lastRunFailure() {
+    const logFile = path.join(dir, 'cost.log');
+    let raw = '';
+    try { raw = fs.readFileSync(logFile, 'utf8'); } catch { return null; }
+    const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    if (!lines.length) return null;
+    const publishedIds = new Set(list().map((e) => e.id));
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      const cols = lines[i].split('\t');
+      const date = DATE_RE.test(cols[0]) ? cols[0] : '';
+      const fields = {};
+      for (const col of cols.slice(1)) {
+        const eq = col.indexOf('=');
+        if (eq > 0) fields[col.slice(0, eq)] = col.slice(eq + 1);
+      }
+      const status = String(fields.status || '');
+      if (!status || status === 'revoice') continue;
+      if (status === 'ok' || status === 'warn_safety_net') return null;
+      if (status.startsWith('failed')) {
+        const epId = String(fields.id || '');
+        if (epId && publishedIds.has(epId)) return null;
+        return {
+          date,
+          episodeId: epId,
+          status,
+          title: String(fields.title || '').trim(),
+        };
+      }
+    }
+    return null;
   }
 
   function auditionDir() {
@@ -523,6 +768,9 @@ export function createPodcastStore({ dir = config.paths.podcasts, blocklistFile 
     saveEpisode,
     saveProgress,
     clearProgress,
+    rescaleProgress,
+    resetProgressForUpdate,
+    lastRunFailure,
     latestCarry,
     audition,
     auditionAudioPath,
@@ -535,7 +783,13 @@ export function mountPodcastRoutes(app, { store = createPodcastStore() } = {}) {
 
   app.get('/api/podcasts', (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    res.json({ ok: true, episodes: store.list(), upcoming: store.upcoming(2), audition: store.audition() });
+    res.json({
+      ok: true,
+      episodes: store.list(),
+      upcoming: store.upcoming(2),
+      audition: store.audition(),
+      lastFailure: store.lastRunFailure(),
+    });
   });
 
   app.get('/api/podcasts/audition/:id/audio', (req, res) => {

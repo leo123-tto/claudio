@@ -24,6 +24,7 @@ const visualSource = [
   visualModule('subtitle', 'typewriter, renderStatic'),
   visualModule('window-mode', 'startWindowMode, toggleFullscreen, onModeChange, createIdleHider'),
   visualModule('ui', 'createCovers, createChatStrip, wireImmersive, BUBBLE_LINE, fmtTime, paintProgress, seekFraction, paintHeart, onEnter, paintQuality, qualityLabel, createSayCard'),
+  visualModule('scrubber', 'attachScrubber'),
   visualModule('quality-menu', 'createQualityMenu'),
   // 银幕歌词、队列 / 最近听过只管界面，引擎测试里用空壳
   'const createCinema = () => ({ setSong() {}, setTime() {}, setStyle() {}, getStyle: () => "classic", setSleep() {}, setScene() {}, goodnight() {}, destroy() {} });',

@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { config } from './config.js';
 import {
   currentPc5090Config,
@@ -25,7 +25,7 @@ export const DEFAULT_PC5090_WAIT_MS = Number(process.env.PODCAST_PC5090_WAIT_MS)
 const DEFAULT_PC5090_TURN_RETRY_DELAYS = [5000, 15000, 30000, 45000, 60000];
 export const DEFAULT_DJ_ACTIVE_WINDOW_MS = 10 * 60_000;
 export const DEFAULT_MAX_EPISODE_TTS_USD = 5;
-export const DEFAULT_PC5090_LEAD = '';
+export const DEFAULT_PC5090_LEAD = '[calm, warm Chinese storyteller, unhurried, conversational, not a news anchor]';
 export const DEFAULT_PC5090_TEMPERATURE = 0.78;
 export const DEFAULT_PC5090_TOP_P = 0.85;
 export const DEFAULT_PC5090_QUOTE_TEMPERATURE = 0.74;
@@ -181,6 +181,21 @@ export function findBinary(name, envKey = '') {
     } catch { /* 继续找 */ }
   }
   return '';
+}
+
+export function hasLongSilence(filePath, ffmpegBin, minSec = 1.6) {
+  if (!ffmpegBin || !filePath || !fs.existsSync(filePath)) return false;
+  try {
+    const res = spawnSync(ffmpegBin, [
+      '-hide_banner', '-nostats',
+      '-i', filePath,
+      '-af', `silencedetect=noise=-42dB:d=${minSec}`,
+      '-f', 'null', '-',
+    ], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
+    return /silence_duration:\s*[\d.]+/i.test(String(res?.stderr || ''));
+  } catch {
+    return false;
+  }
 }
 
 export function probeDurationSec(filePath, { ffprobeBin = findBinary('ffprobe', 'FFPROBE_BIN') } = {}) {
@@ -884,6 +899,7 @@ export async function synthesizeEpisodeAudio({
 
   const segmentFiles = [];
   const chapterTimestamps = [];
+  const turnTimings = chapters.map(() => []);
   let cursorSec = 0;
   let ttsUsd = 0;
   let segIndex = 0;
@@ -936,6 +952,8 @@ export async function synthesizeEpisodeAudio({
           segmentFiles.push(gapObj.file);
           cursorSec += gapObj.dur;
         }
+        const turnStartSec = Math.round(cursorSec * 10) / 10;
+        turnTimings[ci][ti] = turnStartSec;
         if (isHybrid && turn.speaker === 'B') {
           const normFile = path.join(runDir, `seg-${String(segIndex).padStart(4, '0')}.mp3`);
           if (ttsUsd >= maxEpisodeTtsUsd) {
@@ -988,24 +1006,51 @@ export async function synthesizeEpisodeAudio({
               cursorSec += subGap.dur;
             }
             const pieceNormFile = path.join(runDir, `seg-${String(segIndex).padStart(4, '0')}.mp3`);
-            const rawMp3 = await synthTurnPc5090(pieceText, voice, {
-              baseUrl: pc5090Cfg.baseUrl,
-              lead: effectivePc5090Lead,
-              temperature: turnTemp,
-              topP: turnTopP,
-              fetchFn,
-              sleepFn,
-              retryDelays: pc5090TurnRetryDelays,
-              waitForLaneFn: waitForLaneMidEpisode,
-              onProgress,
-            });
             const rawFile = path.join(runDir, `seg-${String(segIndex).padStart(4, '0')}.raw.mp3`);
             segIndex += 1;
-            fs.writeFileSync(rawFile, rawMp3);
-            normalizeToMp3(rawFile, pieceNormFile, ffmpegBin, { loudnorm: usePc5090Loudnorm });
-            fs.rmSync(rawFile, { force: true });
+            const maxPieceSec = Math.max(4.5, spokenCharLen(pieceText) * 0.45 + 2.2);
+            let bestDur = Infinity;
+            let bestClean = false;
+            let bestFile = '';
+            for (let attempt = 0; attempt < 3; attempt += 1) {
+              const rawMp3 = await synthTurnPc5090(pieceText, voice, {
+                baseUrl: pc5090Cfg.baseUrl,
+                lead: effectivePc5090Lead,
+                temperature: turnTemp,
+                topP: turnTopP,
+                fetchFn,
+                sleepFn,
+                retryDelays: pc5090TurnRetryDelays,
+                waitForLaneFn: waitForLaneMidEpisode,
+                onProgress,
+              });
+              const candNorm = attempt === 0 ? pieceNormFile : `${pieceNormFile}.try${attempt}.mp3`;
+              fs.writeFileSync(rawFile, rawMp3);
+              normalizeToMp3(rawFile, candNorm, ffmpegBin, { loudnorm: usePc5090Loudnorm });
+              fs.rmSync(rawFile, { force: true });
+              const candDur = probeDurationSec(candNorm, { ffprobeBin });
+              const candClean = candDur <= maxPieceSec && !hasLongSilence(candNorm, ffmpegBin, 1.6);
+              const better = (!bestFile)
+                || (candClean && !bestClean)
+                || (candClean === bestClean && candDur < bestDur);
+              if (better) {
+                if (bestFile && bestFile !== pieceNormFile) fs.rmSync(bestFile, { force: true });
+                bestDur = candDur;
+                bestClean = candClean;
+                bestFile = candNorm;
+              } else if (candNorm !== pieceNormFile) {
+                fs.rmSync(candNorm, { force: true });
+              }
+              if (bestClean) break;
+              if (attempt < 2) {
+                onProgress(`Drama 3 分段检测到异常静音或超长（${candDur.toFixed(1)}s），重试第 ${attempt + 1} 次…`);
+              }
+            }
+            if (bestFile && bestFile !== pieceNormFile) {
+              fs.renameSync(bestFile, pieceNormFile);
+            }
             segmentFiles.push(pieceNormFile);
-            cursorSec += probeDurationSec(pieceNormFile, { ffprobeBin });
+            cursorSec += bestDur;
           }
         }
       }
@@ -1088,12 +1133,27 @@ export async function synthesizeEpisodeAudio({
   }
 
   concatMp3Files(segmentFiles, outputPath, ffmpegBin, runDir);
-  const realDurationSec = Math.max(1, Math.round(probeDurationSec(outputPath, { ffprobeBin }) || cursorSec));
+  const finalRawSec = probeDurationSec(outputPath, { ffprobeBin }) || cursorSec;
+  if (cursorSec > 0 && finalRawSec > 0 && Math.abs(finalRawSec - cursorSec) > 1.5) {
+    const ratio = finalRawSec / cursorSec;
+    for (const ch of chapterTimestamps) {
+      ch.startSec = Math.round(ch.startSec * ratio);
+    }
+    for (let ci = 0; ci < turnTimings.length; ci += 1) {
+      for (let ti = 0; ti < turnTimings[ci].length; ti += 1) {
+        if (Number.isFinite(turnTimings[ci][ti])) {
+          turnTimings[ci][ti] = Math.round(turnTimings[ci][ti] * ratio * 10) / 10;
+        }
+      }
+    }
+  }
+  const realDurationSec = Math.max(1, Math.round(finalRawSec));
 
   return {
     audioPath: outputPath,
     durationSec: realDurationSec,
     chapters: chapterTimestamps,
+    turnTimings,
     ttsProvider: provider,
     voices: voicesUsed,
     ttsUsd,

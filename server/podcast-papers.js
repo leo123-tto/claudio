@@ -163,6 +163,10 @@ function mapOpenAlexWork(w) {
     || (oaUrl && /\.pdf(\?|$)|arxiv\.org\/pdf/i.test(oaUrl) ? oaUrl : '');
   const landingUrl = w?.doi || w?.best_oa_location?.landing_page_url || w?.primary_location?.landing_page_url || w?.id || '';
   const abstract = reconstructOpenAlexAbstract(w.abstract_inverted_index);
+  const journal = String(w?.primary_location?.source?.display_name || '').trim();
+  const volume = String(w?.biblio?.volume || '').trim();
+  const issue = String(w?.biblio?.issue || '').trim();
+  const pages = [w?.biblio?.first_page, w?.biblio?.last_page].filter(Boolean).join('–');
   return {
     source: 'openalex',
     title,
@@ -172,6 +176,10 @@ function mapOpenAlexWork(w) {
     type: String(w.type || ''),
     doi,
     arxivId,
+    ...(journal ? { journal } : {}),
+    ...(volume ? { volume } : {}),
+    ...(issue ? { issue } : {}),
+    ...(pages ? { pages } : {}),
     url: landingUrl,
     pdfUrl,
     isOa: Boolean(w?.open_access?.is_oa || pdfUrl),
@@ -192,7 +200,7 @@ export async function searchOpenAlex(query, {
   const params = new URLSearchParams({
     'per-page': String(perPage),
     sort,
-    select: 'id,doi,title,publication_year,cited_by_count,authorships,type,abstract_inverted_index,open_access,best_oa_location,primary_location',
+    select: 'id,doi,title,publication_year,cited_by_count,authorships,type,abstract_inverted_index,open_access,best_oa_location,primary_location,biblio',
   });
   const filters = [];
   if (titleOnly) filters.push(`title.search:${clean.replace(/[,:]/g, ' ')}`);
@@ -219,7 +227,7 @@ export async function searchSemanticScholar(query, { limit = 10, fetchFn = fetch
   const params = new URLSearchParams({
     query: String(query || '').trim(),
     limit: String(limit),
-    fields: 'title,authors,year,citationCount,abstract,isOpenAccess,openAccessPdf,url,externalIds,publicationTypes',
+    fields: 'title,authors,year,citationCount,abstract,isOpenAccess,openAccessPdf,url,externalIds,publicationTypes,journal,venue',
   });
   const url = `https://api.semanticscholar.org/graph/v1/paper/search?${params.toString()}`;
   try {
@@ -233,6 +241,9 @@ export async function searchSemanticScholar(query, { limit = 10, fetchFn = fetch
       const arxivId = p?.externalIds?.ArXiv || '';
       const doi = String(p?.externalIds?.DOI || '').toLowerCase();
       const pdfUrl = p?.openAccessPdf?.url || (arxivId ? `https://arxiv.org/pdf/${arxivId}.pdf` : '');
+      const journal = String(p?.journal?.name || p?.venue || '').trim();
+      const volume = String(p?.journal?.volume || '').trim();
+      const pages = String(p?.journal?.pages || '').trim().replace(/-/g, '–');
       return {
         source: 'semanticscholar',
         title: String(p.title).trim(),
@@ -242,6 +253,9 @@ export async function searchSemanticScholar(query, { limit = 10, fetchFn = fetch
         type: Array.isArray(p.publicationTypes) ? p.publicationTypes.join(',') : '',
         doi,
         arxivId,
+        ...(journal ? { journal } : {}),
+        ...(volume ? { volume } : {}),
+        ...(pages ? { pages } : {}),
         url: p.url || (doi ? `https://doi.org/${doi}` : (arxivId ? `https://arxiv.org/abs/${arxivId}` : '')),
         pdfUrl,
         isOa: Boolean(p.isOpenAccess || pdfUrl),
@@ -329,6 +343,10 @@ export function mergePaperCandidates(lists) {
           type: prev.type && prev.type !== 'preprint' ? prev.type : (p.type || prev.type),
           doi: prev.doi || p.doi,
           arxivId: prev.arxivId || p.arxivId,
+          journal: prev.journal || p.journal || '',
+          volume: prev.volume || p.volume || '',
+          issue: prev.issue || p.issue || '',
+          pages: prev.pages || p.pages || '',
           url: prev.url || p.url,
           pdfUrl: prev.pdfUrl || p.pdfUrl,
           isOa: Boolean(prev.isOa || p.isOa),
@@ -542,6 +560,12 @@ export async function fetchPinnedSources(pinnedSources, {
         authors: Array.isArray(item?.authors) ? item.authors : String(item?.authors || '').trim(),
         year: Number(item?.year) > 1900 ? Number(item.year) : 0,
         citations: Number(item?.citations) || 0,
+        ...(item?.journal ? { journal: String(item.journal).trim() } : {}),
+        ...(item?.volume ? { volume: String(item.volume).trim() } : {}),
+        ...(item?.issue ? { issue: String(item.issue).trim() } : {}),
+        ...(item?.pages ? { pages: String(item.pages).trim() } : {}),
+        ...(item?.citation ? { citation: String(item.citation).trim() } : {}),
+        ...(item?.doi ? { doi: String(item.doi).trim() } : {}),
         url: displayUrl,
         ...(item?.fulltextUrl ? { fulltextUrl: String(item.fulltextUrl).trim() } : {}),
         abstract: String(item?.abstract || '').trim(),
@@ -764,6 +788,12 @@ export function buildSourceRecords({ papers = [], deepResearchReport = '' } = {}
       title: String(p.title || '').trim(),
       authors: Array.isArray(p.authors) ? formatAuthorsShort(p.authors) : String(p.authors || '').trim(),
       year: Number(p.year) > 1900 ? Number(p.year) : 0,
+      ...(p.journal ? { journal: String(p.journal).trim() } : {}),
+      ...(p.volume ? { volume: String(p.volume).trim() } : {}),
+      ...(p.issue ? { issue: String(p.issue).trim() } : {}),
+      ...(p.pages ? { pages: String(p.pages).trim() } : {}),
+      ...(p.citation ? { citation: String(p.citation).trim() } : {}),
+      ...(p.doi ? { doi: String(p.doi).trim() } : {}),
       citations: Number(p.citations) || 0,
       role: p.role || 'followup',
       url: String(p.url || p.pdfUrl || '').trim(),

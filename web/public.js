@@ -2,7 +2,8 @@
 // 界面和个人版同一份（index.html / styles.css / ui.js）；这里只管公用版的播放、门口、绑定、配额、最近听过。
 import { parseLrc, createLyricView, startLyricClock, LYRIC_LEAD } from './lyrics.js';
 import { createCinema, fetchLyricFull } from './lyric-cinema.js?v=5';
-import { createCovers, createChatStrip, wireImmersive, MASCOT, fmtTime, paintProgress, seekFraction, paintHeart, onEnter, createSayCard } from './ui.js';
+import { createCovers, createChatStrip, wireImmersive, MASCOT, fmtTime, paintProgress, paintHeart, onEnter, createSayCard } from './ui.js';
+import { attachScrubber } from './scrubber.js';
 import { createQualityMenu, isLevel, minLevel, rank, stepDown } from './quality-menu.js';
 
 const $ = (id) => document.getElementById(id);
@@ -719,13 +720,57 @@ window.addEventListener('claudio:plaza-prompt', async () => {
   talk.play().catch(done);
 });
 audio.addEventListener('timeupdate', () => {
-  if (mode !== 'song') return;
+  if (mode !== 'song' || pubScrubber?.isScrubbing()) return;
   paintProgress({ fill: $('barFill'), cur: $('curTime'), dur: $('durTime') }, audio.currentTime, audio.duration);
+  pubScrubber?.syncAria(audio.currentTime, audio.duration, fmtTime(audio.currentTime));
 });
 audio.addEventListener('seeked', () => { lyricView?.setTime(audio.currentTime + LYRIC_LEAD); lyricView?.recenter(); cinema.setTime(audio.currentTime + LYRIC_LEAD); });
-$('bar').addEventListener('click', (event) => {
-  if (mode !== 'song' || !audio.duration || !Number.isFinite(audio.duration)) return;
-  audio.currentTime = seekFraction($('bar'), event) * audio.duration;
+let pubScrubber = null;
+const paintPubBubble = ({ sec, frac, cancelled }) => {
+  const b = $('barBubble');
+  if (!b) return;
+  b.textContent = cancelled ? '松手取消' : fmtTime(sec);
+  b.style.left = `${Math.min(92, Math.max(8, frac * 100)).toFixed(2)}%`;
+  b.classList.toggle('cancelled', Boolean(cancelled));
+  b.classList.remove('hidden');
+  $('barFill').style.width = `${(frac * 100).toFixed(2)}%`;
+};
+const podControlsHomeBar = () => Boolean(globalThis.claudioPodcast?.ownsHomeProgress?.());
+pubScrubber = attachScrubber($('bar'), {
+  getDuration: () => (podControlsHomeBar() ? globalThis.claudioPodcast.getDurationSec() : audio.duration),
+  getCurrentTime: () => (podControlsHomeBar() ? globalThis.claudioPodcast.getCurrentSec() : audio.currentTime),
+  canSeek: () => (podControlsHomeBar()
+    ? globalThis.claudioPodcast.getDurationSec() > 0
+    : (mode === 'song' && Number.isFinite(audio.duration) && audio.duration > 0)),
+  onScrubStart(step) {
+    $('bar').classList.add('scrubbing');
+    paintPubBubble(step);
+  },
+  onScrubMove(step) {
+    paintPubBubble(step);
+  },
+  onScrubEnd() {
+    $('bar').classList.remove('scrubbing');
+    $('barBubble')?.classList.add('hidden');
+    if (podControlsHomeBar()) {
+      globalThis.claudioPodcast.syncHomeBar?.();
+    } else if (mode === 'song' && Number.isFinite(audio.duration) && audio.duration > 0) {
+      paintProgress({ fill: $('barFill'), cur: $('curTime'), dur: $('durTime') }, audio.currentTime, audio.duration);
+    }
+  },
+  onCommit(sec) {
+    if (podControlsHomeBar()) {
+      globalThis.claudioPodcast.seekTo?.(sec);
+      const dur = globalThis.claudioPodcast.getDurationSec();
+      paintProgress({ fill: $('barFill'), cur: $('curTime'), dur: $('durTime') }, sec, dur);
+      pubScrubber.syncAria(sec, dur, fmtTime(sec));
+      return;
+    }
+    if (mode !== 'song' || !audio.duration || !Number.isFinite(audio.duration)) return;
+    audio.currentTime = sec;
+    paintProgress({ fill: $('barFill'), cur: $('curTime'), dur: $('durTime') }, sec, audio.duration);
+    pubScrubber.syncAria(sec, audio.duration, fmtTime(sec));
+  },
 });
 
 // 放不了时按顺序退：① 重取直链再放（多半是过期了）② 走家里的同源代理（最高 CD）③ 代理要 320k（这台浏览器多半放不了 FLAC）
@@ -828,6 +873,10 @@ async function swapCurrent() {
 const srcOf = (song) => song.direct || `/media/${song.id}?q=${proxyLevel()}`;
 
 $('playBtn').addEventListener('click', () => {
+  if (globalThis.claudioPodcast?.isPlaying?.()) {
+    globalThis.claudioPodcast.pauseCurrent();
+    return;
+  }
   wantPlay = true;
   if (!current) return playNext();
   if (audio.paused) {

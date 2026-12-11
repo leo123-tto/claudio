@@ -9,7 +9,13 @@ import path from 'node:path';
 import http from 'node:http';
 import express from 'express';
 
-import { createPodcastStore, mountPodcastRoutes, toPublicEpisode, validateEpisode } from '../server/podcasts.js';
+import {
+  createPodcastStore,
+  extractEpisodeAnnotations,
+  mountPodcastRoutes,
+  toPublicEpisode,
+  validateEpisode,
+} from '../server/podcasts.js';
 import {
   BUILTIN_CONTENT_RULES,
   loadContentBlocklist,
@@ -78,6 +84,7 @@ import {
   checkDjActivity,
   chunkTurnsForGemini,
   computeChaptersSha256,
+  DEFAULT_PC5090_LEAD,
   DEFAULT_PC5090_QUOTE_TEMPERATURE,
   DEFAULT_PC5090_QUOTE_TOP_P,
   DEFAULT_PC5090_TEMPERATURE,
@@ -96,7 +103,17 @@ import {
 } from '../server/podcast-tts.js';
 import { createPublicApp } from '../server/public/app.js';
 import { createMemberStore, parseVaultKey } from '../server/public/members.js';
-import { activeChapterIndex, formatClock, formatDurationLabel } from '../web/podcasts.js';
+import {
+  activeChapterIndex,
+  formatClock,
+  formatCnDate,
+  formatDurationLabel,
+  formatRemainingClock,
+  formatRemainingMinutes,
+  formatSourceCitationParts,
+  mergeProgress,
+} from '../web/podcasts.js';
+import { computeScrubSpeed, computeScrubStep, snapToChapter } from '../web/scrubber.js';
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'claudio-pod-'));
 
@@ -2904,7 +2921,7 @@ test('5090 语音档被其他任务占用时排队等待不失败，且中途 50
   }
 });
 
-test('5090 Drama 3 本地双声部参数（temperature/top_p、默认无重型 lead、标点归一化与长轮切分、降级告警）', async () => {
+test('5090 Drama 3 本地双声部参数（temperature/top_p、默认从容说书 lead、标点归一化与长轮切分、降级告警）', async () => {
   // 1. 纯文本规范与切分
   assert.equal(normalizePc5090Text('先留个钩子，'), '先留个钩子。');
   assert.equal(normalizePc5090Text('论文原文这样写：'), '论文原文这样写。');
@@ -2912,6 +2929,7 @@ test('5090 Drama 3 本地双声部参数（temperature/top_p、默认无重型 l
   assert.equal(normalizePc5090Text('“好消息，”'), '“好消息。”');
   assert.equal(normalizePc5090Text('主讲[warm]轻松地说。'), '主讲轻松地说。');
 
+  assert.equal(resolvePc5090Lead(), DEFAULT_PC5090_LEAD);
   assert.equal(resolvePc5090Lead(''), '');
   assert.equal(resolvePc5090Lead('none'), '');
   assert.equal(resolvePc5090Lead('0'), '');
@@ -3003,19 +3021,18 @@ test('5090 Drama 3 本地双声部参数（temperature/top_p、默认无重型 l
 
     assert.ok(reqBodies.length >= 4, `第 3 轮应被切分，实际共 ${reqBodies.length} 次合成`);
     assert.equal(reqBodies[0].reference_id, 'pod-f3');
-    assert.equal(reqBodies[0].text, '先看个反常现象。');
+    assert.equal(reqBodies[0].text, `${DEFAULT_PC5090_LEAD} 先看个反常现象。`);
     assert.equal(reqBodies[0].temperature, DEFAULT_PC5090_TEMPERATURE);
     assert.equal(reqBodies[0].top_p, DEFAULT_PC5090_TOP_P);
-    assert.ok(!reqBodies[0].text.startsWith('['));
 
     assert.equal(reqBodies[1].reference_id, 'pod-m6');
-    assert.equal(reqBodies[1].text, '原文如是记载。');
+    assert.equal(reqBodies[1].text, `${DEFAULT_PC5090_LEAD} 原文如是记载。`);
     assert.equal(reqBodies[1].temperature, DEFAULT_PC5090_QUOTE_TEMPERATURE);
     assert.equal(reqBodies[1].top_p, DEFAULT_PC5090_QUOTE_TOP_P);
 
     assert.ok(logs.some((m) => m.includes('降级状态') && m.includes('s2pro')));
 
-    // 3. 环境变量覆盖 lead 与采样参数生效，设为 "" 或 none 时置空
+    // 3. 环境变量覆盖 lead 与采样参数生效，设为 none 时置空
     process.env.PODCAST_PC5090_LEAD = '[gentle]';
     process.env.PODCAST_PC5090_TEMPERATURE = '0.82';
     process.env.PODCAST_PC5090_TOP_P = '0.88';
@@ -3042,11 +3059,303 @@ test('5090 Drama 3 本地双声部参数（temperature/top_p、默认无重型 l
     assert.equal(overrideBodies[0].text, '[gentle] 测试覆盖。');
     assert.equal(overrideBodies[0].temperature, 0.82);
     assert.equal(overrideBodies[0].top_p, 0.88);
+
+    process.env.PODCAST_PC5090_LEAD = 'none';
+    const noLeadBodies = [];
+    await synthesizeEpisodeAudio({
+      chapters: [{ title: '章一', turns: [{ speaker: 'A', text: '关闭提示。' }] }],
+      outputPath: path.join(dir, 'nolead.mp3'),
+      workDir: path.join(dir, 'work-nolead'),
+      dataDir: dir,
+      formatVersion: 3,
+      quoteVoice: 'narrator',
+      pc5090Cfg: { baseUrl: 'http://tts.test' },
+      voiceConfig: { voiceA: 'pod-f3', exclude: ['owner_voice'] },
+      djCheckFn: async () => ({ active: false }),
+      occupancyCheckFn: async () => ({ busy: false, reason: '' }),
+      waitForPc5090Fn: async () => ({ ready: true }),
+      sleepFn: async () => {},
+      fetchFn: async (url, init = {}) => {
+        if (String(url).endsWith('/v1/references/list')) return { ok: true, json: async () => ({ reference_ids: ['pod-f3'] }) };
+        noLeadBodies.push(JSON.parse(init.body));
+        return { ok: true, arrayBuffer: async () => sampleMp3Buf };
+      },
+    });
+    assert.equal(noLeadBodies[0].text, '关闭提示。');
   } finally {
     for (const [k, v] of Object.entries(savedEnv)) {
       if (v === undefined) delete process.env[k];
       else process.env[k] = v;
     }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('C1 拦截未核对出处声明（L5 禁词 + L10 移除通行的说法/没有核对 + 提示词封堵，不误伤合法 scope）', () => {
+  const brief = {
+    form: 'question',
+    sources: [{ index: 1, title: 'Deep learning', url: 'https://example.org/dl', readScope: 'abstract_only' }],
+    facts: [{ id: 'f1', fact: '发表于 2015 年', quote: 'accepted 1 May 2015', sourceIndex: 1 }],
+    quotes: [
+      { id: 'q1', quote: 'Original one.', zh: '原文一。', sourceIndex: 1 },
+      { id: 'q2', quote: 'Original two.', zh: '原文二。', sourceIndex: 1 },
+    ],
+  };
+  const fillerA = '这件事不复杂。一步步往下算。结果很清楚。每次调一点。慢慢就准了。误差会变小。方向也很稳。旋钮跟着转。再看下一批。重复很多次。';
+  const makeScript = (turnText, kind = 'inference') => ({
+    formatVersion: 3,
+    title: '测试标题',
+    summary: '测试提要。',
+    chapters: [
+      {
+        title: '第一章',
+        turns: [
+          { speaker: 'A', text: '开头有个反常现象，为什么会这样？', kind: 'hook', pause: 'beat' },
+          { speaker: 'A', text: '今天只追这一个问题：它怎么知道该改哪儿？', kind: 'question', pause: 'beat' },
+          { speaker: 'B', text: '原文一。', quoteId: 'q1' },
+          ...Array.from({ length: 18 }, () => ({ speaker: 'A', text: fillerA })),
+        ],
+      },
+      {
+        title: '第二章',
+        turns: [
+          { speaker: 'A', text: '顺带交个底，这几篇我都没读到原文，今天不讲它们的内容。', kind: 'scope', pause: 'beat' },
+          { speaker: 'B', text: '原文二。', quoteId: 'q2' },
+          ...Array.from({ length: 18 }, () => ({ speaker: 'A', text: fillerA })),
+        ],
+      },
+      {
+        title: '第三章',
+        turns: [
+          { speaker: 'A', text: '还有一条边界得说清。', kind: 'limits', pause: 'beat' },
+          { speaker: 'A', text: turnText, kind, factIds: ['f1'] },
+          ...Array.from({ length: 18 }, () => ({ speaker: 'A', text: fillerA })),
+        ],
+      },
+      {
+        title: '第四章',
+        turns: [
+          { speaker: 'A', text: '带走一句话：出错后往回算账再微调。', kind: 'takeaway', pause: 'beat' },
+          { speaker: 'A', text: '留个问题：你的经验有多少是靠试错拧出来的？', kind: 'road' },
+        ],
+      },
+    ],
+    glossary: [
+      { term: '权重', en: 'Weights', definition: '可调参数。' },
+      { term: '梯度', en: 'Gradient', definition: '误差变化方向。' },
+      { term: '反向传播', en: 'Backpropagation', definition: '从后往前算梯度。' },
+    ],
+    carry: {
+      oneLine: '出错后往回算账再微调。',
+      recapQuestion: '机器怎么知道改哪儿？',
+      recapAnswer: '用反向传播算梯度。',
+      roadQuestion: '你的经验有多少是靠试错拧出来的？',
+    },
+  });
+
+  // 1. 第 1 期真实原句必须被 L5 与 L10 同时拦下
+  const badEp1 = lintScript(
+    makeScript('第三，它写在二〇一五年。今天的大模型也走神经网络这条路，这是通行的说法。这一句我没有核对出处，先标在这儿。', 'inference'),
+    brief,
+    { quoteMode: 'voice', hasPrevCarry: false },
+  );
+  assert.equal(badEp1.ok, false);
+  assert.ok(badEp1.errors.some((e) => e.includes('L5 未核对出处')));
+  assert.ok(badEp1.errors.some((e) => e.includes('L10 inference')));
+
+  // 2. 其他变体（「未核实」「没查证」）一律拦下
+  for (const phrase of ['这句话我未经核实，姑且一说。', '这条消息没查证，先放这儿。', '下面这句没核对过。']) {
+    const r = lintScript(makeScript(phrase, 'limits'), brief, { quoteMode: 'voice', hasPrevCarry: false });
+    assert.ok(r.errors.some((e) => e.includes('L5 未核对出处')), `应拦截：${phrase}`);
+  }
+
+  // 3. 删掉未核对句子并保留合法 scope（「没读到原文」）后 0 错误通过
+  const clean = lintScript(
+    makeScript('第三，它写在二〇一五年。这篇讲的，只是二〇一五年以前的路。', 'limits'),
+    brief,
+    { quoteMode: 'voice', hasPrevCarry: false },
+  );
+  assert.equal(clean.ok, true, `干净稿件不应报错：${clean.errors.join('；')}`);
+
+  // 4. 写稿与事实复核提示词明确禁止未核实声明
+  const writePrompt = buildStoryScriptPrompt({ brief, domain: 'AI' });
+  assert.match(writePrompt, /没核对出处/);
+  const checkPrompt = buildFactCheckPrompt({ brief, script: makeScript('干净句。', 'limits') });
+  assert.match(checkPrompt, /没核对出处/);
+});
+
+test('B1 进度条精细调速、取消区与章节吸附（web/scrubber.js）', () => {
+  assert.deepEqual(computeScrubSpeed(10), { speed: 1, precision: 'normal', cancelled: false });
+  assert.deepEqual(computeScrubSpeed(60), { speed: 0.5, precision: 'half', cancelled: false });
+  assert.deepEqual(computeScrubSpeed(130), { speed: 0.25, precision: 'quarter', cancelled: false });
+  assert.deepEqual(computeScrubSpeed(250), { speed: 0, precision: 'cancel', cancelled: true });
+
+  const chapters = [
+    { title: '一', startSec: 0 },
+    { title: '二', startSec: 68 },
+    { title: '三', startSec: 187 },
+  ];
+  assert.equal(snapToChapter(69.2, chapters).sec, 68);
+  assert.equal(snapToChapter(69.2, chapters).snapped, true);
+  assert.equal(snapToChapter(72, chapters).snapped, false);
+  assert.equal(snapToChapter(69.2, chapters, { allowSnap: false }).snapped, false);
+
+  // 普通横向拖动：按位置线性映射并吸附到章节
+  const s1 = computeScrubStep({
+    rawSec: 0, clientX: 60, lastX: 50, startY: 500, clientY: 502,
+    trackLeft: 0, trackWidth: 200, duration: 600, chapters,
+  });
+  assert.equal(s1.precision, 'normal');
+  assert.equal(s1.cancelled, false);
+  assert.equal(s1.sec, 180);
+
+  // 上滑进入半速精细调：增量按 0.5× 慢走
+  const s2 = computeScrubStep({
+    rawSec: 180, clientX: 80, lastX: 60, startY: 500, clientY: 440,
+    trackLeft: 0, trackWidth: 200, duration: 600, fineActive: true, chapters,
+  });
+  assert.equal(s2.precision, 'half');
+  assert.equal(s2.rawSec, 210); // (20/200)*600*0.5 = +30s
+
+  // 偏出取消区：标 cancelled=true，不推进 rawSec
+  const s3 = computeScrubStep({
+    rawSec: 210, clientX: 120, lastX: 80, startY: 500, clientY: 220,
+    trackLeft: 0, trackWidth: 200, duration: 600, fineActive: true, chapters,
+  });
+  assert.equal(s3.cancelled, true);
+  assert.equal(s3.rawSec, 210);
+});
+
+test('B6/B7/B9 期刊出处与原文时间戳提取、重配进度按比例换算、慢速档与失败提示（公用版隔离）', async () => {
+  const dir = tmp();
+  try {
+    const store = createPodcastStore({ dir });
+    const fakeMp3 = Buffer.from('ID3\x03\x00\x00\x00\x00\x00\x00' + 'Q'.repeat(1024));
+    const ep = makeSampleEpisode({
+      id: '2026-12-09-ai-01',
+      durationSec: 767,
+      formatVersion: 3,
+      revoicedAt: '2026-12-10T12:00:00.000Z',
+      glossary: Array.from({ length: 4 }, (_, i) => ({ term: `词${i + 1}`, en: `Term ${i + 1}`, definition: '释义' })),
+      sources: [{
+        title: 'Deep learning',
+        authors: 'Yann LeCun, Yoshua Bengio, Geoffrey Hinton',
+        journal: 'Nature',
+        volume: '521',
+        pages: '436–444',
+        year: 2015,
+        url: 'https://www.nature.com/articles/nature14539',
+        readScope: 'fulltext',
+        kind: 'paper',
+      }],
+      chapters: [
+        { title: '第一章', startSec: 0 },
+        { title: '第二章', startSec: 120 },
+      ],
+    });
+    const script = {
+      id: ep.id,
+      chapters: [
+        {
+          title: '第一章',
+          startSec: 0,
+          turns: [
+            { speaker: 'A', text: '开场引言。', startSec: 0 },
+            { speaker: 'B', text: '九十年代末被放弃。', quoteId: 'q1', startSec: 26.4 },
+            { speaker: 'A', text: '我打个比方，这不是论文的话。', kind: 'metaphor', startSec: 50.2 },
+          ],
+        },
+        {
+          title: '第二章',
+          startSec: 120,
+          turns: [
+            { speaker: 'A', text: '下面是我的推论。', kind: 'inference', startSec: 145 },
+          ],
+        },
+      ],
+    };
+    const brief = {
+      quotes: [{ id: 'q1', quote: 'In the late 1990s, neural nets were forsaken.', zh: '九十年代末被放弃。', who: 'LeCun 2015', sourceIndex: 1 }],
+    };
+
+    // 1. 提取原文中英对照与主讲自己的话（精确使用 turn.startSec），且公用版不泄露私有字段
+    store.saveEpisode(ep, fakeMp3, { script, brief, strictKnowledge: true });
+    const loaded = store.get(ep.id);
+    assert.equal(loaded.quotes.length, 1);
+    assert.equal(loaded.quotes[0].startSec, 26.4);
+    assert.match(loaded.quotes[0].quote, /late 1990s/);
+    assert.equal(loaded.hostNotes.length, 2);
+    const pub = store.getPublic(ep.id);
+    assert.equal(pub.sources[0].journal, 'Nature');
+    assert.equal(pub.sources[0].volume, '521');
+    assert.equal(pub.sources[0].pages, '436–444');
+    assert.equal(pub.quotes[0].startSec, 26.4);
+    assert.equal('scriptFile' in pub, false);
+    assert.equal('cost' in pub, false);
+
+    // 2. 慢速 0.85× 合法；重配音（767s → 622s）按比例换算进度并记录新 audioVersion
+    const savedProg = store.saveProgress(ep.id, { positionSec: 383.5, playbackRate: 0.85 });
+    assert.equal(savedProg.playbackRate, 0.85);
+    const rescaled = store.rescaleProgress(ep.id, 767, 622, '2026-12-11T12:19:11.000Z');
+    assert.equal(rescaled.rescaledNotice, true);
+    assert.equal(rescaled.audioVersion, '2026-12-11T12:19:11.000Z');
+    assert.ok(Math.abs(rescaled.positionSec - 311) <= 1, `换算后应约 311s，实际 ${rescaled.positionSec}`);
+
+    // 3. 客户端 mergeProgress：服务端有新版本换算进度时不被旧版本 localStorage 覆盖；公用版/离线态自动本地换算
+    const mergedPersonal = mergeProgress(
+      rescaled,
+      { positionSec: 500, finished: false, playbackRate: 1, audioVersion: '2026-12-10T12:00:00.000Z', updatedAt: '2099-01-01T00:00:00.000Z' },
+      { durationSec: 622, revoicedAt: '2026-12-11T12:19:11.000Z' },
+    );
+    assert.equal(mergedPersonal.positionSec, rescaled.positionSec);
+    const mergedPublic = mergeProgress(
+      null,
+      { positionSec: 383.5, durationSec: 767, finished: false, playbackRate: 0.85, audioVersion: '2026-12-10T12:00:00.000Z', updatedAt: '2026-12-11T08:00:00.000Z' },
+      { durationSec: 622, revoicedAt: '2026-12-11T12:19:11.000Z' },
+    );
+    assert.equal(mergedPublic.rescaledNotice, true);
+    assert.ok(Math.abs(mergedPublic.positionSec - 311) <= 1);
+
+    // 4. B9 lastRunFailure：跳过 revoice 读出未恢复的失败；公用版 listPublic 不暴露
+    fs.writeFileSync(path.join(dir, 'cost.log'), [
+      '2026-12-10\tid=2026-12-10-mgmt-01\tkind=digest\tstatus=failed_digest_empty\ttts=-\tdur=0s\tresearch=$0\tscript=$0.3\ttts_usd=$0\ttotal=$0.3\tmonth_total=$2/$90\ttitle=越好的团队，报上来的错越多',
+      '2026-12-11\tid=2026-12-09-ai-01\tkind=knowledge\tstatus=revoice\ttts=pc5090\tdur=622s\tresearch=$0\tscript=$0\ttts_usd=$0\ttotal=$0\tmonth_total=$2/$90\ttitle=答错了',
+    ].join('\n') + '\n');
+    const failInfo = store.lastRunFailure();
+    assert.equal(failInfo?.episodeId, '2026-12-10-mgmt-01');
+    assert.equal(failInfo?.title, '越好的团队，报上来的错越多');
+
+    // 5. 中文日期、剩余时长与出处引用格式化
+    assert.equal(formatCnDate('2026-12-09', 2026), '12 月 9 日');
+    assert.equal(formatCnDate('2025-12-09', 2026), '2025 年 12 月 9 日');
+    assert.equal(formatRemainingClock(471), '剩 7 分 51 秒');
+    assert.equal(formatRemainingMinutes(471), '8 分钟');
+    assert.deepEqual(formatSourceCitationParts(ep.sources[0]), {
+      authors: 'Yann LeCun, Yoshua Bengio, Geoffrey Hinton',
+      journal: 'Nature',
+      volPages: '521, 436–444',
+      citation: '',
+      year: '2015',
+    });
+
+    // 6. 无 turn.startSec 时也能按章节与停顿估算原句时间戳
+    const est = extractEpisodeAnnotations({
+      meta: ep,
+      script: {
+        chapters: [{
+          title: '第一章',
+          turns: [
+            { speaker: 'A', text: '一'.repeat(60) },
+            { speaker: 'B', text: '九十年代末被放弃。', quoteId: 'q1' },
+            { speaker: 'A', text: '二'.repeat(60) },
+          ],
+        }],
+      },
+      brief,
+    });
+    assert.equal(est.quotes.length, 1);
+    assert.ok(est.quotes[0].startSec > 20 && est.quotes[0].startSec < 100);
+  } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

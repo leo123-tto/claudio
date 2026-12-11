@@ -199,11 +199,31 @@ function mapSourceRecordsToPublic(sourceRecords) {
     .map((r) => ({
       title: r.title,
       ...(r.authors ? { authors: r.authors } : {}),
+      ...(r.journal ? { journal: r.journal } : {}),
+      ...(r.volume ? { volume: r.volume } : {}),
+      ...(r.issue ? { issue: r.issue } : {}),
+      ...(r.pages ? { pages: r.pages } : {}),
+      ...(r.citation ? { citation: r.citation } : {}),
+      ...(r.doi ? { doi: r.doi } : {}),
       ...(r.year > 1900 ? { year: r.year } : {}),
       url: r.url,
       readScope: r.readScope,
       ...(r.kind ? { kind: r.kind } : {}),
     }));
+}
+
+function attachTurnTimings(chapters, turnTimings) {
+  return (chapters || []).map((ch, ci) => {
+    const chTimings = Array.isArray(turnTimings?.[ci]) ? turnTimings[ci] : [];
+    const turns = Array.isArray(ch.turns)
+      ? ch.turns.map((t, ti) => (
+        Number.isFinite(Number(chTimings[ti]))
+          ? { ...t, startSec: Number(chTimings[ti]) }
+          : t
+      ))
+      : ch.turns;
+    return { ...ch, turns };
+  });
 }
 
 async function main() {
@@ -319,7 +339,13 @@ async function main() {
       recordTtsFallbackAlert(existing.id, ttsRes);
       log(`重配完成：路线=${ttsRes.ttsProvider}，音色=${ttsRes.voices.join('+')}，总时长=${ttsRes.durationSec} 秒，花费 $${ttsUsd.toFixed(4)}`);
 
-      const { audioUrl: _omitAudioUrl, progress: _omitProgress, ...prevMeta } = existing;
+      const {
+        audioUrl: _omitAudioUrl,
+        progress: _omitProgress,
+        quotes: _omitQuotes,
+        hostNotes: _omitHostNotes,
+        ...prevMeta
+      } = existing;
       const updatedEpisode = {
         ...prevMeta,
         ...(scriptFormatVersion >= 3 ? { formatVersion: scriptFormatVersion, quoteVoice: effectiveRevoiceQuote, scriptSha256: expectedSha } : {}),
@@ -331,7 +357,7 @@ async function main() {
       };
       const updatedScript = {
         ...savedScript,
-        chapters: savedScript.chapters.map((ch, idx) => ({
+        chapters: attachTurnTimings(savedScript.chapters, ttsRes.turnTimings).map((ch, idx) => ({
           ...ch,
           title: ttsRes.chapters[idx]?.title || ch.title,
           startSec: ttsRes.chapters[idx]?.startSec ?? ch.startSec ?? 0,
@@ -357,7 +383,7 @@ async function main() {
         brief: savedBrief,
         strictKnowledge: existing.kind !== 'manual',
       });
-      store.clearProgress(saved.id);
+      store.rescaleProgress(saved.id, existing.durationSec, saved.durationSec, saved.revoicedAt);
       const costLine = budget.appendCostLog({
         episodeId: saved.id,
         kind: existing.kind || 'knowledge',
@@ -465,7 +491,7 @@ async function main() {
       const contentScan = applyPrePublishContentCheck({ episode: episodePayload, script: fullScriptPayload, podcastsDir });
       if (existingPrev) archiveExistingEpisodeDir(podcastsDir, episodeId, 'pre-rewrite');
       const saved = store.saveEpisode(episodePayload, finalAudioTmp, { script: fullScriptPayload, strictKnowledge: false });
-      store.clearProgress(saved.id);
+      if (existingPrev) store.resetProgressForUpdate(saved.id, saved.revoicedAt);
       const costLine = budget.appendCostLog({
         episodeId: saved.id,
         kind: 'manual',
@@ -803,7 +829,7 @@ async function main() {
       form: effectiveForm,
       title: script.title,
       domain,
-      chapters: script.chapters.map((ch, idx) => ({
+      chapters: attachTurnTimings(script.chapters, ttsRes.turnTimings).map((ch, idx) => ({
         title: ttsRes.chapters[idx]?.title || ch.title,
         startSec: ttsRes.chapters[idx]?.startSec ?? ch.approxStartSec ?? 0,
         summary: ch.summary || '',
@@ -831,7 +857,7 @@ async function main() {
       brief,
       strictKnowledge: true,
     });
-    store.clearProgress(saved.id);
+    if (existingPrev) store.resetProgressForUpdate(saved.id, saved.revoicedAt);
     fs.rmSync(draftFile, { force: true });
     queue.markStatus(topic.id, 'done', { episodeId: saved.id });
     const costLine = budget.appendCostLog({

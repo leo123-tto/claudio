@@ -258,6 +258,12 @@ export function createTopicQueue({ dir = config.paths.podcasts } = {}) {
         kind: s?.kind === 'background' ? 'background' : 'paper',
         ...(s?.title ? { title: String(s.title).trim() } : {}),
         ...(s?.authors ? { authors: s.authors } : {}),
+        ...(s?.journal ? { journal: String(s.journal).trim() } : {}),
+        ...(s?.volume ? { volume: String(s.volume).trim() } : {}),
+        ...(s?.issue ? { issue: String(s.issue).trim() } : {}),
+        ...(s?.pages ? { pages: String(s.pages).trim() } : {}),
+        ...(s?.citation ? { citation: String(s.citation).trim() } : {}),
+        ...(s?.doi ? { doi: String(s.doi).trim() } : {}),
         ...(Number(s?.year) > 1900 ? { year: Number(s.year) } : {}),
       })).filter((s) => s.url || s.fulltextUrl);
     }

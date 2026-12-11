@@ -764,7 +764,7 @@ export function buildFactCheckPrompt({
     '7. listener_invention：对听众说的话里，出现了下面【听众画像】没有写明的个人情况，或者把他没做的事说成在做、已做。',
     '8. hook_unanswered：某一段结尾提出的问题，在后文没有被回答。',
     '',
-    '注意：标了 [kind=inference]、[kind=metaphor]、[kind=guess]、[kind=road] 的轮次，复核时不按「无出处事实」报错，只查它有没有明说是推论或比方。',
+    '注意：标了 [kind=inference]、[kind=metaphor]、[kind=guess]、[kind=road] 的轮次，如果是对底稿事实的合理推演或比方，复核时不按「无出处事实」报错；但如果借 inference 塞进底稿外未核实的外部事实、所谓「通行的说法」，或自称「没核对出处 / 未核实 / 没查证」，仍必须标为 severity="error"（unsupported_fact）。',
     ...(listenerText ? ['', '【听众画像】', listenerText] : []),
     '',
     '【严格输出以下 JSON（不要额外文字）】',
@@ -1165,12 +1165,24 @@ export function normalizeScriptPayload(raw, {
     seenUrl.add(url);
     const authors = String(src?.authors || '').trim();
     const year = Number(src?.year) || 0;
+    const journal = String(src?.journal || '').trim();
+    const volume = String(src?.volume || '').trim();
+    const issue = String(src?.issue || '').trim();
+    const pages = String(src?.pages || '').trim();
+    const citation = String(src?.citation || '').trim();
+    const doi = String(src?.doi || '').trim();
     const readScope = ['fulltext', 'abstract_only', 'metadata_only'].includes(src?.readScope) ? src.readScope : '';
     const srcKind = src?.kind === 'background' ? 'background' : (src?.kind === 'paper' ? 'paper' : '');
     sources.push({
       title: srcTitle,
       ...(authors ? { authors } : {}),
       ...(year > 1900 ? { year } : {}),
+      ...(journal ? { journal } : {}),
+      ...(volume ? { volume } : {}),
+      ...(issue ? { issue } : {}),
+      ...(pages ? { pages } : {}),
+      ...(citation ? { citation } : {}),
+      ...(doi ? { doi } : {}),
       url,
       ...(readScope ? { readScope } : {}),
       ...(isV3 && srcKind ? { kind: srcKind } : {}),
@@ -1275,7 +1287,7 @@ export function buildStoryScriptPrompt({
     '1. 每个带数字、年份、人名、机构名，或者说了「论文说」「报告写」的 A 轮，必须在 factIds 里列出它依据的底稿事实编号。程序会查。',
     '2. 程度不超过底稿。底稿说「强烈表明」，你不能说「证明」；底稿的 limits 里作者有保留，你要把保留说出来。',
     '3. 不给任何真实的人写底稿里没有的心情、动作、对白、动机、场景。不写「他当时很沮丧」「她皱了皱眉」「会议室里一片沉默」。',
-    '4. 你的推论和你自己的解释：只能用底稿 inferences 里的，或者是对某条事实的直接推演。这一轮 kind 标 "inference"，并且话里必须明说（「下面这句是我的推论，不是论文的结论」或「这是我替你想的，论文里没写」）。',
+    '4. 你的推论和你自己的解释：只能用底稿 inferences 里的，或者是对某条事实的直接推演。这一轮 kind 标 "inference"，并且话里必须明说（「下面这句是我的推论，不是论文的结论」或「这是我替你想的，论文里没写」）。凡是底稿之外、没核实过出处的外部事实或所谓「通行的说法」，一律不许写进稿里——禁止用「没核对出处 / 未核实 / 没查证」给自己留免责声明，没核实就直接删掉。',
     '5. 底稿 sources 里有读取范围不是全文的来源、而你提到了它：用一轮（kind "scope"，不超过 90 字，不放在第一章）交代一句实话，例如「这一篇我只读到了摘要」「这几篇只知道有，没读到原文」。不要念标题、作者全名和年份清单。',
     '6. 关于听众：只在 kind 为 "profile" 的轮次里说他的事，全期最多 2 处，只能在第一章或最后一章。只用【听众】里写明的。他没做的事不说成在做；不出现「你最近」「你正在」「你已经开始」；假设的情境用「假如」「要是哪天」。不提任何客户、案件、家人、城市、机构名称。',
     '7. 不念网址、DOI、英文长标题、Markdown 符号、编号列表。外国人名用通行的中文译名；没有通行译名的，说「一位某国的研究者」。',

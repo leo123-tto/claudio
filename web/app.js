@@ -10,7 +10,8 @@ import { envelopeValue, equalPower, crossfadeDuration, mediaDeadline, waitForPla
 import { parseLrc, createLyricView, startLyricClock, LYRIC_LEAD } from './lyrics.js';
 import { createCinema, fetchLyricFull } from './lyric-cinema.js?v=5';
 import { typewriter, renderStatic } from './subtitle.js';
-import { createCovers, createChatStrip, wireImmersive, BUBBLE_LINE, fmtTime, paintProgress, seekFraction, paintHeart, onEnter, createSayCard } from './ui.js';
+import { createCovers, createChatStrip, wireImmersive, BUBBLE_LINE, fmtTime, paintProgress, paintHeart, onEnter, createSayCard } from './ui.js';
+import { attachScrubber } from './scrubber.js';
 import { createQualityMenu } from './quality-menu.js';
 import { initSide } from './side.js';
 import { createListenLog } from './listen-meter.js';
@@ -23,7 +24,7 @@ const el = {};
 [
   'nowTitle', 'nowMeta', 'nowState', 'nowQuality',
   'prevBtn', 'playBtn', 'nextBtn', 'stopBtn', 'dislikeBtn', 'favBtn', 'vol',
-  'curTime', 'durTime', 'bar', 'barFill', 'queueCount',
+  'curTime', 'durTime', 'bar', 'barFill', 'barBubble', 'queueCount',
   'liveTag', 'lanePill', 'laneText', 'laneNote', 'chatMode', 'chatModeTag', 'chatModeExit', 'driveListen', 'connMsg', 'stream', 'nowPlaying', 'moodInput', 'voiceBtn', 'sleepBtn', 'sleepBadge', 'sendBtn', 'connState',
   'meter', 'bdA', 'bdB', 'chat', 'chatLog', 'chatToggle', 'memoryPanel', 'memoryText',
   'fullscreenBtn', 'airplayBtn',
@@ -1530,8 +1531,9 @@ function onTimeUpdate() {
   reportProgress(musicA); reportProgress(musicB);
   const item = slots.get(active)?.item;
   const { duration, currentTime } = active;
-  if (item?.type === 'song' && !overlaying) {
+  if (item?.type === 'song' && !overlaying && !songScrubber?.isScrubbing()) {
     paintProgress(progressEls, currentTime, duration);
+    songScrubber?.syncAria(currentTime, duration, fmtTime(currentTime));
   }
   // 睡眠定时也在播放进度里查一次：iPhone 锁屏时计时器会被推迟，进度事件还在走。
   if (checkSleep()) return;
@@ -2668,6 +2670,10 @@ function showControlReply(text) {
 }
 
 el.playBtn.addEventListener('click', () => {
+  if (globalThis.claudioPodcast?.isPlaying?.()) {
+    globalThis.claudioPodcast.pauseCurrent();
+    return;
+  }
   if (!started || !queue.length || isPlaybackPaused()) resumePlayback();
   else pausePlayback();
 });
@@ -3040,11 +3046,52 @@ async function toggleVoice() {
 }
 if (el.voiceBtn) el.voiceBtn.addEventListener('click', () => { toggleVoice().catch(() => setState('需要允许麦克风')); });
 onEnter(el.moodInput, () => el.sendBtn.click());
-el.bar.addEventListener('click', (e) => {
-  if (overlaying || exclusiveSink?.uid) return; // 口播叠加期 active 是旧歌；音箱播放不跟网页进度条跳
-  if (!isFinite(active.duration)) return;
-  active.currentTime = seekFraction(el.bar, e) * active.duration;
-  refreshLyrics();
+let songScrubber = null;
+const paintSongBubble = ({ sec, frac, cancelled }) => {
+  if (!el.barBubble) return;
+  el.barBubble.textContent = cancelled ? '松手取消' : fmtTime(sec);
+  el.barBubble.style.left = `${Math.min(92, Math.max(8, frac * 100)).toFixed(2)}%`;
+  el.barBubble.classList.toggle('cancelled', Boolean(cancelled));
+  el.barBubble.classList.remove('hidden');
+  el.barFill.style.width = `${(frac * 100).toFixed(2)}%`;
+};
+const podControlsHomeBar = () => Boolean(globalThis.claudioPodcast?.ownsHomeProgress?.());
+songScrubber = attachScrubber(el.bar, {
+  getDuration: () => (podControlsHomeBar() ? globalThis.claudioPodcast.getDurationSec() : active.duration),
+  getCurrentTime: () => (podControlsHomeBar() ? globalThis.claudioPodcast.getCurrentSec() : active.currentTime),
+  canSeek: () => (podControlsHomeBar()
+    ? globalThis.claudioPodcast.getDurationSec() > 0
+    : (!overlaying && !exclusiveSink?.uid && Number.isFinite(active.duration) && active.duration > 0)),
+  onScrubStart(step) {
+    el.bar.classList.add('scrubbing');
+    paintSongBubble(step);
+  },
+  onScrubMove(step) {
+    paintSongBubble(step);
+  },
+  onScrubEnd() {
+    el.bar.classList.remove('scrubbing');
+    el.barBubble?.classList.add('hidden');
+    if (podControlsHomeBar()) {
+      globalThis.claudioPodcast.syncHomeBar?.();
+    } else if (Number.isFinite(active.duration) && active.duration > 0) {
+      paintProgress(progressEls, active.currentTime, active.duration);
+    }
+  },
+  onCommit(sec) {
+    if (podControlsHomeBar()) {
+      globalThis.claudioPodcast.seekTo?.(sec);
+      const dur = globalThis.claudioPodcast.getDurationSec();
+      paintProgress(progressEls, sec, dur);
+      songScrubber.syncAria(sec, dur, fmtTime(sec));
+      return;
+    }
+    if (overlaying || exclusiveSink?.uid || !Number.isFinite(active.duration)) return;
+    active.currentTime = sec;
+    paintProgress(progressEls, sec, active.duration);
+    songScrubber.syncAria(sec, active.duration, fmtTime(sec));
+    refreshLyrics();
+  },
 });
 const songKey = (m) => `${m.title}|${m.artist}`;
 

@@ -10,7 +10,7 @@ const NUM_RE = /\d+|[一二三四五六七八九〇零两]{2,}年|(?:[二三四�
 const CLAIM_RE = /(?:论文|报告|自传|证词)(?:里|中)?(?:说|写|给|把|举|点|管|对|列)/;
 const OWN_METAPHOR_RE = /打个比方|好比|就像|像是/g;
 const OWN_METAPHOR_TAG_RE = /打个比方|好比/;
-const INFERENCE_MARK_RE = /推论|我替你想|没有核对|不是论文|论文里没写|通行的说法/;
+const INFERENCE_MARK_RE = /推论|我替你想|不是论文|论文里没写|我的话/;
 
 export const DEFAULT_LINT_BANS = [
   { name: '开场套话', re: /大家好|欢迎收听|各位听众|本期节目|今天我们来聊|我是你的/ },
@@ -22,6 +22,7 @@ export const DEFAULT_LINT_BANS = [
   { name: '符号', re: /https?:\/\/|doi\.org|[#*`]|^\s*\d+[.、]/ },
   { name: '替他宣布现状', re: /你(最近|正在|昨天|上周|这几天|现在正|已经开始)/ },
   { name: '禁区', re: /你的?(客户|当事人|太太|爱人|孩子|家人|父母)|案号/ },
+  { name: '未核对出处', re: /没(?:有)?核对(?:过)?(?:出处)?|未(?:经)?核[实对]|没(?:有)?核实|没(?:有)?查证|未(?:经)?查证|没查过出处|出处未核|未核出处/ },
 ];
 
 export function countCjk(text) {
