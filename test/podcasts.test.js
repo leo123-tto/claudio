@@ -34,6 +34,7 @@ import {
   buildFactCheckPrompt,
   buildScriptPrompt,
   buildStoryScriptPrompt,
+  extractCandidateText,
   factCheckScript,
   generateDigest,
   generateScript,
@@ -2095,7 +2096,9 @@ test('v3 消化比对扩到四个数组与底稿过薄中止（verifyDigestFacts
       sourceText: 'material',
       budget,
       fetchFn: async (_u, init) => {
-        assert.equal(JSON.parse(init.body).generationConfig.temperature, 0.2);
+        const genCfg = JSON.parse(init.body).generationConfig;
+        assert.equal(genCfg.temperature, 0.2);
+        assert.equal(genCfg.maxOutputTokens, 65536);
         return {
           ok: true,
           status: 200,
@@ -2107,6 +2110,38 @@ test('v3 消化比对扩到四个数组与底稿过薄中止（verifyDigestFacts
       },
     }), /已入账/);
     assert.ok(budget.snapshot().monthSpentUsd > 0);
+
+    // 思考片段（thought=true）被跳过，不污染 JSON；全部 token 耗尽在思考导致正文为空时报错带 finishReason 与 thoughts 诊断
+    assert.equal(
+      extractCandidateText({
+        candidates: [{
+          content: {
+            parts: [
+              { thought: true, text: '先想一下结构' },
+              { text: '{"question":"q"}' },
+            ],
+          },
+        }],
+      }),
+      '{"question":"q"}',
+    );
+    await assert.rejects(() => generateDigest({
+      apiKey: 'secret-key',
+      domain: '管理',
+      topicTitle: '空响应诊断',
+      mechanism: '机制',
+      form: 'case',
+      sourceText: 'material',
+      budget,
+      fetchFn: async () => ({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({
+          candidates: [{ finishReason: 'MAX_TOKENS', content: { parts: [{ thought: true, text: 'thinking...' }] } }],
+          usageMetadata: { promptTokenCount: 18110, thoughtsTokenCount: 16384, candidatesTokenCount: 0 },
+        }),
+      }),
+    }), /finishReason=MAX_TOKENS.*thoughts=16384/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -282,6 +282,26 @@ function parseJsonResponse(jsonText) {
   }
 }
 
+// 只拼接非思考正文（跳过 thought=true 片段），避免思考模型返回的思维链污染 JSON 解析。
+export function extractCandidateText(data) {
+  const parts = data?.candidates?.[0]?.content?.parts || [];
+  return parts
+    .filter((p) => p && p.thought !== true && typeof p.text === 'string')
+    .map((p) => p.text)
+    .join('')
+    .trim();
+}
+
+function formatEmptyDiag(data) {
+  const finish = data?.candidates?.[0]?.finishReason || data?.promptFeedback?.blockReason || 'UNKNOWN';
+  const u = data?.usageMetadata || {};
+  const parts = [`finishReason=${finish}`];
+  if (u.promptTokenCount != null) parts.push(`prompt=${u.promptTokenCount}`);
+  if (u.thoughtsTokenCount != null) parts.push(`thoughts=${u.thoughtsTokenCount}`);
+  if (u.candidatesTokenCount != null) parts.push(`out=${u.candidatesTokenCount}`);
+  return parts.join(', ');
+}
+
 // ===========================
 // 格式无关的原文引文代码核对（quote-check）
 // ===========================
@@ -440,7 +460,7 @@ export async function generateDigest({
       generationConfig: {
         responseMimeType: 'application/json',
         temperature: 0.2,
-        maxOutputTokens: 16384,
+        maxOutputTokens: 65536,
       },
     }),
   });
@@ -449,8 +469,7 @@ export async function generateDigest({
     throw new Error(`消化模型 ${model} 请求失败 (${res.status}): ${redactKey(rawText.slice(0, 400), apiKey)}`);
   }
   const data = JSON.parse(rawText);
-  const parts = data?.candidates?.[0]?.content?.parts || [];
-  const jsonText = parts.map((p) => p.text || '').join('').trim();
+  const jsonText = extractCandidateText(data);
   const usage = data?.usageMetadata || {};
   const cost = estimateCost(model, usage, {
     fallbackInputChars: prompt.length,
@@ -459,6 +478,7 @@ export async function generateDigest({
   budget?.addSpend(cost.usd);
 
   if (!jsonText) {
+    const diag = formatEmptyDiag(data);
     budget?.appendCostLog({
       episodeId,
       kind: 'digest',
@@ -468,7 +488,7 @@ export async function generateDigest({
       totalUsd: cost.usd,
     });
     throw Object.assign(
-      new Error(`消化模型 ${model} 返回空内容（花费 $${cost.usd.toFixed(4)} 已入账）`),
+      new Error(`消化模型 ${model} 返回空内容（${diag}；花费 $${cost.usd.toFixed(4)} 已入账）`),
       { cost },
     );
   }
@@ -794,7 +814,7 @@ export async function factCheckScript({
       generationConfig: {
         responseMimeType: 'application/json',
         temperature: 0.1,
-        maxOutputTokens: 8192,
+        maxOutputTokens: 32768,
       },
     }),
   });
@@ -803,8 +823,7 @@ export async function factCheckScript({
     throw new Error(`事实复核模型 ${model} 请求失败 (${res.status}): ${redactKey(rawText.slice(0, 400), apiKey)}`);
   }
   const data = JSON.parse(rawText);
-  const parts = data?.candidates?.[0]?.content?.parts || [];
-  const jsonText = parts.map((p) => p.text || '').join('').trim();
+  const jsonText = extractCandidateText(data);
   const usage = data?.usageMetadata || {};
   // 拿到响应后、JSON.parse 之前立刻入账
   const cost = estimateCost(model, usage, {
@@ -814,6 +833,7 @@ export async function factCheckScript({
   budget?.addSpend(cost.usd);
 
   if (!jsonText) {
+    const diag = formatEmptyDiag(data);
     budget?.appendCostLog({
       episodeId,
       kind: 'factcheck',
@@ -822,7 +842,7 @@ export async function factCheckScript({
       breakdown: { scriptUsd: cost.usd },
       totalUsd: cost.usd,
     });
-    throw new Error(`事实复核模型 ${model} 返回空内容（花费 $${cost.usd.toFixed(4)} 已入账）`);
+    throw new Error(`事实复核模型 ${model} 返回空内容（${diag}；花费 $${cost.usd.toFixed(4)} 已入账）`);
   }
 
   let parsed;
@@ -1435,7 +1455,7 @@ export async function generateScript({
       generationConfig: {
         responseMimeType: 'application/json',
         temperature,
-        maxOutputTokens: 32768,
+        maxOutputTokens: 65536,
       },
     }),
   });
@@ -1444,8 +1464,7 @@ export async function generateScript({
     throw new Error(`写稿模型 ${model} 请求失败 (${res.status}): ${redactKey(rawText.slice(0, 400), apiKey)}`);
   }
   const data = JSON.parse(rawText);
-  const parts = data?.candidates?.[0]?.content?.parts || [];
-  const jsonText = parts.map((p) => p.text || '').join('').trim();
+  const jsonText = extractCandidateText(data);
   const usage = data?.usageMetadata || {};
   // 拿到响应后、解析台词 JSON 之前立刻按真实用量入账（坏 JSON / 校验失败也记账，绝不漏算花费）
   const cost = estimateCost(model, usage, {
@@ -1455,6 +1474,7 @@ export async function generateScript({
   budget?.addSpend(cost.usd);
 
   if (!jsonText) {
+    const diag = formatEmptyDiag(data);
     budget?.appendCostLog({
       episodeId,
       kind,
@@ -1463,7 +1483,7 @@ export async function generateScript({
       breakdown: { scriptUsd: cost.usd },
       totalUsd: cost.usd,
     });
-    throw new Error(`写稿模型 ${model} 返回空内容（花费 $${cost.usd.toFixed(4)} 已入账）`);
+    throw new Error(`写稿模型 ${model} 返回空内容（${diag}；花费 $${cost.usd.toFixed(4)} 已入账）`);
   }
 
   try {
