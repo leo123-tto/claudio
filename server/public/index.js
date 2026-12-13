@@ -18,6 +18,8 @@ import { startOwnerServer } from './friends-routes.js';
 import { createNcmClient } from './ncm-public.js';
 import { createOwnerChannel, createRemotePodcastClient } from '../ncm-shared.js';
 import { createPodcastStore } from '../podcasts.js';
+import { createPodcastStats } from './podcast-stats.js';
+import { createVoicePack } from '../voice-pack.js';
 
 const env = process.env;
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
@@ -83,6 +85,7 @@ const podcasts = env.PUBLIC_PODCASTS === '0'
   : env.PUBLIC_PODCASTS_DIR
     ? createPodcastStore({ dir: path.resolve(env.PUBLIC_PODCASTS_DIR) })
     : (env.NCM_SHARED_URL ? createRemotePodcastClient(env.NCM_SHARED_URL) : null);
+const podcastStats = podcasts ? createPodcastStats({ file: path.join(dataDir, 'podcasts-stats.json'), salt: vaultKey }) : null;
 
 const { app, recommendFriend } = createPublicApp({
   hub,
@@ -95,14 +98,19 @@ const { app, recommendFriend } = createPublicApp({
   turnstileSecret,
   turnstileSiteKey: turnstileSecret ? turnstileSiteKey : '',
   maxListeners: Number(env.PUBLIC_MAX_LISTENERS) || 8,
+  borrowDailyLimit: env.PUBLIC_BORROW_DAILY_LIMIT !== undefined ? Math.max(0, Number(env.PUBLIC_BORROW_DAILY_LIMIT) || 0) : 8,
   freeChartId: env.PUBLIC_FREE_CHART || '3778678',
-  // 口播找老板实例的 8099 名额服务要（PUBLIC_TTS=0 关掉）
+  // 口播找老板实例的 8099 名额服务要（PUBLIC_TTS=0 关掉）；5090 休眠时自动落预合成通用 Vera 短句包，
+  // 并在 5090 整卡空闲且距上次冷启 >30 分钟时异步发不抢占预热（PUBLIC_TTS_WAKE 默认 1 开，设 0 关）
   ttsUrl: env.PUBLIC_TTS === '0' ? '' : (env.NCM_SHARED_URL || ''),
+  ttsWake: env.PUBLIC_TTS_WAKE !== '0',
+  voicePack: env.PUBLIC_TTS === '0' ? null : createVoicePack({ dir: path.join(root, 'web', 'voice-pack') }),
   friends,
   friendWords,
   ownerName,
   plaza: env.PUBLIC_PLAZA !== '0',
   podcasts,
+  podcastStats,
   log,
 });
 
@@ -110,7 +118,7 @@ const port = Number(env.PORT || 8091);
 const host = env.HOST || '127.0.0.1';
 http.createServer(app).listen(port, host, () => log('listening', `${host}:${port}`));
 // 老板个人版进好友圈的内部口：只听本机（盒子上 127.0.0.1:8092），不挂在对外的 8091 上
-if (friends && env.FRIENDS_INTERNAL) startOwnerServer(env.FRIENDS_INTERNAL, { friends, recommend: recommendFriend, words: friendWords, plaza: env.PUBLIC_PLAZA !== '0' }, log);
+if (friends && env.FRIENDS_INTERNAL) startOwnerServer(env.FRIENDS_INTERNAL, { friends, recommend: recommendFriend, words: friendWords, plaza: env.PUBLIC_PLAZA !== '0', podcastStats }, log);
 
 async function sync() {
   try {

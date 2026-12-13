@@ -92,6 +92,9 @@ claudio/
 │  └─ hub-api.md             # 公用版需要的 hub 接口契约（hub 不在本仓库）
 ├─ server/
 │  ├─ index.js               # Express + WS 入口（:8080）· finalizeEpisode 组队列 · /proxy 音频代理
+│  ├─ http-compress.js       # 零依赖 HTTP 压缩中间件（node:zlib br/gzip；跳过 <1 KB、音视频、图片、SSE、206 Range）
+│  ├─ static-cache.js        # 静态资源缓存头与内容哈希自动 ?v=（createWebAssets：启动按文件 SHA-256 算号并在内存改写 HTML/JS，运行期经 `refreshIfChanged` 按 mtime+size+ino 感知 `web/` 变更自动重算并清缓存，无需手工改号、兼容只同步 `web/` 不重启；HTML no-cache + 弱 ETag 304；匹配当前哈希的 ?v= 走 public, max-age=31536000, immutable；无版本或旧 ?v= 回落 no-cache）
+│  ├─ voice-pack.js          # 离线预合成通用短句包加载器（web/voice-pack/，需自行预合成，不进公开仓）：语音服务冷启/休眠时 0ms 兜底
 │  ├─ episode-buffer.js      # 后台预备两期节目：领取 → 开声才算数 → 没放就退回；epoch 作废旧节目；没有人在听（网页没连着、最近 10 分钟也没来领节目 / 报进度）或点了停止就不备；备出零首歌的不进缓冲，30 秒起退避重试；缓冲里放了 40 分钟没人领的作废重备（免得白天念出隔夜写的稿）；每期口播的结果经 onVoice 记成 `[voice]` 日志
 │  ├─ episode-audio.js       # 节目里的歌解析成可播地址（点歌总预算 20 秒、后台 90 秒）；开播前刷新过期直链
 │  ├─ episode-coherence.js   # 口播提到不会播的歌或顺序不对时才改写
@@ -123,11 +126,12 @@ claudio/
 │  ├─ voice.js               # 短语音转写后走现有暂停 / 换歌 / 点歌
 │  ├─ ncm.js                 # 网易云：search → song_url → lyric；拿不到时问音源插件；guest* 给公用版未绑定账号的人取歌（只搜、只取链接）
 │  ├─ sources.js             # 音源插件层：按目录加载插件（SOURCE_PLUGIN_DIR，默认数据目录下 plugins/）、每源单独排队、认歌、核对整曲和音质
+│  ├─ artist-match.js        # 歌手名近似也算同一人（网易云排序和音源插件认歌共用）：同姓、多 / 少一个字（短的至少 3 字）或 4 字以上只差一个字；3 字只差一字、2 字名不放宽
 │  ├─ ncm-shared.js          # 同一台机器上几个实例共用网易云搜索名额：主实例开 127.0.0.1:8099 名额服务，别的实例来要
 │  ├─ tts/
 │  │  ├─ index.js            # synthesize() 工厂 + 缓存（可插拔）
 │  │  ├─ live.js             # 口播边合成边推给前端（/api/tts/stream），念完落盘缓存
-│  │  ├─ pc5090.js           # 自建 Drama 3（默认）：隧道 + gpuctl 拉起；网关能流式就整段边合成边念，否则首句先合成；健康检查带 `degraded` / engine 时报降级（S2-Pro）
+│  │  ├─ pc5090.js           # 自建 Drama 3（默认）：隧道 + gpuctl 拉起；网关能流式就整段边合成边念，否则首句先合成；健康检查带 `degraded` / engine 时报降级（S2-Pro）；支持 `isIdleReady` 只读探活、`isColdForFallback` 个人版真冷态判断（热态合成中绝不误换短句）与 `wakeIfIdle` 不抢占异步预热（解析真实 `gpuctl status` 的 `(none)` / `occupied` / `heartmula` / `queue`，整卡空闲且游戏模式关、30 分钟冷却、否定结果缓存 60 秒，个人版 `PERSONAL_TTS_WAKE` 与公用版 `PUBLIC_TTS_WAKE` 均默认开）
 │  │  ├─ tags.js             # Drama 3 演出标记：白名单清洗、成对标记不跨句、去标记（页面 / 记录 / 不认标记的语音）
 │  │  ├─ fish.js             # Fish Audio 云端（手动备用）
 │  │  ├─ abort.js            # 合成可取消（换歌 / 作废节目时停掉在途请求）
@@ -147,15 +151,16 @@ claudio/
 │  ├─ podcast-content-guard.js # 每周听讲轻量安全网检查（只盯客户案件与具体案号 + 外置 podcasts/content-blocklist.txt，不进仓库）：命中时写告警日志但不阻断发布，亦支持扫描 brief.json 与预告
 │  ├─ podcast-topics.js      # 听讲课程表队列（podcasts/topics.json，含 importSeason / nextAfter / 钉住来源）与外置听众画像（profile.json / listener.md）
 │  ├─ podcast-papers.js      # 免费学术库检索（OpenAlex / Semantic Scholar / arXiv）与钉住来源抓取（PDF + 网页）：奠基论文硬校验、三档 readScope（fulltext / abstract_only / metadata_only）、摘录 60k 与全文不截断 searchableText
-│  ├─ podcast-gemini.js      # Gemini 客户端：强制显式 GEMINI_API_KEY_FILE（不静默回退）、响应即入账、消化与四数组原句比对、说书式写稿、质量闸门（lint → 低温度事实复核）与备选配音
-│  ├─ podcast-lint.js        # 听讲 v3 纯代码文稿检查（L1–L13）与外置扩展禁词 podcasts/lint-extra.txt
-│  ├─ podcast-tts.js         # 听讲配音拼接：严格音色白名单（不自动替换、排除名单为空拒绝运行）、Drama 3 本地双声部采样参数（0.78/0.85 与 0.74/0.83、默认从容说书 lead、标点归一、长轮切分与统一响度）、五档停顿表（GAPS / gapAfter）、引文声开关（quoteVoice）、scriptSha256、DJ 让路、独立 runDir、ffmpeg 拼单一 MP3 并回填章节与逐轮时间戳
+│  ├─ podcast-gemini.js      # Gemini 客户端：强制显式 GEMINI_API_KEY_FILE（不静默回退）、响应即入账、消化与四数组原句比对、说书式写稿与局部定向删改、质量闸门（最多 2 次修改；仅 L8 比方超限先定向删减，仍不过降告警；事实/引文/来源硬检查与低温度事实复核绝不放宽）与备选配音
+│  ├─ podcast-lint.js        # 听讲 v3 纯代码文稿检查（L1–L13；L8 主讲比方按轮次计数并附位置清单，支持定向修改清单与软约束降级告警）与外置扩展禁词 podcasts/lint-extra.txt
+│  ├─ podcast-tts.js         # 听讲配音拼接：严格音色白名单（不自动替换、排除名单为空拒绝运行）、Drama 3 本地双声部采样参数（0.78/0.85 与 0.74/0.83、默认从容说书 lead、标点归一、长轮切分与统一响度）、五档停顿表（GAPS / gapAfter）、引文声开关（quoteVoice）、scriptSha256、DJ 让路、独立 runDir、ffmpeg 拼单一 64k AAC `.m4a`（`+faststart`，兼容 `.mp3`）并回填章节与逐轮时间戳
 │  ├─ podcast-budget.js      # 独立费用与配额护栏（加文件锁 budget.lock）：Deep Research 每周最多 2 次、月度上限、逐期写 podcasts/cost.log
 │  ├─ podcast-input.js       # 手动模式公开输入白名单（只收 podcasts/inbox/ 内 realpath 真实文件或经 DNS + 逐跳重定向私网 IP 校验的公开网址）
+│  ├─ dramas.js              # 有声剧：数据目录 dramas/ 读取（按「宇宙 → 作品 → 章节」分层，不进仓库）、路径安全与 manifest 校验、防剧透内容分层、Range 206 + 4 倍码率限速（威慑级防下载，并发默认个人版 8 / 公用版 4）与访问审计、进度持久化；个人版依赖内网/反代访问边界（`CLAUDIO_DRAMA_ONLY=1` 仅界面预览，不做路由隔离），非个人版未传 `authorize` 默认拒绝挂载，公用版未授权及 `drama_only` 成员访问电台/听讲/默认音源一律 404「不存在」
 │  ├─ familiarity.js         # 隐性关系进度：第一次听 / 熟客 / 老友 / 只对你，只升不降，界面不出现数字；注入的只是「怎么说话」
 │  ├─ scheduler.js           # 节律调度（默认关；.env SCHEDULER_ENABLED=1 才开）
 │  ├─ state.js               # messages / plays / favs 持久化（cache/state.json）
-│  └─ public/                # 公用版（CLAUDIO_MODE=public，单独容器）：设备核验走 hub（docs/hub-api.md）、每人加密存网易云 cookie 和临时记忆
+│  └─ public/                # 公用版（CLAUDIO_MODE=public，单独容器）：设备核验走 hub（docs/hub-api.md）、每人加密存网易云 cookie 和临时记忆；`GET /api/boot` 合并首屏、`brain.js` 稳定前缀 + SSE 流式、`podcast-stats.js` 匿名听讲里程碑聚合、`PUBLIC_BORROW_DAILY_LIMIT`（默认 8）限未绑定借用搜歌
 │                            #   好友互荐和广场：friends.js（好友码、推荐、上限、屏蔽、过期、每天 3 次插队、广场，一份加密文件 friends.enc）、friends-routes.js（/api/friends/*、/api/plaza/* 和个人版用的只听本机的内部口 /owner/*）
 ├─ user/                     # 让 Claudio 属于你的几个文件
 │  ├─ taste.md               # 听歌口味 ✅ 注入 prompt
@@ -176,17 +181,24 @@ claudio/
 │  ├─ stamp-version.mjs      # 部署前跑：写 server/version.json（git 短号 + 时间，不进仓库），容器里没有 .git，页面靠它显示版本
 │  ├─ generate-podcast.mjs   # 每周听讲生成脚本（v3 六步流程；支持 --next / --topic-id / --script --brief / --dry-run / --quote-voice / --revoice / --check / --input）
 │  ├─ podcast-topics.mjs     # 课程表管理命令（init / list / add [--front] / skip / import / show）
+│  ├─ gen-voice-pack.mjs     # 离线在自建 TTS 服务预合成通用短句包到 web/voice-pack/（音频文件不进仓库）
 │  └─ ncm-login.mjs          # 网易云扫码登录拿 cookie
 ├─ bin/
 │  └─ claudio-house.mjs      # 无窗口常驻：只起网易云和服务（开机自启自己配）
 ├─ packaging/                # 容器里起网易云服务的入口（start-ncm.cjs / ncm-modules.cjs）+ 空白用户模板 default-user/（不含私人数据）
 ├─ cache/                    # 合成的语音 tts/、音频缓存 audio/、日志（不入库）
 └─ web/                     # 个人版和公用版同一份网页；差异由服务端 GET /api/mode 下发（模式 + 能力开关）
-   ├─ index.html             # 单页播放器（两版共用；带 data-cap 的控件默认藏着，能力开着才露出来）
-   ├─ boot.js                # 先问 /api/mode：露出控件、个人版才拉 Google 字体、加载对应播放引擎
+   ├─ index.html             # 单页播放器（两版共用；顶栏三入口「音乐 · 听讲 · 有声剧」+ 目录与设置，工具行「投放 · 驾驶 · 睡眠」去掉停止键；音乐目录二级页 `#musicLibBackdrop`、个人版设置二级页 `#settingsBackdrop`、公用版设置二级页 `#accountBackdrop`、驾驶模式 `#drive` 均统一「‹ 从哪来」返回、无 ×；三路共用底部睡眠定时抽屉 `#sleepBackdrop`；带 data-cap 的控件默认藏着，能力开着才露出来）
+   ├─ theme.js               # 首屏防闪烁外观脚本（深色 / 浅色 / 跟随系统 `auto`，监听 `prefers-color-scheme` 实时切换并同步 `meta[name="theme-color"]` 与 `claudio:theme-change` 事件；经典脚本以兼容公用版 CSP）
+   ├─ settings-model.js      # 设置页纯逻辑（主题偏好与跟随系统解析、大脑 / 语音状态点映射、曲库计数摘要、大脑 / 语音子页脏状态与局部 PATCH 构造、未保存返回状态机、首页即点即生效串行合并队列、公用版 `/api/me?fresh=1` 迟到防覆盖合并）
+   ├─ boot.js                # 先问 /api/mode：露出控件（含网页侧统一睡眠定时）、个人版才拉 Google 字体、加载对应播放引擎与共享模块
+   ├─ shell.js               # 顶栏三入口切换、目录键按当前页分发与二级页返回文案同步（两版共用）：维护当前页、互斥收起听讲/有声剧二级层、测量顶栏高度、Esc 顶层浮层判定（含 `#sleepBackdrop` / `#drive`）
+   ├─ player-bar.js          # 统一播放器控制层（两版共用）：三页共用 `.transport`，按当前页转接听讲/有声剧 controller 与进度条章节/场次刻度、scrubber 精细拖动
+   ├─ sleep.js               # 统一睡眠定时（两版共用，三路共用底部抽屉 `#sleepBackdrop`）：15 / 30 / 45 / 60 分钟 + 按正在响的那一路显示「放完这首 / 本期结束 / 本章结束」+ 关闭定时；中途换路在响时定时跟过去
+   ├─ idle-sleep.js          # 个人版暂停休眠纯函数：三路都没在放满 10 分钟后触发一次 POST /api/sleep（带 `{ reason: "idle" }`），避免去掉停止键后后台白备节目
    ├─ ui.js                  # 两版共用的界面部件：封面 / 背景、对话条、沉浸歌词
-   ├─ app.js                 # 个人版播放引擎：两路音乐 + 口播、领取 / 开声、垫场、暂停闸门、WS
-   ├─ public.js              # 公用版播放引擎：单个 <audio> 顺序放、门口 / 绑定 / 配额 / 最近听过（apply.html / apply.js 是申请页）
+   ├─ app.js                 # 个人版播放引擎：两路音乐 + 口播、领取 / 开声、垫场、暂停闸门、10 分钟暂停休眠、WS，并暴露 `claudioMusic` 控制口给驾驶模式与统一睡眠定时
+   ├─ public.js              # 公用版播放引擎：单个 <audio> 顺序放、门口 / 绑定 / 配额（账号设置面板内）、接入统一音乐目录 `side.js` 并暴露 `claudioMusic` 控制口给驾驶模式与统一睡眠定时（apply.html / apply.js 是申请页）
    ├─ quality-menu.js        # 音质菜单（两版共用）：点音质角标弹出档位，这首没有的标灰；自动降档时角标写「已自动降到 xx」；驾驶模式不弹
    ├─ transitions.js         # 音量包络（按绝对时间）、等功率曲线、按曲风定交叉淡入时长、等音频可播
    ├─ lyrics.js              # 歌词解析和平滑滚动（rAF，提前 0.25 秒）
@@ -195,8 +207,9 @@ claudio/
    ├─ handoff.js             # 本机设备号（localStorage）和设备名（Mac Chrome / iPhone Safari…）
    ├─ lane-status.js         # 语音状态点：ttsLane 的 state / message / degraded → 顶栏小点的字、点开的原因、常驻还是几秒后藏
    ├─ interruption.js        # iPhone 被别的 App 打断：哪次 pause 算系统打断、回到页面时接着放 / 踢一下 / 等 / 不动（纯判断，app.js 执行）
+   ├─ media-unlock.js        # iPhone 第一次点屏幕时用一小段静音解锁听讲 / 有声剧的 <audio>（带 data-priming），免得先等接口再 play() 被拒
    ├─ voice-stream.js        # 口播边收边播：/api/tts/stream 用 MediaSource（iPhone 用 ManagedMediaSource）喂块，打不开就直接放
-   ├─ drive.js               # 驾驶模式（两版共用，只管界面）：大键转给原按钮、说话（个人版走「说话」，公用版浏览器听写→键盘听写）、Wake Lock、记住开关
+   ├─ drive.js               # 驾驶模式（两版共用）：三入口工具行都能进，进去后接管正在响的那一路（没在响回落当前页）；音乐为 喜欢 · 播放/暂停 · 下一首 + 「跟 Vera 说」并上报 `/api/drive`；听讲 / 有声剧为 −15 · 播放/暂停 · +30，保留 Wake Lock 与记住开关
    ├─ friends.js / friends.css # 好友互荐和广场（两版共用）：好友 / 广场两页（好友码、好友、收到的 / 发出的、昵称、接收开关、好友插队开关；广场列表、我推荐的）、推荐给谁（第一个是广场）、「来自 XX」、广场新推荐提示条；引擎换歌时发 claudio:now，要插队时这里发 claudio:insert、要念提示时发 claudio:plaza-prompt，引擎（app.js / public.js）去做
    ├─ notebook.html/.js/.css # 「Vera 的笔记本」页面（两版共用，/notebook）：四栏卡片，能看、能改、能删、能标别再提；她引用的那条点开看原话
    ├─ notebook-drawer.js     # 笔记本页内抽屉（两版共用）：点「笔记本」入口不跳页、歌不停；抽屉里是 /notebook 的主体，逻辑还是 notebook.js
@@ -206,8 +219,9 @@ claudio/
    ├─ taste-view.js          # 口味标签卡（统计页底部：最偏爱 4 枚 / 躲开 3 枚）和「调整口味」面板（原位替换统计页，每枚标签四态胶囊：多来点 / 照旧 / 少来点 / 别推，点一下就 POST /api/taste/tags）
    ├─ side.js                # 个人版「队列 / 最近听过 / 统计」：≥1440 宽是右侧常驻栏，窄屏是顶栏历史键的面板；最近听过只存本机 localStorage（claudio-recent）；统计页签读 /api/stats 和 /api/taste/tags
    ├─ viewport.js            # 开合 / 分屏适配（iPhone Duo 等，两版共用）：矮屏里对话条不占行、输入框左边一枚气泡键点开；口播小卡进矮屏默认收成一行
-   ├─ podcasts.js / podcasts.css # 每周听讲页内面板（两版共用）：期列表、下一期预告、播放/多档倍速/进度记忆、收起迷你播放条、提要/章节跳转/原文时间戳/中英名词卡/期刊出处；适配折叠屏内外屏与明暗双色
-   ├─ scrubber.js            # 听讲进度条精细拖动引擎（两版共用）：按住拖动气泡、纵向精细调速、取消区还原与章节吸附
+   ├─ podcasts.js / podcasts.css # 每周听讲页内面板（两版共用）：期列表、下一期预告、播放/多档倍速/进度记忆（隔 3 分钟回来自动退 10 秒）、收起迷你播放条、提要/章节跳转/原文时间戳/中英名词卡/期刊出处；适配折叠屏内外屏与明暗双色
+   ├─ drama.js / drama.css   # 有声剧页内面板（入口与「笔记本」「听讲」并列，同时支持只听剧独立模式）：剧目首页（预告片弹层 + 接着听 + 章节清单）、播放页（按场跳转、1.0×/1.25× 倍速、定时含「本章结束」、安静完播屏不自动连播、锁屏 Media Session）、人物页（防剧透小传 + 预录自我介绍与剧中原声试听）；与电台、听讲三方互斥出声并共用迷你条；适配折叠屏内外屏与明暗双色
+   ├─ scrubber.js            # 进度条精细拖动与续播回退引擎（两版共用）：按住拖动气泡、纵向精细调速、取消区还原、章节/场景吸附与隔 3 分钟自动回退 10 秒
    ├─ window-mode.js         # 沉浸歌词（顶栏按钮 / F 进，Esc / 轻点空白退）：能网页全屏就全屏，iPhone Safari 等不给就页面内铺满；闲置隐藏控件
    └─ styles.css
 ```
@@ -315,7 +329,7 @@ MVP 4 条 → 全功能 6 条：
 | GET | `/api/weather` | 当前天气 | ✅ |
 | GET | `/api/fish-credit` | Fish 余额（key 只在后端） | ✅ |
 | POST | `/api/settings/test-pc5090-tts` | 5090 语音试听（设置页「试听」），冷启动要等约 2 分钟 | ✅ |
-| GET | `/api/mode` | 网页先问这个：`{mode:'personal', features, chat:{bed, idleMs}, version}`，决定露出哪些控件、加载哪个播放引擎（公用版回 `public`）；`version` 在设置 / 账号面板角落显示 | ✅ |
+| GET | `/api/mode` | 网页先问这个：`{mode:'personal', features, chat:{bed, idleMs}, version}`，决定露出哪些控件、加载哪个播放引擎（公用版回 `public`）；`version` 在设置 / 账号面板角落显示。公用版另开合并首屏口 `GET /api/boot`（一次返回 `mode + me + claim`） | ✅ |
 | GET | `/api/status` | 健康检查 + 节目缓冲（`buffered` / `epoch` / `generating`）。`tts.model` 在 5090 时是音色名，在 Fish 时是模型名；`tts.lane` 是语音档现在的状态（state / message / degraded / cooldown） | ✅ |
 | POST | `/api/voice-diag` | 网页没念口播时报原因（`reason` / 设备名 / 语音元素 readyState·networkState / 页面在不在后台 / 状态点），服务端记一行 `[voice-skip]`；只收白名单字段 | ✅ |
 | GET | `/api/outputs` | 播放设备菜单 | ✅ |
@@ -329,7 +343,8 @@ MVP 4 条 → 全功能 6 条：
 | POST | `/api/remote/play` | 家里语音助手点歌。只收本机和 `REMOTE_ALLOW` 里的地址。`where` 指定房间时送到对应音箱，开发板只返回直链 | ✅ |
 | POST | `/api/remote/control` | 同上来源。`pause` / `resume` / `next` / `previous` / `stop` / `volume_set` | ✅ |
 | GET | `/api/playback` | 多设备接力：服务端记的当前歌、进度（在响时按时间往前推）、后面几首、哪台在响；直链先刷新 | ✅ |
-| POST | `/api/playback` | `{deviceId, deviceName, playing, song, position, queue}`：设备上报；开始响时 WS 推 `handoff`，别的设备自己停 | ✅ |
+| POST | `/api/playback` | `{deviceId, deviceName, playing, song, position, queue, takeover}`：设备上报；开始响时 WS 推 `handoff`，别的设备自己停。`takeover` 只有听众刚在这台点了播放 / 下一首 / 点歌时为 true；心跳（false）抢不走 30 秒内还在报的另一台，回 `{yield:true, deviceId, deviceName}` 叫它自己停。不带 `takeover` 的老网页照旧 | ✅ |
+| POST | `/api/playback/sound` | `{deviceId, deviceName}`：听讲 / 有声剧在这台开始响。歌的进度不动，只把「谁在用」换成这台；WS 推 `handoff`（`source:'long'`），别的设备电台、听讲、有声剧都停 | ✅ |
 | GET | `/api/friends` | 好友互荐：自己的好友、收到的、发出的（发出的不给看被跳过）、今天还能推几首、今天还剩几次插队（`insertsLeft`）。个人版转给公用版内部口（`FRIENDS_URL`），没配回 404 | ✅ |
 | POST | `/api/friends/:action` | `code` 生成好友码（10 分钟内谁输入都行）· `add {code}` · `remove / block / unblock {id}` · `profile {nick, accept, insert}`（`insert` = 好友插队开关）· `recommend {to, song, note}`（附言 ≤30 字，本地规则不过整条不发）· `like {rec}`；个人版另有 `played {rec}`（歌真响了才报）。公用版另有 `incoming`（每分钟问有没有该插队的，回 `{song}` 带报幕）、`take {rec}`（列表里点「听」，回 `{song}`） | ✅ |
 | GET / POST | `/api/plaza`、`/api/plaza/post`、`/api/plaza/remove` | 广场：`{posts, mine, dayLeft}`；推荐到广场（公用版 `{songId, note}`，个人版 `{song, note}`）；撤回自己的。公用版另有 `/api/plaza/take {id}`（回 `{song}`） | ✅ |
@@ -339,8 +354,13 @@ MVP 4 条 → 全功能 6 条：
 | GET | `/api/stats` | 听歌统计：today / week（含 7 天柱）/ total / discoveries / likeRate / topArtists / busyHours | ✅ |
 | GET | `/api/podcasts` | 每周听讲：期列表 + 下两期预告 `upcoming`。公用版需鉴权、只读已通过内容检查的脱敏期数、不含试音/私有字段 | ✅ |
 | GET | `/api/podcasts/:id` | 单期听讲详情（提要、真实时间戳章节、中英文名词卡、论文来源清单、音频地址；公用版剥离私有字段，未过审 404） | ✅ |
-| GET | `/api/podcasts/:id/audio` | 单期 MP3 音频流（支持 Range 拖动；公用版需鉴权并复用 `/media` 同套并发与带宽限流） | ✅ |
+| GET | `/api/podcasts/:id/audio` | 单期听讲音频流（默认 64k AAC `.m4a` `audio/mp4` + faststart，兼容旧 `.mp3` `audio/mpeg`；支持 Range 拖动；公用版需鉴权并复用 `/media` 同套并发与带宽限流） | ✅ |
+| POST | `/api/podcasts/:id/beacon` | 公用版匿名听讲里程碑打点（仅 `play_start` / `50%` / `90%`，加盐哈希去重聚合，不落个人明细、不扣额度；`authRadio` 保护，`drama_only` 回 404） | ✅ |
 | POST | `/api/podcasts/:id/progress` | 保存听讲播放进度、倍速与是否听完（只个人版，写 `podcasts/progress.json`；公用版 404） | ✅ |
+| GET | `/api/dramas`、`/api/dramas/:dramaId` | 有声剧目录与详情（按可见章号防剧透过滤章节与人物）；个人版靠内网边界开放，公用版未挂载或未授权一律回 404「不存在」 | ✅ |
+| GET / HEAD | `/api/dramas/:dramaId/chapters/:chId/audio`、`/characters/:charId/voice/:voiceId`、`/trailer/:variant` | 有声剧音频、角色预录声音与预告片流（Range 206、4 倍码率限速、`private, no-cache`、访问审计） | ✅ |
+| GET | `/api/dramas/:dramaId/cover/:slot`、`/chapters/:chId/cover`、`/characters/:charId/avatar` | 有声剧封面与人物头像（经权限与路径校验，无静态直链） | ✅ |
+| POST | `/api/dramas/:dramaId/chapters/:chId/progress` | 保存有声剧章节播放进度与倍速（1.0× / 1.25×） | ✅ |
 | GET | `/api/taste` | 读用户口味档案（标签偏好见 `/api/taste/tags`） | 未实现 |
 | GET | `/api/plan/today` | 今日节目编排 | 未实现 |
 
@@ -358,6 +378,8 @@ MVP 4 条 → 全功能 6 条：
 | POST | `/slot` | `{"kind":"chat"\|"background"}` | `{"ok":true}` 放行；`{"ok":false,"retryMs":N}` 过 N 毫秒再要；`{"ok":false,"coolingMs":N}` 网易云冷却中，这段时间别搜 |
 | POST | `/cooldown` | `{"ms":N}` | `{"ok":true}`。别的实例碰到 405 报过来，主实例跟着冷却 N 毫秒（最长 30 分钟） |
 | POST | `/tts` | `{"text":"纯文字 ≤100 字"}`（可带语气提示和演出标记，整串 ≤400） | 主实例语音是 pc5090、通道 ready、没在合成 / 排队 / 拉起 / 探测、隧道开着时，低优先级念一句（超时 20 秒），回 `audio/mpeg`；否则 409 `{"skip":true}`。不开隧道、不调 gpuctl。主实例要念时直接停掉这一句（主实例优先） |
+| GET | `/tts/status` | 无 | 主实例语音档此刻是否热态空闲（`{"ttsIdleReady":true\|false}`，12 秒缓存只读探测，不开隧道、不调 gpuctl）；公用版据此在休眠时直走预合成短句包 |
+| POST | `/tts/wake` | `{}` | 公用版在 `PUBLIC_TTS_WAKE=1`（默认开）时发低优先级异步预热；仅当 GPU 整卡空闲、无占卡/排队、游戏模式关且距上次冷启 >30 分钟时非阻塞拉起，绝不抢占 |
 | POST | `/guest/search` | `{"keywords","limit"}` | 公用版未绑定账号时搜歌：按别的实例算名额（主实例优先，最多 6 − reserve），等不到 503 `{"busy":true}` |
 | POST | `/guest/song-url` | `{"id","level","title?","artist?","duration?"}` | 公用版未绑定账号时取播放地址；放不了且给了歌名就问音源插件。每分钟最多 40 次 |
 | POST | `/guest/find` | `{"ncmId?","title","artist","duration?","level"}` | 只问音源插件（绑定的人自己放不了时用） |

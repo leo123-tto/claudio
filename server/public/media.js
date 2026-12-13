@@ -11,6 +11,7 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { isLevel, minLevel } from '../quality-levels.js';
 import { parseByteRange } from '../ncm-shared.js';
+import { audioMimeType } from '../podcasts.js';
 
 const URL_TTL = 10 * 60_000;
 const BURST = 2 * 1024 * 1024;
@@ -200,7 +201,7 @@ export function createMediaProxy({ ncm, members, qualityFor, fetchFn = fetch, ma
         return res.status(416).end();
       }
       res.status(range.partial ? 206 : 200);
-      res.setHeader('Content-Type', 'audio/mpeg');
+      res.setHeader('Content-Type', audioMimeType(filePath));
       res.setHeader('Accept-Ranges', 'bytes');
       res.setHeader('Content-Length', String(range.end - range.start + 1));
       res.setHeader('Last-Modified', stat.mtime.toUTCString());

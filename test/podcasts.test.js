@@ -40,6 +40,7 @@ import {
   buildFactCheckPrompt,
   buildScriptPrompt,
   buildStoryScriptPrompt,
+  buildTargetedScriptEditPrompt,
   extractCandidateText,
   factCheckScript,
   generateDigest,
@@ -53,7 +54,13 @@ import {
   verifyDigestFacts,
   verifyQuoteInSourceText,
 } from '../server/podcast-gemini.js';
-import { formatLintFeedback, lintScript } from '../server/podcast-lint.js';
+import {
+  downgradeSoftLintErrors,
+  formatLintFeedback,
+  formatTargetedLintFeedback,
+  isOnlySoftLintErrors,
+  lintScript,
+} from '../server/podcast-lint.js';
 import {
   assertPublicFilePath,
   assertPublicUrl,
@@ -372,7 +379,7 @@ test('个人版 /api/mode 返回 features.podcasts=true，且网页模板入口�
   assert.match(indexSrc, /mountPodcastRoutes\(/);
 
   const html = fs.readFileSync(path.resolve(import.meta.dirname, '../web/index.html'), 'utf8');
-  assert.match(html, /class="nb-pill hidden"[^>]*data-cap="podcasts"[^>]*id="podcastBtn"/);
+  assert.match(html, /class="top-tab hidden"[^>]*id="podcastBtn"[^>]*data-cap="podcasts"/);
 });
 
 test('个人场景不写进公开源码，改为从数据目录 profile.json 读取；课程表保持 AI 六步主线', () => {
@@ -2380,6 +2387,231 @@ test('v3 runQualityGate：lint 重写过关、复核重写过关、三次仍不�
     }), { code: 'PODCAST_QUALITY_FAILED' });
     assert.equal(w3, 3);
     assert.ok(b3.snapshot().monthSpentUsd > 0.3);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('v3 质量闸门 L8 比方超限定向删减、仍不过降告警、重写最多 2 次、硬检查绝不放宽', async () => {
+  const fx = JSON.parse(fs.readFileSync(path.resolve(import.meta.dirname, 'fixtures/podcast-v3-fixture.json'), 'utf8'));
+  const clone = () => JSON.parse(JSON.stringify(fx.script));
+  const lintOpts = { minChars: 500, maxChars: 800, profileTerms: ['示例职业'] };
+  const okFcFetch = async () => ({
+    ok: true,
+    status: 200,
+    text: async () => JSON.stringify({
+      candidates: [{ content: { parts: [{ text: JSON.stringify({ passed: true, issues: [] }) }] } }],
+      usageMetadata: { promptTokenCount: 2000, candidatesTokenCount: 200 },
+    }),
+  });
+
+  // 1. 单轮里同时含「打个比方」和「就像」按 1 处算，不再被误计为 2 处
+  const baseLint = lintScript(fx.script, fx.brief, lintOpts);
+  assert.equal(baseLint.ok, true);
+  assert.equal(baseLint.stats.ownMetaphors, 1);
+  assert.equal(baseLint.softErrors.length, 0);
+
+  // 2. 造一份仅 L8 主讲比方 3 处超限的稿（其余全部合格）
+  const makeThreeMetaphors = () => {
+    const s = clone();
+    s.chapters[0].turns[1].text = '表面上看，一口气写完省时省力。这就像抄近路，结果却拉开了差距。';
+    s.chapters[2].turns[2].text = '任务越长，拆开核对的优势越明显。看起来像是多了一步，其实当场拦住了错。';
+    return s;
+  };
+  const softOnlyScript = makeThreeMetaphors();
+  const softLint = lintScript(softOnlyScript, fx.brief, lintOpts);
+  assert.equal(softLint.ok, false);
+  assert.equal(softLint.errors.length, 1);
+  assert.match(softLint.errors[0], /L8 主讲自己的比方 3 处 > 2/);
+  assert.match(softLint.errors[0], /1\.2.*2\.4.*3\.3/);
+  assert.equal(isOnlySoftLintErrors(softLint), true);
+  const targetedFb = formatTargetedLintFeedback(softLint);
+  assert.match(targetedFb, /定向修改清单/);
+  assert.match(targetedFb, /\[1\.2\]/);
+  assert.match(targetedFb, /\[2\.4\]/);
+  assert.match(targetedFb, /\[3\.3\]/);
+
+  // 3. 混有硬错误（事实/引文/来源/比方未标 kind=metaphor）时，isOnlySoftLintErrors 为 false 且 downgradeSoftLintErrors 不放行
+  const mixedFactErr = makeThreeMetaphors();
+  mixedFactErr.chapters[1].turns[1] = { speaker: 'A', text: '论文说这样拆分就能把全部问题解决。' };
+  const mixedFactLint = lintScript(mixedFactErr, fx.brief, lintOpts);
+  assert.equal(isOnlySoftLintErrors(mixedFactLint), false);
+  assert.equal(downgradeSoftLintErrors(mixedFactLint).ok, false);
+
+  const mixedQuoteErr = makeThreeMetaphors();
+  mixedQuoteErr.chapters[0].turns[5].text = '把提取和表达分开，能减少错误在各阶段传播。';
+  const mixedQuoteLint = lintScript(mixedQuoteErr, fx.brief, lintOpts);
+  assert.equal(isOnlySoftLintErrors(mixedQuoteLint), false);
+  assert.equal(downgradeSoftLintErrors(mixedQuoteLint).ok, false);
+
+  const mixedTagErr = makeThreeMetaphors();
+  delete mixedTagErr.chapters[1].turns[3].kind;
+  const mixedTagLint = lintScript(mixedTagErr, fx.brief, lintOpts);
+  assert.equal(isOnlySoftLintErrors(mixedTagLint), false);
+  assert.equal(downgradeSoftLintErrors(mixedTagLint).ok, false);
+
+  const dir = tmp();
+  try {
+    // 4. 仅 L8 比方超限 → 先按清单定向修改（mode='targeted' + 传上一稿）→ 删减后通过
+    const b1 = createBudgetGuard({ dir: path.join(dir, 'b1'), monthlyCapUsd: 20 });
+    const calls1 = [];
+    const r1 = await runQualityGate({
+      apiKey: 'test-key',
+      brief: fx.brief,
+      lintOpts,
+      budget: b1,
+      writeFn: async ({ feedback, previousScript, mode }) => {
+        calls1.push({ mode, hasPrev: Boolean(previousScript), feedback });
+        b1.addSpend(0.1);
+        return { script: calls1.length === 1 ? softOnlyScript : fx.script, cost: { usd: 0.1 } };
+      },
+      fetchFn: okFcFetch,
+    });
+    assert.equal(r1.attempts, 2);
+    assert.equal(r1.rewritesUsed, 1);
+    assert.equal(calls1[0].mode, 'draft');
+    assert.equal(calls1[1].mode, 'targeted');
+    assert.equal(calls1[1].hasPrev, true);
+    assert.match(calls1[1].feedback, /定向修改清单/);
+    assert.equal(r1.lint.ok, true);
+    assert.equal((r1.lint.downgradedErrors || []).length, 0);
+
+    // 5. 定向修改后仍只剩 L8 比方超限 → 降为告警放行并继续走严格事实复核
+    const b2 = createBudgetGuard({ dir: path.join(dir, 'b2'), monthlyCapUsd: 20 });
+    const calls2 = [];
+    let fc2 = 0;
+    const progress2 = [];
+    const r2 = await runQualityGate({
+      apiKey: 'test-key',
+      brief: fx.brief,
+      lintOpts,
+      budget: b2,
+      onProgress: (m) => progress2.push(m),
+      writeFn: async ({ mode }) => {
+        calls2.push(mode);
+        b2.addSpend(0.1);
+        return { script: softOnlyScript, cost: { usd: 0.1 } };
+      },
+      fetchFn: async () => {
+        fc2 += 1;
+        return okFcFetch();
+      },
+    });
+    assert.deepEqual(calls2, ['draft', 'targeted']);
+    assert.equal(r2.attempts, 2);
+    assert.equal(r2.rewritesUsed, 1);
+    assert.equal(fc2, 1);
+    assert.equal(r2.lint.ok, true);
+    assert.equal(r2.lint.downgradedErrors.length, 1);
+    assert.ok(r2.lint.warnings.some((w) => w.includes('L8 降级告警')));
+    assert.ok(progress2.some((m) => m.includes('降为告警放行')));
+
+    // 6. L8 降级放行后若事实复核不通过，仍用剩余修改次数重写；仍不过必须中止（事实复核绝不放宽）
+    const b3 = createBudgetGuard({ dir: path.join(dir, 'b3'), monthlyCapUsd: 20 });
+    const calls3 = [];
+    await assert.rejects(() => runQualityGate({
+      apiKey: 'test-key',
+      brief: fx.brief,
+      lintOpts,
+      budget: b3,
+      writeFn: async ({ mode }) => {
+        calls3.push(mode);
+        b3.addSpend(0.1);
+        return { script: softOnlyScript, cost: { usd: 0.1 } };
+      },
+      fetchFn: async () => ({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({
+          candidates: [{ content: { parts: [{ text: JSON.stringify({ passed: false, issues: [{ severity: 'error', type: 'unsupported_fact', excerpt: 'x', reason: '底稿无此数字' }] }) }] } }],
+          usageMetadata: { promptTokenCount: 2000, candidatesTokenCount: 200 },
+        }),
+      }),
+    }), (err) => err.code === 'PODCAST_QUALITY_FAILED' && err.stage === 'factcheck');
+    assert.deepEqual(calls3, ['draft', 'targeted', 'factcheck']);
+
+    // 7. 硬性文稿检查允许最多重写 2 次（第 2 次重写过关则成功）
+    const b4 = createBudgetGuard({ dir: path.join(dir, 'b4'), monthlyCapUsd: 20 });
+    const badL5 = clone();
+    badL5.chapters[1].turns[1].text = '大家好，欢迎收听今天的节目。';
+    const badL2 = clone();
+    badL2.chapters[0].turns[1].text = '这是一个故意写得很长很长而且中间没有任何标点断句用来专门触发三十二字长句红线拦截规则的示例句子。';
+    const calls4 = [];
+    const r4 = await runQualityGate({
+      apiKey: 'test-key',
+      brief: fx.brief,
+      lintOpts,
+      budget: b4,
+      writeFn: async ({ mode }) => {
+        calls4.push(mode);
+        b4.addSpend(0.1);
+        if (calls4.length === 1) return { script: badL5, cost: { usd: 0.1 } };
+        if (calls4.length === 2) return { script: badL2, cost: { usd: 0.1 } };
+        return { script: fx.script, cost: { usd: 0.1 } };
+      },
+      fetchFn: okFcFetch,
+    });
+    assert.deepEqual(calls4, ['draft', 'rewrite', 'rewrite']);
+    assert.equal(r4.attempts, 3);
+    assert.equal(r4.rewritesUsed, 2);
+    assert.equal(r4.lint.ok, true);
+
+    // 8. 事实/引文/来源类硬检查（如 L8 论文说没挂事实 + L4 引文改字）重写 2 次仍不过时绝不降级，必须抛 PODCAST_QUALITY_FAILED
+    for (const [label, badScript] of [
+      ['L8 论文说没挂事实', mixedFactErr],
+      ['L4 原文声改字', mixedQuoteErr],
+      ['L8 比方未标 metaphor', mixedTagErr],
+    ]) {
+      const bx = createBudgetGuard({ dir: path.join(dir, `hard-${label}`), monthlyCapUsd: 20 });
+      const modes = [];
+      await assert.rejects(() => runQualityGate({
+        apiKey: 'test-key',
+        brief: fx.brief,
+        lintOpts,
+        budget: bx,
+        writeFn: async ({ mode }) => {
+          modes.push(mode);
+          bx.addSpend(0.1);
+          return { script: badScript, cost: { usd: 0.1 } };
+        },
+        fetchFn: okFcFetch,
+      }), (err) => err.code === 'PODCAST_QUALITY_FAILED' && err.stage === 'lint', `${label} 不得降级放行`);
+      assert.deepEqual(modes, ['draft', 'rewrite', 'rewrite'], `${label} 应走满 2 次重写后中止`);
+    }
+
+    // 9. generateScript 的 targeted 定向修改模式：走局部编辑提示词（低温度 0.2、不重发整份底稿、剥离 sources）
+    const b5 = createBudgetGuard({ dir: path.join(dir, 'b5'), monthlyCapUsd: 20 });
+    let capturedReq = null;
+    const prevWithSources = { ...softOnlyScript, sources: fx.brief.sources };
+    const genRes = await generateScript({
+      apiKey: 'test-key',
+      brief: fx.brief,
+      previousScript: prevWithSources,
+      editMode: 'targeted',
+      factCheckFeedback: targetedFb,
+      injectedSources: fx.brief.sources,
+      formatVersion: 3,
+      budget: b5,
+      fetchFn: async (_url, opts) => {
+        capturedReq = JSON.parse(opts.body);
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            candidates: [{ content: { parts: [{ text: JSON.stringify(fx.script) }] } }],
+            usageMetadata: { promptTokenCount: 3000, candidatesTokenCount: 2500 },
+          }),
+        };
+      },
+    });
+    assert.equal(capturedReq.generationConfig.temperature, 0.2);
+    const sentPrompt = capturedReq.contents[0].parts[0].text;
+    assert.match(sentPrompt, /待定向修改的当前成稿 JSON/);
+    assert.match(sentPrompt, /定向修改清单/);
+    assert.equal(sentPrompt.includes('=== 底稿 ==='), false);
+    assert.equal(sentPrompt.includes('https://example.org/papers/stepwise-2024'), false);
+    assert.equal(genRes.script.sources.length, 2);
+    assert.match(buildTargetedScriptEditPrompt({ script: softOnlyScript, feedback: targetedFb }), /严禁改动任何 speaker="B"/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -1,7 +1,7 @@
 // 两版（个人版 / 公用版）共用的界面部件：封面和背景、对话条、沉浸歌词。只管画和交互，不碰播放。
-import { startWindowMode, toggleFullscreen, onModeChange, createIdleHider } from './window-mode.js';
+import { startWindowMode, toggleFullscreen, onModeChange, createIdleHider } from './window-mode.js?v=68';
 
-export const MASCOT = '/mascot.png';
+export const MASCOT = '/mascot.webp?v=1';
 
 // 先把图拉下来再换，换的瞬间不闪；拉不到就退回吉祥物 / 点阵底
 export function whenLoaded(url, done) {
@@ -87,8 +87,8 @@ export function createChatStrip({ chat, log, toggle, onChange = () => {} }) {
   const isOpen = () => chat.classList.contains('open');
   log.addEventListener('click', () => { if (!isOpen()) setOpen(true); });
   toggle.addEventListener('click', () => setOpen(!isOpen()));
-  // 点输入栏（发送、说话）不收起：聊天时对话条要开着
-  document.addEventListener('click', (event) => { if (!chat.contains(event.target) && !event.target.closest?.('.composer')) setOpen(false); });
+  // 点输入栏（发送、说话、聊天模式条）不收起：聊天时对话条要开着
+  document.addEventListener('click', (event) => { if (!chat.contains(event.target) && !event.target.closest?.('.composer-wrap, .composer')) setOpen(false); });
   return { add, setOpen, isOpen };
 }
 

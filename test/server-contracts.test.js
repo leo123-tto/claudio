@@ -388,3 +388,77 @@ test('听歌统计：心跳进账本不进流水，/api/stats 读得到，撤销
   await request('/api/events',{type:'undo_dislike',source:'button',song});
   assert.ok(!(await request('/api/bans')).body.songs.some(item=>item.title==='统计甲'));
 });
+
+test('红心 / 取消红心只沉淀喜好，不作废后台备好的节目', async()=>{
+  const real=episodeBuffer.invalidate;let calls=0;
+  episodeBuffer.invalidate=(...args)=>{calls++;return real.apply(episodeBuffer,args);};
+  try {
+    await request('/api/fav',{title:'只沉淀',artist:'甲'});
+    await request('/api/fav',{title:'只沉淀',artist:'甲',remove:true});
+    assert.equal(calls,0);
+  } finally { episodeBuffer.invalidate=real; }
+});
+
+test('/proxy 上游中途断流不打崩进程，客户端拿到的是中断的响应', async()=>{
+  const http=await import('node:http');
+  const prevFetch=globalThis.fetch;
+  globalThis.fetch=async()=>new Response(new ReadableStream({
+    start(c){c.enqueue(new Uint8Array(2048));setTimeout(()=>c.error(new Error('CDN 断流')),20);},
+  }),{status:200,headers:{'content-type':'audio/mpeg'}});
+  const srv=http.createServer(runtime.app);
+  await new Promise(r=>srv.listen(0,'127.0.0.1',r));
+  try {
+    const {port}=srv.address();
+    const outcome=await new Promise((resolve)=>{
+      const req=http.get(`http://127.0.0.1:${port}/proxy?url=${encodeURIComponent('https://m7.music.126.net/x.mp3')}`,(res)=>{
+        let bytes=0;res.on('data',d=>{bytes+=d.length;});
+        res.on('end',()=>resolve({status:res.statusCode,bytes,ended:true}));
+        res.on('error',()=>resolve({status:res.statusCode,bytes,ended:false}));
+        res.on('aborted',()=>resolve({status:res.statusCode,bytes,ended:false}));
+      });
+      req.on('error',()=>resolve({status:0,bytes:0,ended:false}));
+    });
+    assert.equal(outcome.status,200);
+    assert.ok(outcome.bytes>=2048);
+    assert.equal(outcome.ended,false,'断流时不能假装整首传完');
+  } finally {
+    globalThis.fetch=prevFetch;
+    await new Promise(r=>srv.close(r));
+  }
+});
+
+test('暂停太久 / 睡眠定时（/api/sleep）后，页面连着也不重备；真有播放动作才醒', async()=>{
+  const real=episodeBuffer.ensure;let calls=0;
+  episodeBuffer.ensure=(...args)=>{calls++;return real.apply(episodeBuffer,args);};
+  try {
+    await request('/api/sleep',{});
+    calls=0;
+    for(const callback of retryCallbacks)await callback();
+    assert.equal(calls,0,'每分钟巡检不能把睡着的后台叫醒');
+    await request('/api/playback',{deviceId:'dormant-test',deviceName:'测试',playing:true,takeover:true});
+    assert.ok(calls>=1,'报「在放」要叫醒后台补备');
+    calls=0;
+    for(const callback of retryCallbacks)await callback();
+    assert.ok(calls>=1,'醒了之后巡检照常');
+  } finally { episodeBuffer.ensure=real; }
+});
+
+test('「暂停太久」的休眠（reason: idle）在别的设备正在响时不生效；睡眠定时照睡', async()=>{
+  const real=episodeBuffer.ensure;let calls=0;
+  episodeBuffer.ensure=(...args)=>{calls++;return real.apply(episodeBuffer,args);};
+  try {
+    await request('/api/playback',{deviceId:'phone-playing',deviceName:'手机',playing:true,takeover:true});
+    const idle=await request('/api/sleep',{reason:'idle'});
+    assert.equal(idle.body.ignored,true,'手机在放，闲着的电脑不能让后台睡');
+    calls=0;
+    for(const callback of retryCallbacks)await callback();
+    assert.ok(calls>=1,'没睡，巡检照常');
+    const timer=await request('/api/sleep',{});
+    assert.notEqual(timer.body.ignored,true,'睡眠定时到点照睡');
+    calls=0;
+    for(const callback of retryCallbacks)await callback();
+    assert.equal(calls,0);
+    await request('/api/playback',{deviceId:'phone-playing',deviceName:'手机',playing:true,takeover:true});
+    assert.ok(calls>=1);
+  } finally { episodeBuffer.ensure=real; }
+});

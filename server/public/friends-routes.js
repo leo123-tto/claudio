@@ -143,7 +143,7 @@ const profileFields = (body, nick) => ({
 // ---- 老板个人版的内部口：只听本机，不挂在对外的 8091 上 ----
 const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 
-export function createOwnerApp({ friends, recommend, words, plaza = true }) {
+export function createOwnerApp({ friends, recommend, words, plaza = true, podcastStats = null }) {
   const app = express();
   app.disable('x-powered-by');
   app.use((req, res, next) => (LOOPBACK.has(req.socket.remoteAddress) ? next() : res.status(403).json({ error: 'forbidden' })));
@@ -154,8 +154,11 @@ export function createOwnerApp({ friends, recommend, words, plaza = true }) {
   const target = (req) => String(req.body?.id || '');
   const rec = (req) => String(req.body?.rec || '');
   app.get('/owner/overview', wrap(() => friends.overview(OWNER_ID)));
-  // 老板看整体数字（不看内容）：好友对数、今天推荐几首、总数、今天已播
-  app.get('/owner/stats', wrap(() => friends.stats()));
+  // 老板看整体数字（不看内容）：好友对数、今天推荐几首、总数、今天已播；以及公用版听讲匿名播放/完播聚合
+  app.get('/owner/stats', wrap(() => ({
+    ...friends.stats(),
+    ...(podcastStats ? { podcasts: podcastStats.summary() } : {}),
+  })));
   app.post('/owner/code', wrap(() => friends.createCode(OWNER_ID)));
   app.post('/owner/add', wrap((req) => ({ friend: friends.redeem(OWNER_ID, String(req.body?.code || '').replace(/\s+/g, '')) })));
   app.post('/owner/remove', wrap((req) => { friends.remove(OWNER_ID, target(req)); }));

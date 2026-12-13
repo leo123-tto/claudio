@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // 每周听讲生成命令（v3 说书式：取材 → 消化+引文比对 → 写稿+文稿检查+事实复核 → 预告注入 → 配音+哈希核对 → 安全网入库）。
 // 用法：
-//   按课程表生成下一期（周四/周六定时）：node scripts/generate-podcast.mjs --next [--domain AI|心理|管理|金融]
+//   按课程表生成下一期（周日/周二/周五定时）：node scripts/generate-podcast.mjs --next [--domain AI|心理|管理|金融]
 //   生成课程表指定一题：                node scripts/generate-podcast.mjs --topic-id <id> [--dry-run] [--quote-voice voice|narrator]
 //   使用手工核过的稿子配音入库：        node scripts/generate-podcast.mjs --topic-id <id> --id <epId> --script <script.json> --brief <brief.json> [--dry-run]
 //   手动转公开材料（旧模式）：          node scripts/generate-podcast.mjs --input <inbox文件|https://...> [--title "..."]
@@ -318,7 +318,7 @@ async function main() {
       const expectedSha = computeChaptersSha256(savedScript.chapters);
 
       log(`重配模式：复用 ${existing.id}《${existing.title}》既有台词（${savedScript.chapters.length} 章，formatVersion=${scriptFormatVersion || 'legacy'}，quoteVoice=${effectiveRevoiceQuote}），不重写稿`);
-      const finalAudioTmp = path.join(workDir, 'episode.mp3');
+      const finalAudioTmp = path.join(workDir, `episode.${String(process.env.PODCAST_AUDIO_FORMAT || 'm4a').toLowerCase() === 'mp3' ? 'mp3' : 'm4a'}`);
       const ttsRes = await synthesizeEpisodeAudio({
         chapters: savedScript.chapters,
         outputPath: finalAudioTmp,
@@ -437,7 +437,7 @@ async function main() {
 
       currentStage = '语音合成';
       log('步骤 3/4：语音合成与真实章节时间戳回填');
-      const finalAudioTmp = path.join(workDir, 'episode.mp3');
+      const finalAudioTmp = path.join(workDir, `episode.${String(process.env.PODCAST_AUDIO_FORMAT || 'm4a').toLowerCase() === 'mp3' ? 'mp3' : 'm4a'}`);
       const ttsRes = await synthesizeEpisodeAudio({
         chapters: script.chapters,
         outputPath: finalAudioTmp,
@@ -711,7 +711,7 @@ async function main() {
         episodeId,
         budget,
         onProgress: log,
-        writeFn: ({ feedback }) => generateScript({
+        writeFn: ({ feedback, previousScript = null, mode = 'draft' }) => generateScript({
           apiKey,
           brief,
           listenerBlock: profile.listenerBlock,
@@ -723,6 +723,8 @@ async function main() {
           quoteMode: quoteVoice,
           formatVersion: 3,
           factCheckFeedback: feedback,
+          previousScript,
+          editMode: mode,
           injectedSources: mergedSources,
           episodeId,
           budget,
@@ -730,6 +732,9 @@ async function main() {
       });
       scriptUsd = Math.round((scriptUsd + gateRes.cost.totalUsd) * 10000) / 10000;
       script = gateRes.script;
+      if (gateRes.lint?.downgradedErrors?.length) {
+        log(`文稿检查降级告警（共 ${gateRes.lint.downgradedErrors.length} 条）：${gateRes.lint.downgradedErrors.join('；')}`);
+      }
       log(`写稿与质量闸门通过（写稿 ${gateRes.attempts} 次，花费 $${gateRes.cost.totalUsd.toFixed(4)}）：《${script.title}》，${JSON.stringify(gateRes.lint.stats)}`);
 
       currentStage = '4/6 接下期预告与落草稿';
@@ -764,7 +769,7 @@ async function main() {
 
     currentStage = '5/6 配音';
     log(`步骤 5/6：语音合成与真实章节时间戳回填（quoteVoice=${quoteVoice}）`);
-    const finalAudioTmp = path.join(workDir, 'episode.mp3');
+    const finalAudioTmp = path.join(workDir, `episode.${String(process.env.PODCAST_AUDIO_FORMAT || 'm4a').toLowerCase() === 'mp3' ? 'mp3' : 'm4a'}`);
     const ttsRes = await synthesizeEpisodeAudio({
       chapters: script.chapters,
       outputPath: finalAudioTmp,
@@ -870,7 +875,7 @@ async function main() {
       breakdown: { researchUsd, scriptUsd, ttsUsd },
       totalUsd,
     });
-    log(`已入库：${path.join(podcastsDir, saved.id)}（formatVersion=3，publicPublish=${saved.publicPublish === true}，含 audio.mp3 / episode.json / script.json / brief.json）`);
+    log(`已入库：${path.join(podcastsDir, saved.id)}（formatVersion=3，publicPublish=${saved.publicPublish === true}，含 ${saved.audioFile || 'audio.m4a'} / episode.json / script.json / brief.json）`);
     log(`费用日志：${costLine}`);
   } finally {
     fs.rmSync(workDir, { recursive: true, force: true });

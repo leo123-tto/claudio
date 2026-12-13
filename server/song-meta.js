@@ -111,7 +111,10 @@ export function createFactStore(file) {
         ...(genre ? { genre } : {}),
       };
       fs.mkdirSync(path.dirname(file), { recursive: true });
-      fs.writeFileSync(file, JSON.stringify(all));
+      // 先写临时文件再改名：写到一半被杀（容器重启 / 内存不够）不会留下半个 JSON、把年份曲风全丢了
+      const temp = `${file}.${process.pid}.tmp`;
+      fs.writeFileSync(temp, JSON.stringify(all));
+      fs.renameSync(temp, file);
     },
     lookup(song) {
       const all = read();

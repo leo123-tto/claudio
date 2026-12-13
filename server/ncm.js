@@ -3,6 +3,7 @@
 //
 // ⚠️ 硬约束：很多歌的 /song/url 需要登录 cookie 才返回真实直链；
 //    VIP / 无版权歌即便登录也可能为 null。resolve() 拿不到时返回 playable:false。
+import { sameArtist } from './artist-match.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { ncmQuality, withFlacHeader } from './audio-quality.js';
 import { config } from './config.js';
@@ -93,9 +94,9 @@ function grantRemote() {
   markSent();
   return { ok: true };
 }
-export function startSharedLimitServer(address = config.ncm.sharedServe, { tts = null, podcasts = null } = {}) {
+export function startSharedLimitServer(address = config.ncm.sharedServe, { tts = null, ttsStatus = null, ttsWake = null, podcasts = null } = {}) {
   const guest = { search: guestSearch, songUrl: guestSongUrl, find: guestFind, lyric: guestLyric, levels: guestLevels };
-  return address ? startSlotServer(address, { grant: grantRemote, cool: coolSearch, tts, guest, podcasts }) : null;
+  return address ? startSlotServer(address, { grant: grantRemote, cool: coolSearch, tts, ttsStatus, ttsWake, guest, podcasts }) : null;
 }
 export const grantRemoteForTests = grantRemote;
 
@@ -378,6 +379,12 @@ export function isCoverTitle(title = '', artist = '') {
   const match = text.match(NAMED_ORIGINAL_RE);
   return Boolean(match && !String(artist || '').includes(match[2]));
 }
+// 听众这句话是不是要别的版本：点名了 Live / 伴奏 / 「xx版」，或者要别人唱的、翻唱、换个版本
+const OTHER_VERSION_RE = /翻唱|别人唱|别人的版本|其他人唱|别的人唱|别的版本|其他版本|换个版本|另一个版本|谁唱过|谁翻/;
+export function askedForVersion(text = '') {
+  const value = String(text || '');
+  return VERSION_RE.test(value) || OTHER_VERSION_RE.test(value);
+}
 export const VERSION_RE = /\blive\b|现场|伴奏|instrumental|off ?vocal|karaoke|\bdj\b|remix|翻自|原唱|\bcover\b|片段|铃声|加速|降调|升调|\d\.\d+x|抖音|钢琴版|女声版|男声版|[(（【\[][^)）】\]]*版[)）】\]]/i;
 
 function baseTitle(value) {
@@ -395,7 +402,7 @@ function artistKey(value) {
 function artistMatches(hitArtist, want) {
   return String(hitArtist || '').normalize('NFKC').toLowerCase().split('/')
     .map((name) => name.trim())
-    .some((name) => name.length >= 2 && (name.includes(want) || want.includes(name)));
+    .some((name) => sameArtist(name, want));
 }
 
 // 给了歌手就只认这位歌手的版本：网易云没版权的歌（比如周杰伦）搜出来全是翻唱，宁可换一首也不拿翻唱顶替。

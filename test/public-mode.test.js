@@ -436,7 +436,7 @@ test('app：申请后同一浏览器凭 httpOnly 凭据等审核；批准后刷�
     const claimSet = cookieOf(applied.setCookie, 'dj_claim');
     assert.match(claimSet, /HttpOnly/);
     assert.match(claimSet, /SameSite=Strict/);
-    assert.match(claimSet, /Path=\/api\/claim/);
+    assert.match(claimSet, /Path=\/api(?:;|$)/);
     const claim = claimSet.split(';')[0];
     assert.equal(claim, 'dj_claim=claim-1');
     // 批准前：只有状态，没有设备
@@ -470,7 +470,7 @@ test('app：申请后同一浏览器凭 httpOnly 凭据等审核；批准后刷�
     Object.assign(t.hub.claims.get('claim-3'), { status: 'approved', mid: 'mem_00000001', expired: true });
     const late = await t.req('/api/claim', { method: 'POST', cookie: 'dj_claim=claim-3' });
     assert.equal(late.data.status, 'expired');
-    assert.match(late.data.message, /7 天/);
+    assert.match(late.data.message, /30 天/);
     // 批准了但账号停用：凭据留着，说原因
     await t.req('/api/apply', { method: 'POST', body: { name: '小赵', note: '同事' } });
     t.hub.addMember('mem_00000002', { status: 'disabled' });

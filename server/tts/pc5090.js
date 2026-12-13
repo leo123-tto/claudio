@@ -152,7 +152,7 @@ async function waitForShared(task, signal, abandon) {
     released = true;
     signal?.removeEventListener('abort', release);
     task.waiters -= 1;
-    if (!task.waiters && !task.settled) {
+    if (!task.waiters && !task.keepAlive && !task.settled) {
       abandon();
       task.controller.abort(abortReason(signal));
     }
@@ -210,10 +210,10 @@ export async function ensureTunnel(cfg, { spawnFn = spawn, probe = probePort, in
 }
 
 // 开 --compile 后冷启动 103–109 秒，编译缓存被清后约 190 秒。
-export function runGpuctlEnsure(cfg, { spawnFn = spawn, timeout = 240000, signal } = {}) {
+export function runGpuctlEnsure(cfg, { spawnFn = spawn, timeout = 240000, waitSec = 10, signal } = {}) {
   throwIfAborted(signal);
   return new Promise((resolve, reject) => {
-    const gpuctl = ['gpuctl', 'ensure', 'tts', ...(cfg.noPreempt === false ? [] : ['--no-preempt']), '--wait', '10'];
+    const gpuctl = ['gpuctl', 'ensure', 'tts', ...(cfg.noPreempt === false ? [] : ['--no-preempt']), '--wait', String(waitSec)];
     let command = 'wsl.exe';
     let args = ['-e', ...gpuctl];
     if (cfg.gpuctl !== 'wsl') {
@@ -588,6 +588,7 @@ async function requestSentence(text, { cfg, style, fetchFn, signal, priority }) 
     const result = { ...mp3Audio(await readAll(res.body, signal)), ms: Date.now() - startedAt };
     throwIfAborted(signal);
     laneCooldown = null;
+    noteIdleHealth(true);
     setLaneStatus('ready');
     return result;
   } finally {
@@ -627,6 +628,7 @@ async function* requestStream(text, { cfg, style, fetchFn, signal, priority }) {
       }
     } finally { signal?.removeEventListener('abort', abort); reader.releaseLock(); }
     laneCooldown = null;
+    noteIdleHealth(true);
     setLaneStatus('ready');
   } finally {
     inflight -= 1;
@@ -702,6 +704,281 @@ export async function synthesize(text, options = {}) {
   return withXing(Buffer.concat(chunks));
 }
 
+// ---- 5090 就绪探测与不抢占异步预热（P0-4 步骤 1 & 3 + 个人版打开预热）----
+const IDLE_HEALTH_TTL_MS = 12_000;
+export const WAKE_MIN_INTERVAL_MS = 30 * 60_000;
+export const WAKE_NEGATIVE_CACHE_MS = 60_000;
+let idleHealthCache = { ready: false, at: 0 };
+let lastColdWakeAt = 0;
+let lastNegativeWake = { at: 0, result: null };
+
+function noteIdleHealth(ready, at = Date.now()) {
+  idleHealthCache = { ready: Boolean(ready), at };
+}
+
+export function resetWakeStateForTest() {
+  if (starting) {
+    starting.controller.abort();
+    starting = null;
+  }
+  laneCooldown = null;
+  lastLaneStatus = { state: 'ready', message: '' };
+  idleHealthCache = { ready: false, at: 0 };
+  lastColdWakeAt = 0;
+  lastNegativeWake = { at: 0, result: null };
+}
+
+// 解析 `gpuctl status` 真实输出：仅在游戏模式关、当前无运行档位（含 `(none)`）、无占卡登记（occupied / holders）、
+// 无 heartmula 一次性任务、无伴随档运行且无排队请求时判定整卡空闲。
+export function parseGpuctlStatus(output) {
+  const text = String(output || '');
+  const laneMatch = /^\s*current lane\s*:\s*(.+)$/im.exec(text);
+  const gameMatch = /^\s*game mode\s*:\s*(.+)$/im.exec(text);
+  const occupiedMatch = /^\s*occupied\s*:\s*(.+)$/im.exec(text);
+  const heartmulaMatch = /^\s*heartmula\s*:\s*(.+)$/im.exec(text);
+  const currentLane = (laneMatch ? laneMatch[1].trim() : '').toLowerCase();
+  const gameMode = (gameMatch ? gameMatch[1].trim() : '').toLowerCase();
+  const occupiedRaw = occupiedMatch ? occupiedMatch[1].trim() : '';
+  const occupied = occupiedRaw && !/^(none|\(none\)|无|-)$/i.test(occupiedRaw) ? occupiedRaw : '';
+  const heartmulaRaw = heartmulaMatch ? heartmulaMatch[1].trim() : '';
+  const heartmulaRunning = Boolean(heartmulaRaw && !/^(none|\(none\)|stopped|off|无|-)$/i.test(heartmulaRaw));
+  const holders = [];
+  const queueBusy = [];
+  const activeLanes = [];
+  const lines = text.split(/\r?\n/);
+  let section = '';
+  for (const line of lines) {
+    if (/^\s*holders\s*:/i.test(line)) {
+      section = 'holders';
+      const inline = line.split(':').slice(1).join(':').trim();
+      if (inline && !/^(none|无|-|\(none\))$/i.test(inline)) holders.push(inline);
+      continue;
+    }
+    if (/^\s*queue\s*:/i.test(line)) {
+      section = 'queue';
+      const inline = line.split(':').slice(1).join(':').trim();
+      if (inline && !/^(none|无|-|\(none\))$/i.test(inline)) queueBusy.push(inline);
+      continue;
+    }
+    if (/^\s*GPU memory\s*:/i.test(line)) {
+      section = 'lanes';
+      continue;
+    }
+    if (/^\s*heartmula\s*:/i.test(line)) {
+      // gpuctl 在 GPU memory 行后、档位表前打印 heartmula 行，保留 lanes 段落继续扫描各档状态
+      continue;
+    }
+    if (!line.trim() || /^\S/.test(line)) {
+      section = '';
+      continue;
+    }
+    const trimmed = line.trim();
+    if (section === 'holders') {
+      if (!/^(none|无|-|\(none\)|ensure\b)/i.test(trimmed)) holders.push(trimmed);
+    } else if (section === 'queue') {
+      if (!/^(none|无|-|\(none\)|ensure\b)/i.test(trimmed)) queueBusy.push(trimmed);
+    } else if (section === 'lanes') {
+      const m = /^(\S+)\s+(\S+)/.exec(trimmed);
+      if (m && !/^stopped$/i.test(m[2])) activeLanes.push(m[1]);
+    }
+  }
+  const laneIdle = !currentLane || ['none', '(none)', 'stopped', 'idle', '-'].includes(currentLane);
+  const gameOff = gameMode === 'off';
+  return {
+    currentLane,
+    gameMode,
+    occupied,
+    heartmulaRunning,
+    holders,
+    queueBusy,
+    activeLanes,
+    ttsAlreadyReady: currentLane === 'tts' && gameOff && !occupied && !heartmulaRunning,
+    wholeGpuIdle: gameOff && laneIdle && !occupied && !heartmulaRunning && holders.length === 0 && queueBusy.length === 0 && activeLanes.length === 0,
+  };
+}
+
+export function runGpuctlStatus(cfg, { spawnFn = spawn, timeout = 8000, signal } = {}) {
+  throwIfAborted(signal);
+  return new Promise((resolve, reject) => {
+    const gpuctl = ['gpuctl', 'status'];
+    let command = 'wsl.exe';
+    let args = ['-e', ...gpuctl];
+    if (cfg.gpuctl !== 'wsl') {
+      if (!cfg.sshHost) { reject(laneError('没配 PC5090_SSH_HOST，查不到 5090 状态', 'PC5090_TRANSPORT')); return; }
+      command = 'ssh';
+      args = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=6'];
+      if (cfg.jumpHost) args.push('-J', cfg.jumpHost);
+      args.push(cfg.sshHost, ...gpuctl);
+    }
+    let child;
+    try { child = spawnFn(command, args, { stdio: ['ignore', 'pipe', 'pipe'] }); }
+    catch (error) { reject(error); return; }
+    let output = '';
+    let settled = false;
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
+      if (error) reject(error);
+      else resolve(value);
+    };
+    child.stdout?.on('data', (d) => { output += d; });
+    child.stderr?.on('data', (d) => { output += d; });
+    const abort = () => { finish(abortReason(signal)); child.kill(); };
+    const timer = setTimeout(() => { finish(new Error('gpuctl status 超时')); child.kill(); }, timeout);
+    signal?.addEventListener('abort', abort, { once: true });
+    child.on('error', (error) => finish(error));
+    child.on('close', (code) => {
+      if (code === 0) return finish(null, output);
+      finish(new Error(lastLine(output) || `gpuctl status 退出码 ${code}`));
+    });
+  });
+}
+
+async function probeHealthCached({
+  cfg = currentPc5090Config(),
+  fetchFn = fetch,
+  probe = probePort,
+  timeout = 800,
+  cacheMs = IDLE_HEALTH_TTL_MS,
+  now = () => Date.now(),
+} = {}) {
+  const t = now();
+  if (cacheMs > 0 && idleHealthCache.at > 0 && t - idleHealthCache.at < cacheMs) {
+    return idleHealthCache.ready;
+  }
+  try {
+    if (LOOPBACK.has(new URL(cfg.baseUrl).hostname) && !(await probe(cfg.baseUrl, { timeout: 300 }))) {
+      noteIdleHealth(false, t);
+      return false;
+    }
+    const res = await fetchFn(`${cfg.baseUrl}/v1/health`, { signal: AbortSignal.timeout(timeout) });
+    const ok = Boolean(res?.ok);
+    noteIdleHealth(ok, t);
+    return ok;
+  } catch {
+    noteIdleHealth(false, t);
+    return false;
+  }
+}
+
+// 快速只读检查：5090 语音档此刻是否真正热态空闲（不开隧道、不调 gpuctl，结果短缓存 12 秒）。
+// 供老板实例 :8099 的 GET /tts/status 暴露给公用版（老板正在合成或排队时返回 false，确保老板优先）。
+export async function isIdleReady(options = {}) {
+  const memIdle = !activeCooldown() && lastLaneStatus.state === 'ready'
+    && !probing && !ensuring && !starting && !inflight && !held && !waiting.high.length && !waiting.low.length;
+  if (!memIdle) return false;
+  return probeHealthCached(options);
+}
+
+// 个人版 /api/next 专用冷态判断：只在语音档真冷着 / 不可用（starting / offline / error / 冷却中 / 未启动）时才垫通用短句；
+// 5090 正在热态合成、排队或 busy 时一律返回 false，照旧等现场口播，绝不把现念口播错换成通用短句。
+export async function isColdForFallback(options = {}) {
+  if (starting || activeCooldown()) return true;
+  const state = lastLaneStatus.state;
+  if (state === 'starting' || state === 'offline' || state === 'error') return true;
+  if (state === 'busy' || inflight > 0 || held || waiting.high.length > 0 || waiting.low.length > 0) return false;
+  return !(await probeHealthCached(options));
+}
+
+// 低优先级异步预热：5090 整卡空闲、无占卡登记、游戏模式关、距上次冷启 >30 分钟时，异步拉起语音档（绝不抢卡、绝不阻塞、绝不动 wallpaper64.exe）。
+export async function wakeIfIdle({
+  cfg = currentPc5090Config(),
+  spawnFn = spawn,
+  fetchFn = fetch,
+  probe = probePort,
+  now = () => Date.now(),
+  minIntervalMs = WAKE_MIN_INTERVAL_MS,
+  negativeCacheMs = WAKE_NEGATIVE_CACHE_MS,
+  readyAttempts = 75,
+  readyInterval = 2000,
+  source = 'public',
+  statusFn = runGpuctlStatus,
+  ensureFn = runGpuctlEnsure,
+} = {}) {
+  if (activeCooldown() || probing || ensuring || starting || inflight || held || waiting.high.length || waiting.low.length) {
+    return { ok: false, reason: 'busy' };
+  }
+  if (await isIdleReady({ cfg, fetchFn, probe, now, cacheMs: 5000 })) {
+    lastNegativeWake = { at: 0, result: null };
+    return { ok: true, state: 'already_ready' };
+  }
+  const t = now();
+  if (lastColdWakeAt > 0 && t - lastColdWakeAt < minIntervalMs) {
+    return { ok: false, reason: 'cooldown', retryAfterMs: minIntervalMs - (t - lastColdWakeAt) };
+  }
+  if (negativeCacheMs > 0 && lastNegativeWake.result && t - lastNegativeWake.at < negativeCacheMs) {
+    return { ...lastNegativeWake.result, cached: true };
+  }
+  let parsed;
+  try {
+    const raw = await statusFn(cfg, { spawnFn, timeout: 8000 });
+    parsed = parseGpuctlStatus(raw);
+  } catch (error) {
+    const neg = { ok: false, reason: 'status_unavailable', detail: error?.message || '' };
+    lastNegativeWake = { at: now(), result: neg };
+    return neg;
+  }
+  if (parsed.ttsAlreadyReady) {
+    lastNegativeWake = { at: 0, result: null };
+    // 语音档本来就开着（可能只是隧道断开）：静默探活重连隧道，不算冷启
+    void probeLane({ cfg, fetchFn, spawnFn, probe }).catch(() => {});
+    return { ok: true, state: 'already_ready' };
+  }
+  if (!parsed.wholeGpuIdle) {
+    const neg = {
+      ok: false,
+      reason: 'gpu_busy',
+      lane: parsed.currentLane || 'unknown',
+      gameMode: parsed.gameMode || 'unknown',
+      ...(parsed.occupied ? { occupied: parsed.occupied } : {}),
+    };
+    lastNegativeWake = { at: now(), result: neg };
+    return neg;
+  }
+  // 再次核对期间有没有被老板占用
+  if (activeCooldown() || probing || ensuring || starting || inflight || held || waiting.high.length || waiting.low.length) {
+    return { ok: false, reason: 'busy' };
+  }
+  lastNegativeWake = { at: 0, result: null };
+  lastColdWakeAt = now();
+  const task = {
+    controller: new AbortController(), waiters: 0, keepAlive: true, settled: false, promise: null,
+    previousStatus: getLaneStatus(),
+  };
+  const sharedSignal = task.controller.signal;
+  starting = task;
+  setLaneStatus('starting');
+  task.promise = Promise.resolve()
+    .then(() => ensureFn(cfg, { spawnFn, waitSec: 0, signal: sharedSignal }))
+    .then(() => waitReady(cfg, { fetchFn, spawnFn, probe, attempts: readyAttempts, interval: readyInterval, signal: sharedSignal }))
+    .then(
+      () => {
+        if (starting === task) {
+          laneCooldown = null;
+          noteIdleHealth(true, now());
+          setLaneStatus('ready');
+        }
+      },
+      (error) => {
+        if (starting === task && !sharedSignal.aborted) {
+          noteIdleHealth(false, now());
+          // 低优先级预热碰到占卡或瞬时失败不污染老板的前台状态，只记冷却与日志
+          if (error?.code === 'PC5090_OCCUPIED') rememberFailure(error);
+          setLaneStatus(task.previousStatus.state, task.previousStatus.message);
+          console.warn(`[5090 预热:${source}]`, error?.message || error);
+        }
+      },
+    )
+    .finally(() => {
+      task.settled = true;
+      if (starting === task) starting = null;
+    });
+  task.promise.catch(() => {});
+  return { ok: true, state: 'waking' };
+}
+
 // 公用版的一句短口播，经 8099 名额服务来要（server/ncm-shared.js）。只在老板这边闲着时顺手念：
 // 冷却中、正在合成 / 排队 / 拉起 / 探测、隧道没开，一律不念；不开隧道、不调 gpuctl，排队也排在老板后面。
 // 返回 mp3；不合适或失败返回 null，公用版就跳过口播。
@@ -710,7 +987,10 @@ export async function synthesizeIfIdle(text, { cfg = currentPc5090Config(), fetc
     && !probing && !ensuring && !starting && !inflight && !held && !waiting.high.length && !waiting.low.length;
   if (!idle()) return null;
   try {
-    if (LOOPBACK.has(new URL(cfg.baseUrl).hostname) && !(await probe(cfg.baseUrl, { timeout: 300 }))) return null;
+    if (LOOPBACK.has(new URL(cfg.baseUrl).hostname) && !(await probe(cfg.baseUrl, { timeout: 300 }))) {
+      noteIdleHealth(false);
+      return null;
+    }
     if (!idle()) return null;
     const { lead, body } = splitLead(String(text).trim());
     const controller = new AbortController();
@@ -721,6 +1001,7 @@ export async function synthesizeIfIdle(text, { cfg = currentPc5090Config(), fetc
       return part.frames ? withXing(Buffer.from(part.audio)) : null;
     } finally { if (guestLine === controller) guestLine = null; }
   } catch {
+    noteIdleHealth(false);
     return null;
   }
 }

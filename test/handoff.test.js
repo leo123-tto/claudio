@@ -65,3 +65,58 @@ test('在响的设备 30 秒没报就当它停了：别的设备暂停上报能�
   assert.equal(store.report({ deviceId: 'phone', playing: false, song: song('B'), position: 5 }).ignored, undefined);
   assert.equal(store.get().song.meta.title, 'B');
 });
+
+test('锁屏漏了通知还在响的那台：心跳（takeover:false）抢不回去，回 yield 叫它停；听众主动点的才接手', () => {
+  let t = 5_000_000;
+  const store = createHandoffStore(file(), { now: () => t });
+  const mac = { deviceId: 'mac', deviceName: 'Mac Chrome' };
+  const phone = { deviceId: 'phone', deviceName: 'iPhone Safari' };
+  store.report({ ...phone, playing: true, takeover: true, song: song('A'), position: 10 });
+  t += 2000;
+  assert.equal(store.report({ ...mac, playing: true, takeover: true, song: song('A'), position: 12 }).taken, true);
+  t += 3000;
+  const beat = store.report({ ...phone, playing: true, takeover: false, song: song('A'), position: 15 });
+  assert.equal(beat.yield, true);
+  assert.equal(beat.state.deviceId, 'mac');
+  assert.equal(store.get().deviceId, 'mac');
+  t += 1000;
+  assert.equal(store.report({ ...phone, playing: true, takeover: true, song: song('B'), position: 0 }).taken, true);
+  assert.equal(store.get().deviceId, 'phone');
+  // 老网页不带 takeover：照旧按「开始响就接手」
+  t += 1000;
+  assert.equal(store.report({ ...mac, playing: true, song: song('B'), position: 1 }).taken, true);
+});
+
+test('听讲 / 有声剧在另一台开始响：歌的进度留着，旧设备的心跳被叫停', () => {
+  let t = 6_000_000;
+  const store = createHandoffStore(file(), { now: () => t });
+  store.report({ deviceId: 'mac', deviceName: 'Mac Chrome', playing: true, takeover: true, song: song('A'), position: 40 });
+  t += 1000;
+  const claim = store.claimSound({ deviceId: 'phone', deviceName: 'iPhone Safari' });
+  assert.equal(claim.taken, true);
+  assert.equal(store.get().song.meta.title, 'A');
+  assert.equal(store.get().playing, false);
+  t += 4000;
+  assert.equal(store.report({ deviceId: 'mac', deviceName: 'Mac Chrome', playing: true, takeover: false, song: song('A'), position: 45 }).yield, true);
+});
+
+test('听讲在另一台放着：原来放歌那台被叫停后的暂停上报不改归属；续期时被别人接手了回 yield', () => {
+  let t = 7_000_000;
+  const store = createHandoffStore(file(), { now: () => t });
+  store.report({ deviceId: 'mac', deviceName: 'Mac Chrome', playing: true, takeover: true, song: song('A'), position: 40 });
+  t += 1000;
+  store.claimSound({ deviceId: 'phone', deviceName: 'iPhone Safari' });
+  t += 550;
+  assert.equal(store.report({ deviceId: 'mac', deviceName: 'Mac Chrome', playing: false, song: song('A'), position: 41 }).ignored, true);
+  assert.equal(store.get().deviceId, 'phone');
+  t += 20_000;
+  assert.equal(store.claimSound({ deviceId: 'phone', deviceName: 'iPhone Safari', renew: true }).taken, false);
+  t += 20_000;
+  // 还在续期：30 秒保护一直在
+  assert.equal(store.report({ deviceId: 'mac', deviceName: 'Mac Chrome', playing: true, takeover: false, song: song('A'), position: 41 }).yield, true);
+  // 听众在 Mac 上主动点了播放：Mac 接手；手机锁屏还在续期，回 yield
+  assert.equal(store.report({ deviceId: 'mac', deviceName: 'Mac Chrome', playing: true, takeover: true, song: song('A'), position: 41 }).taken, true);
+  t += 5000;
+  assert.equal(store.claimSound({ deviceId: 'phone', deviceName: 'iPhone Safari', renew: true }).yield, true);
+  assert.equal(store.get().deviceId, 'mac');
+});

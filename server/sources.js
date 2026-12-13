@@ -13,6 +13,7 @@
 //
 // 这里统一做：搜索排队（每个源单独的每分钟上限、间隔、冷却，老板优先，见 createPacer）、按歌名歌手时长认歌、
 // 用一次小的 Range 请求核对整曲（文件太小就当试听丢掉）和音质（FLAC 读 STREAMINFO，按实际格式标无损）。
+import { sameArtist } from './artist-match.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -131,7 +132,7 @@ export function matchHit(hits = [], { title = '', artist = '', duration = 0 } = 
     if (!want || baseTitle(hit.title) !== want) return false;
     if (wantArtists.length) {
       const got = artistNames(hit.artist);
-      if (!got.some((g) => wantArtists.some((w) => g.includes(w) || w.includes(g)))) return false;
+      if (!got.some((g) => wantArtists.some((w) => sameArtist(g, w)))) return false;
     }
     if (duration > 0 && hit.duration > 0 && Math.abs(duration - hit.duration) > 8) return false;
     return true;
@@ -257,16 +258,23 @@ export function createSourceRegistry({
         if (audio) return { id: known, title: song.title, artist: song.artist, album: song.album || '', duration: song.duration || 0, ...audio };
       }
       let lastError = null;
+      // 先搜「歌名 歌手」；音源上歌手登记的名字和我们给的不一样时这样常常一条都搜不到，再只搜歌名认一次
+      const queries = [[song.title, song.artist].filter(Boolean).join(' ')];
+      if (song.artist) queries.push(song.title);
       for (const plugin of list) {
-        let hits;
-        try {
-          hits = await search(plugin, [song.title, song.artist].filter(Boolean).join(' '), { kind, signal });
-        } catch (error) {
-          signal?.throwIfAborted();
-          lastError = error;
-          continue;
+        let hit = null;
+        for (const query of queries) {
+          let hits;
+          try {
+            hits = await search(plugin, query, { kind, signal });
+          } catch (error) {
+            signal?.throwIfAborted();
+            lastError = error;
+            break;
+          }
+          hit = matchHit(hits, song);
+          if (hit) break;
         }
-        const hit = matchHit(hits, song);
         if (!hit) continue;
         const audio = await audioFor(plugin, hit.id, { level, duration: hit.duration || song.duration, signal });
         if (!audio) continue;

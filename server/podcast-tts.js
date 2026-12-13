@@ -258,15 +258,19 @@ export function normalizeToMp3(src, dest, ffmpegBin, { mimeType = '', rawBuf = n
   ], { stdio: 'pipe' });
 }
 
-function concatMp3Files(fileList, outPath, ffmpegBin, workDir) {
+export function concatFinalAudio(fileList, outPath, ffmpegBin, workDir, { format = '' } = {}) {
   const listFile = path.join(workDir, 'concat.txt');
   const content = fileList.map((f) => `file '${String(f).replace(/'/g, "'\\''")}'`).join('\n');
   fs.writeFileSync(listFile, `${content}\n`, 'utf8');
+  const targetFormat = String(format || (/\.m4a$/i.test(String(outPath || '')) ? 'm4a' : 'mp3')).toLowerCase();
+  const codecArgs = targetFormat === 'm4a'
+    ? ['-c:a', 'aac', '-b:a', '64k', '-movflags', '+faststart']
+    : ['-c:a', 'libmp3lame', '-b:a', '128k', '-write_xing', '1'];
   execFileSync(ffmpegBin, [
     '-loglevel', 'error', '-y',
     '-f', 'concat', '-safe', '0', '-i', listFile,
     '-ar', '44100', '-ac', '1',
-    '-c:a', 'libmp3lame', '-b:a', '128k', '-write_xing', '1',
+    ...codecArgs,
     outPath,
   ], { stdio: 'pipe' });
 }
@@ -1132,7 +1136,7 @@ export async function synthesizeEpisodeAudio({
     }
   }
 
-  concatMp3Files(segmentFiles, outputPath, ffmpegBin, runDir);
+  concatFinalAudio(segmentFiles, outputPath, ffmpegBin, runDir);
   const finalRawSec = probeDurationSec(outputPath, { ffprobeBin }) || cursorSec;
   if (cursorSec > 0 && finalRawSec > 0 && Math.abs(finalRawSec - cursorSec) > 1.5) {
     const ratio = finalRawSec / cursorSec;

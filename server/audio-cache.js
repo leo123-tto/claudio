@@ -49,8 +49,10 @@ export function createAudioCache({
       const metadata = JSON.parse(fs.readFileSync(metaFor(id), 'utf8'));
       if (metadata.size !== stat.size) return null;
       if (touch) {
+        // LRU 时间记在 .json 上：不动音频本体的 mtime，否则 /media 的 ETag / Last-Modified 每次都变，
+        // 浏览器拖动时 If-Range 对不上，只好从头整首重下。
         const at = new Date(now());
-        fs.utimesSync(file, at, at);
+        fs.utimesSync(metaFor(id), at, at);
       }
       return { id, url: `/media/${id}`, file, size: stat.size, contentType: metadata.contentType || 'audio/mpeg', level: metadata.level || 'exhigh', quality: metadata.quality || null };
     } catch { return null; }
@@ -68,7 +70,10 @@ export function createAudioCache({
     const entries = names.filter((name) => name.endsWith('.audio')).flatMap((name) => {
       const id = mediaId(name.slice(0, -6));
       const entry = id && info(id);
-      return entry ? [{ ...entry, at: fs.statSync(entry.file).mtimeMs }] : [];
+      if (!entry) return [];
+      let at = 0;
+      try { at = fs.statSync(metaFor(id)).mtimeMs; } catch { /* 读不到按最旧 */ }
+      return [{ ...entry, at }];
     });
     let total = entries.reduce((sum, entry) => sum + entry.size, 0);
     for (const entry of entries.sort((a, b) => a.at - b.at)) {

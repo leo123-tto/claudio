@@ -15,6 +15,33 @@ import {
 } from './podcast-content-guard.js';
 
 export const SAFE_PODCAST_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{2,79}$/;
+export const PODCAST_SCHEDULE_NOTE = '周日、周二、周五晚更新';
+export function podcastScheduleNote() {
+  const raw = String(process.env.PODCAST_SCHEDULE_NOTE || '').trim();
+  return raw || PODCAST_SCHEDULE_NOTE;
+}
+export function audioMimeType(filePath) {
+  return /\.m4a$/i.test(String(filePath || '')) ? 'audio/mp4' : 'audio/mpeg';
+}
+function detectAudioExt(audioSource, declaredFile = '') {
+  if (typeof audioSource === 'string' && /\.m4a$/i.test(audioSource)) return 'm4a';
+  if (Buffer.isBuffer(audioSource) && audioSource.length >= 12 && audioSource.subarray(4, 8).toString('latin1') === 'ftyp') return 'm4a';
+  if (/\.m4a$/i.test(String(declaredFile || ''))) return 'm4a';
+  return 'mp3';
+}
+function resolveEpisodeAudioFile(epDir, meta = null) {
+  const candidates = [];
+  const declared = meta?.audioFile ? path.basename(String(meta.audioFile)) : '';
+  if (declared && /\.(m4a|mp3)$/i.test(declared)) candidates.push(declared);
+  for (const name of ['audio.m4a', 'audio.mp3']) {
+    if (!candidates.includes(name)) candidates.push(name);
+  }
+  for (const name of candidates) {
+    const full = path.join(epDir, name);
+    if (fs.existsSync(full)) return full;
+  }
+  return null;
+}
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const ALLOWED_RATES = new Set([0.85, 0.9, 1, 1.25, 1.5]);
 const HOST_NOTE_KINDS = new Set(['inference', 'metaphor', 'limits', 'scope']);
@@ -351,15 +378,24 @@ export function createPodcastStore({ dir = config.paths.podcasts, blocklistFile 
     return resolved;
   }
 
+  // 每次列表 / 详情都要读每期的 episode.json：按 mtime + size 记住解析和校验结果，文件没动就不重读。
+  const episodeCache = new Map();
   function readEpisodeRaw(id) {
     const epDir = episodeDir(id);
     if (!epDir) return null;
     const metaFile = path.join(epDir, 'episode.json');
-    const audioFile = path.join(epDir, 'audio.mp3');
-    if (!fs.existsSync(metaFile) || !fs.existsSync(audioFile)) return null;
-    const meta = readJsonSafe(metaFile);
-    if (!meta || !validateEpisode(meta).ok) return null;
-    return meta;
+    let st;
+    try { st = fs.statSync(metaFile); } catch { episodeCache.delete(metaFile); return null; }
+    const sig = `${st.mtimeMs}|${st.size}`;
+    let meta = episodeCache.get(metaFile)?.sig === sig ? episodeCache.get(metaFile).meta : undefined;
+    if (meta === undefined) {
+      const raw = readJsonSafe(metaFile);
+      meta = raw && validateEpisode(raw).ok ? raw : null;
+      episodeCache.set(metaFile, { sig, meta });
+    }
+    if (!meta) return null;
+    if (!resolveEpisodeAudioFile(epDir, meta)) return null;
+    return structuredClone(meta);
   }
 
   // 单源公用版读取：公用版受邀听众听同一套节目（仅显式标记 publicPublish === false 时隐藏）；
@@ -516,8 +552,8 @@ export function createPodcastStore({ dir = config.paths.podcasts, blocklistFile 
   function audioPath(id) {
     const epDir = episodeDir(id);
     if (!epDir) return null;
-    const file = path.join(epDir, 'audio.mp3');
-    return fs.existsSync(file) ? file : null;
+    const meta = readJsonSafe(path.join(epDir, 'episode.json'), null);
+    return resolveEpisodeAudioFile(epDir, meta);
   }
 
   function audioPathPublic(id) {
@@ -538,7 +574,9 @@ export function createPodcastStore({ dir = config.paths.podcasts, blocklistFile 
     const tmpDir = path.join(dir, `.tmp-${episode.id}-${crypto.randomUUID()}`);
     fs.mkdirSync(tmpDir, { recursive: true });
     try {
-      const audioDest = path.join(tmpDir, 'audio.mp3');
+      const ext = detectAudioExt(audioSource, episode.audioFile);
+      const audioName = `audio.${ext}`;
+      const audioDest = path.join(tmpDir, audioName);
       if (Buffer.isBuffer(audioSource)) {
         fs.writeFileSync(audioDest, audioSource);
       } else if (typeof audioSource === 'string' && fs.existsSync(audioSource)) {
@@ -548,7 +586,7 @@ export function createPodcastStore({ dir = config.paths.podcasts, blocklistFile 
       }
       const meta = {
         ...episode,
-        audioFile: 'audio.mp3',
+        audioFile: audioName,
         ...(script ? { scriptFile: 'script.json' } : {}),
         ...(brief ? { briefFile: 'brief.json' } : {}),
         createdAt: episode.createdAt || new Date().toISOString(),
@@ -669,13 +707,13 @@ export function createPodcastStore({ dir = config.paths.podcasts, blocklistFile 
   }
 
   // 仅个人版：从 cost.log 读取最近一次未恢复的生成失败记录（忽略 revoice），供列表底栏温和提示。
-  function lastRunFailure() {
+  function lastRunFailure(published = null) {
     const logFile = path.join(dir, 'cost.log');
     let raw = '';
     try { raw = fs.readFileSync(logFile, 'utf8'); } catch { return null; }
     const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
     if (!lines.length) return null;
-    const publishedIds = new Set(list().map((e) => e.id));
+    const publishedIds = new Set((published || list()).map((e) => e.id));
     for (let i = lines.length - 1; i >= 0; i -= 1) {
       const cols = lines[i].split('\t');
       const date = DATE_RE.test(cols[0]) ? cols[0] : '';
@@ -783,12 +821,14 @@ export function mountPodcastRoutes(app, { store = createPodcastStore() } = {}) {
 
   app.get('/api/podcasts', (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
+    const episodes = store.list();
     res.json({
       ok: true,
-      episodes: store.list(),
+      episodes,
       upcoming: store.upcoming(2),
+      scheduleNote: podcastScheduleNote(),
       audition: store.audition(),
-      lastFailure: store.lastRunFailure(),
+      lastFailure: store.lastRunFailure(episodes),
     });
   });
 
@@ -810,6 +850,7 @@ export function mountPodcastRoutes(app, { store = createPodcastStore() } = {}) {
     const file = store.audioPath(req.params.id);
     if (!file) return res.status(404).json({ ok: false, error: '音频文件不存在' });
     res.setHeader('Cache-Control', 'private, no-cache');
+    res.type(audioMimeType(file));
     res.sendFile(file);
   });
 

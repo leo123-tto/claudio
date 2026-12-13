@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import { plainText } from './tts/tags.js';
 import { LEVELS as QUALITY_LEVELS } from './quality-levels.js';
-import { SAFE_PODCAST_ID } from './podcasts.js';
+import { SAFE_PODCAST_ID, audioMimeType, podcastScheduleNote } from './podcasts.js';
 
 const MAX_BODY = 2048;
 const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
@@ -111,6 +111,7 @@ function handleGuestPodcasts(podcasts, req, res, reply) {
       ok: true,
       episodes: podcasts.listPublic(),
       upcoming: podcasts.upcomingPublic(2),
+      scheduleNote: podcastScheduleNote(),
     });
   }
   const audioMatch = /^\/guest\/podcasts\/([^/]+)\/audio$/.exec(pathname);
@@ -127,7 +128,7 @@ function handleGuestPodcasts(podcasts, req, res, reply) {
       return res.end();
     }
     const headers = {
-      'content-type': 'audio/mpeg',
+      'content-type': audioMimeType(file),
       'accept-ranges': 'bytes',
       'content-length': String(range.end - range.start + 1),
       'last-modified': stat.mtime.toUTCString(),
@@ -153,12 +154,16 @@ function handleGuestPodcasts(podcasts, req, res, reply) {
   return reply(404, { ok: false });
 }
 
-export function startSlotServer(address, { grant, cool, tts = null, guest = null, podcasts = null }) {
+export function startSlotServer(address, { grant, cool, tts = null, ttsStatus = null, ttsWake = null, guest = null, podcasts = null }) {
   const urlTimes = [];
   const { host, port } = parseAddress(address);
   const server = http.createServer((req, res) => {
     const reply = (status, body) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
     if (!LOOPBACK.has(req.socket.remoteAddress)) return reply(403, { ok: false });
+    if (req.method === 'GET' && req.url === '/tts/status') {
+      const check = ttsStatus ? Promise.resolve(ttsStatus()).catch(() => false) : Promise.resolve(Boolean(tts));
+      return check.then((ready) => reply(200, { ok: true, ttsIdleReady: Boolean(ready) }));
+    }
     if (podcasts && (req.method === 'GET' || req.method === 'HEAD') && req.url?.startsWith('/guest/podcasts')) {
       return handleGuestPodcasts(podcasts, req, res, reply);
     }
@@ -171,6 +176,14 @@ export function startSlotServer(address, { grant, cool, tts = null, guest = null
       try { body = raw ? JSON.parse(raw) : {}; } catch { return reply(400, { ok: false }); }
       if (req.url === '/slot') return reply(200, grant(body.kind === 'chat' ? 'chat' : 'background'));
       if (req.url === '/cooldown') { cool(Number(body.ms)); return reply(200, { ok: true }); }
+      if (req.url === '/tts/wake') {
+        if (!ttsWake) return reply(409, { ok: false, reason: 'disabled' });
+        return Promise.resolve(ttsWake()).catch((error) => ({ ok: false, reason: error?.message || 'error' })).then((out) => {
+          const ok = Boolean(out?.ok);
+          const status = ok ? (out.state === 'waking' ? 202 : 200) : 409;
+          reply(status, { ok, ...out });
+        });
+      }
       if (guest && req.url.startsWith('/guest/')) return handleGuest(guest, req.url, body, reply, { urlTimes });
       if (req.url === '/tts' && tts) {
         const text = String(body.text || '').trim();
@@ -280,6 +293,7 @@ export function createRemotePodcastClient(url, { fetchFn = fetch } = {}) {
       return {
         episodes: Array.isArray(data?.episodes) ? data.episodes : [],
         upcoming: Array.isArray(data?.upcoming) ? data.upcoming : [],
+        scheduleNote: typeof data?.scheduleNote === 'string' && data.scheduleNote ? data.scheduleNote : podcastScheduleNote(),
       };
     },
     async getPublic(id) {

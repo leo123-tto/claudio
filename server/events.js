@@ -57,7 +57,72 @@ export function sanitize(event) {
 }
 
 // 每条行为都带上当时的场景（工作 / 午休 / 周末…），以后同场景参考。
+// 流水只增不删（口味打分从它现算，不能截）。以前每次读都把整个文件读进内存再切，文件越长越慢越占内存；
+// 现在只记住最后几千行，文件长了只读新增的那段，重开 / 被换掉时从文件尾往回读。
+export function createTailReader(file, { keep = 5000, chunk = 256 * 1024 } = {}) {
+  // partial 存原始字节：写到一半的行可能断在一个汉字中间，先转字符串会变成乱码
+  let ino = -1, size = 0, lines = [], partial = Buffer.alloc(0), head = '';
+  function readRange(fd, start, end) {
+    const buf = Buffer.alloc(Math.max(0, end - start));
+    let off = 0;
+    while (off < buf.length) {
+      const n = fs.readSync(fd, buf, off, buf.length - off, start + off);
+      if (n <= 0) break;
+      off += n;
+    }
+    return buf.subarray(0, off);
+  }
+  // 开头 64 字节当指纹：同一个 inode 被原地整个重写（不是追加）时它会变
+  const headOf = (fd, st) => readRange(fd, 0, Math.min(64, st.size)).toString('hex');
+  function split(buf) {
+    const out = [];
+    let from = 0;
+    for (let i = buf.indexOf(10); i !== -1; i = buf.indexOf(10, from)) {
+      if (i > from) out.push(buf.subarray(from, i).toString('utf8'));
+      from = i + 1;
+    }
+    return { out, rest: Buffer.from(buf.subarray(from)) };
+  }
+  function reload(fd, st) {
+    let pos = st.size, newlines = 0;
+    const chunks = [];
+    while (pos > 0 && newlines <= keep) {
+      const start = Math.max(0, pos - chunk);
+      const buf = readRange(fd, start, pos);
+      chunks.unshift(buf);
+      for (let i = buf.indexOf(10); i !== -1; i = buf.indexOf(10, i + 1)) newlines += 1;
+      pos = start;
+    }
+    let all = Buffer.concat(chunks);
+    if (pos > 0) all = all.subarray(all.indexOf(10) + 1); // 第一行是半截
+    const { out, rest } = split(all);
+    lines = out.slice(-keep);
+    partial = rest;
+  }
+  return {
+    lines(limit) {
+      const st = fs.statSync(file);
+      const fd = fs.openSync(file, 'r');
+      try {
+        const sig = headOf(fd, st);
+        if (st.ino !== ino || st.size < size || (size > 0 && sig.slice(0, head.length) !== head)) {
+          reload(fd, st);
+        } else if (st.size > size) {
+          const { out, rest } = split(Buffer.concat([partial, readRange(fd, size, st.size)]));
+          partial = rest;
+          lines.push(...out);
+          if (lines.length > keep) lines = lines.slice(-keep);
+        }
+        head = sig;
+      } finally { fs.closeSync(fd); }
+      ino = st.ino; size = st.size;
+      return lines.slice(-Math.min(limit, keep));
+    },
+  };
+}
+
 export function createEventStore(file = path.join(config.paths.cache, 'listening-events.jsonl'), { scene = () => currentScene().key } = {}) {
+  const tail = createTailReader(file);
   return {
     file,
     append(event) {
@@ -70,10 +135,7 @@ export function createEventStore(file = path.join(config.paths.cache, 'listening
     },
     read(limit = 5000) {
       try {
-        return fs.readFileSync(file, 'utf8')
-          .split('\n')
-          .filter(Boolean)
-          .slice(-Math.max(1, limit))
+        return tail.lines(Math.max(1, limit))
           .map((line) => { try { return JSON.parse(line); } catch { return null; } })
           .filter(Boolean);
       } catch (error) {

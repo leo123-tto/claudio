@@ -10,8 +10,8 @@ import { toneFor, toneKey, tonePrompt } from '../tone.js';
 import { loadPersona, personaMode, personaNow } from '../persona.js';
 import { stripTags } from '../tts/tags.js';
 import { wholeSentences } from './voice.js';
-import { callLocalRaw, buildLocalBody } from '../llm/local.js';
-import { extractJson } from '../llm/normalize.js';
+import { callLocalRaw, callLocalStream, buildLocalBody } from '../llm/local.js';
+import { extractJson, extractSayValue, extractClosedPlayItems } from '../llm/normalize.js';
 import { backgroundText, mentionableText } from '../notebook.js';
 import { maxStage, relationText, stageFromPlays } from '../familiarity.js';
 import { chatModeRules } from '../chat-mode.js';
@@ -103,23 +103,27 @@ export function relationStage(memory = {}) {
 export const friendName = (name) => String(name || '').replace(/[#<>`{}[\]]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 12);
 
 // 这份提示词只含这一位朋友自己的数据（memory 是 ta 的）：不带老板的任何信息，也不带别的朋友的。
+// 段落按「变化从慢到快」排列（人设 → 称呼/关系/稳定背景/红心抽样/歌单 → 时段语气 → 往事/最近放过/最近对话 → 此刻分钟 → 本次任务/听众刚说），
+// 避免每分钟都在变的 ## 此刻 放在开头击穿盒子大模型的前缀缓存（实测可让 TTFT 提速 3–6 倍）。
 // name：hub 里 ta 的名字；extension：这位朋友自己打开了本地语气扩展才传 readToneExtension() 的结果（驾驶模式永远不用）。
 // intro：{title, artist} 给已经选好的这首写开场口播（后台报幕），不选歌、不聊天
 // notes：这次允许她挑的可提往事（已经滤过敏感 / 别再提 / 没挂歌的）；relation：{stage}
 export function buildPrompt({ persona, text, auto, memory, bound, hour, drive = false, tone = null, intro = null, name = '', extension = null, at = Date.now(), notes = [], relation = null, chatMode = false }) {
   const theTone = tone || publicTone({ at, hour, drive });
-  const mode = personaMode({ toneKey: theTone.key, now: beijingClock(at, hour), text: intro ? '' : text });
+  const bjNow = beijingClock(at, hour);
+  const mode = personaMode({ toneKey: theTone.key, now: bjNow, text: intro ? '' : text });
   const who = friendName(name);
   const relationState = relation?.stage ? relation : { stage: relationStage(memory) };
-  const lines = [persona.trim(), '', '## 此刻', nowLine(at, hour), '', personaNow(mode), '',
-    tonePrompt(theTone, { extension: drive ? null : extension, now: beijingClock(at, hour) }), '',
-    '## 这位朋友', who ? `称呼：${who}（偶尔叫一声，别每句都叫）。` : '',
+  // ---- 稳定前缀（不随分钟变化，高命中盒子 KV 前缀缓存）----
+  const lines = [
+    persona.trim(),
+    '',
+    '## 这位朋友',
+    who ? `称呼：${who}（偶尔叫一声，别每句都叫）。` : '',
     // 关系只决定怎么说话：变化慢，放前面，帮盒子复用前缀缓存
-    '## 你们的关系（决定怎么说话，不要说出来）', relationText(relationState)].filter(Boolean);
-  if (notes.length) {
-    lines.push('', '## 可提往事（这次能不能提起旧事，只看这里）', mentionableText(notes),
-      '规则：一整期最多提一件，而且必须和这次要放的歌是同一件事（那条挂的歌就在你要放的歌里）；只能从上面挑，挑不到就不提，绝不编。不提就 memoryRef=null。');
-  }
+    '## 你们的关系（决定怎么说话，不要说出来）',
+    relationText(relationState),
+  ].filter(Boolean);
   const background = backgroundText(activeNotes(memory.notes), { limit: 12 });
   if (background) lines.push('', '## 她记得的事（稳定背景，用来更懂人；不要拿来当口播开场梗）', background);
   const taste = memory.taste;
@@ -127,14 +131,22 @@ export function buildPrompt({ persona, text, auto, memory, bound, hour, drive = 
     lines.push('', '## 听众网易云里喜欢的歌（抽样）', taste.likes.slice(0, 30).map((s) => `- ${s.title} / ${s.artist}`).join('\n'));
   }
   if (taste?.playlists?.length) lines.push('', '## 听众自建歌单名', taste.playlists.join('、'));
+  if (!bound) lines.push('', '## 注意', '听众没登录网易云：VIP 歌只能听 30 秒试听，会被跳过。多挑免费能完整播放的歌（独立、民谣、纯音乐、老歌里常有）。');
+  // 时段语气档和人格子模式按数小时切换，排在稳定背景之后、分钟级变化之前
+  lines.push('', tonePrompt(theTone, { extension: drive ? null : extension, now: bjNow }), '', personaNow(mode));
+  // ---- 动态后缀（随每首歌 / 每轮对话 / 每分钟变化）----
+  if (notes.length) {
+    lines.push('', '## 可提往事（这次能不能提起旧事，只看这里）', mentionableText(notes),
+      '规则：一整期最多提一件，而且必须和这次要放的歌是同一件事（那条挂的歌就在你要放的歌里）；只能从上面挑，挑不到就不提，绝不编。不提就 memoryRef=null。');
+  }
   if (memory.recent?.length) {
     lines.push('', '## 最近放过（别重复）', memory.recent.slice(-15).map((s) => `- ${s.title} / ${s.artist}`).join('\n'));
   }
-  if (!bound) lines.push('', '## 注意', '听众没登录网易云：VIP 歌只能听 30 秒试听，会被跳过。多挑免费能完整播放的歌（独立、民谣、纯音乐、老歌里常有）。');
   if (memory.turns?.length) {
     lines.push('', '## 最近对话', memory.turns.map((t) => `${t.role === 'user' ? '听众' : 'DJ'}：${t.text}`).join('\n'));
   }
   if (drive) lines.push('', DRIVE_PROMPT);
+  lines.push('', '## 此刻', nowLine(at, hour));
   if (intro) {
     const song = `《${String(intro.title || '').slice(0, 80)}》 / ${String(intro.artist || '').slice(0, 80)}`;
     lines.push('', '## 这次的任务', `不选歌，也不聊天。下一首已经定了：${song}。只给它写一段开场口播，输出 {"say":"…"} 一个字段，其余字段都不要。`);
@@ -186,9 +198,13 @@ export function createBrain({
   waitMs = 20_000,
   personaFile,
   fetchFn = fetch,
-  call = callLocalRaw,
+  call = null,
+  callStream = null,
   sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
 }) {
+  const rawCall = call || callLocalRaw;
+  // 调用方显式传入自定义 call（如单测）且未传 callStream 时走 rawCall；线上默认走流式 callLocalStream
+  const streamCall = callStream || (call ? null : callLocalStream);
   const gate = createGate();
   // 开头是两版共用的 Vera 人格核心（永远不读个人版的 user/persona.md），后面是公用版规则和输出契约
   const persona = `${loadPersona({ file: null }).body}\n\n${fs.readFileSync(personaFile, 'utf8').trim()}`;
@@ -213,17 +229,54 @@ export function createBrain({
     return true;
   }
 
-  async function ask(input) {
+  async function ask(input, { onSay = null, onPlay = null } = {}) {
     return gate.run(async () => {
       if (!(await waitForRoom())) throw new BrainBusyError();
       const prompt = buildPrompt({ persona, ...input });
-      const raw = await call(prompt, {
-        baseUrl,
-        model,
-        timeout: 60_000,
-        getApiKey: () => apiKey,
-        buildBody: (p, opts) => buildLocalBody(p, { ...opts, maxTokens: 700 }),
-      });
+      let raw;
+      if (streamCall) {
+        let sayEmitted = false;
+        let emittedPlays = 0;
+        raw = await streamCall(prompt, {
+          baseUrl,
+          model,
+          timeout: 60_000,
+          getApiKey: () => apiKey,
+          buildBody: (p, opts) => buildLocalBody(p, { ...opts, stream: true, maxTokens: 700 }),
+          onText: (_delta, fullText) => {
+            if (onSay && !sayEmitted) {
+              const rawSay = extractSayValue(fullText);
+              if (rawSay !== null) {
+                sayEmitted = true;
+                const sayTagged = String(rawSay).trim().slice(0, 600);
+                const say = cleanSay(sayTagged);
+                if (say) {
+                  try { onSay({ say, sayTagged }); } catch { /* 回调异常不打断流 */ }
+                }
+              }
+            }
+            if (onPlay && !/"intent"\s*:\s*"(?:chat|control)"/.test(fullText)) {
+              const items = extractClosedPlayItems(fullText);
+              while (emittedPlays < items.length && emittedPlays < 4) {
+                const item = items[emittedPlays++];
+                const title = String(item?.title || '').trim().slice(0, 80);
+                const artist = String(item?.artist || '').trim().slice(0, 80);
+                if (title) {
+                  try { onPlay({ title, artist }); } catch { /* 回调异常不打断流 */ }
+                }
+              }
+            }
+          },
+        });
+      } else {
+        raw = await rawCall(prompt, {
+          baseUrl,
+          model,
+          timeout: 60_000,
+          getApiKey: () => apiKey,
+          buildBody: (p, opts) => buildLocalBody(p, { ...opts, maxTokens: 700 }),
+        });
+      }
       const obj = extractJson(raw);
       if (!obj) throw new Error('DJ 回复格式不对');
       return normalizeReply(obj);
@@ -247,7 +300,7 @@ export function createBrain({
     if (!(await idle(waitMs))) return null;
     return gate.run(async () => {
       const prompt = buildPrompt({ persona, ...input, auto: true });
-      const raw = await call(prompt, {
+      const raw = await rawCall(prompt, {
         baseUrl,
         model,
         timeout: 30_000,
@@ -264,7 +317,7 @@ export function createBrain({
   async function judge(prompt, { waitMs = 0 } = {}) {
     if (!(await idle(waitMs))) return null;
     return gate.run(async () => {
-      const raw = await call(prompt, {
+      const raw = await rawCall(prompt, {
         baseUrl,
         model,
         timeout: 20_000,

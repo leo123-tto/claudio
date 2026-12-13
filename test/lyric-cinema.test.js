@@ -252,7 +252,23 @@ test('样式防回归：无全局 body::before 点阵污染、含 3D 景深层�
   assert.ok(css.includes('::-webkit-scrollbar-thumb'), '包含自定义深浅色细滚动条，消除 Windows 白色粗滚动条');
 });
 
-test('公用版静态 html/js/css 响应带 Cache-Control: no-cache, no-store，避免浏览器或 CDN 吃旧版缓存', () => {
+test('公用版静态缓存策略：HTML 保持 no-cache 协商、匹配内容哈希的 ?v= 走强缓存 immutable、无版本或旧版本回落 no-cache', async () => {
+  const { applyStaticCacheHeaders } = await import('../server/static-cache.js');
+  const runHeader = (filePath, url, expectedVersion = '') => {
+    const headers = {};
+    applyStaticCacheHeaders(
+      { setHeader: (k, v) => { headers[k.toLowerCase()] = v; } },
+      filePath,
+      { url },
+      { expectedVersion },
+    );
+    return headers['cache-control'];
+  };
+  assert.equal(runHeader('/web/index.html', '/'), 'no-cache');
+  assert.equal(runHeader('/web/styles.css', '/styles.css?v=abcd1234', 'abcd1234'), 'public, max-age=31536000, immutable');
+  assert.equal(runHeader('/web/styles.css', '/styles.css?v=stale000', 'abcd1234'), 'no-cache');
+  assert.equal(runHeader('/web/styles.css', '/styles.css'), 'no-cache');
+  assert.equal(runHeader('/web/public.js', '/public.js?v=abcd1234', 'abcd1234'), 'public, max-age=31536000, immutable');
   const src = fs.readFileSync(new URL('../server/public/app.js', import.meta.url), 'utf8');
-  assert.ok(/\\.\(html\|js\|css\)/.test(src) && src.includes("'Cache-Control', 'no-cache, no-store, must-revalidate'"), '公用版静态 html/js/css 必须强制 no-cache, no-store 防止 CDN 覆盖');
+  assert.ok(src.includes('createWebAssets') && src.includes('applyStaticCacheHeaders'), '公用版静态服务必须接入内容哈希版本化与统一缓存头策略');
 });

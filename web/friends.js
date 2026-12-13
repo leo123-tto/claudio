@@ -1,9 +1,9 @@
-// 好友互荐和广场（两版共用的界面）：好友 / 广场面板、推荐给谁（第一个是广场）、「来自 XX」、广场新推荐的提示条。
+// 好友互荐和广场（两版共用的界面）：嵌入音乐目录「好友」一栏（好友 / 广场二级分段）、推荐给谁（第一个是广场）、「来自 XX」、广场新推荐提示条。
 // 播放引擎换歌时发 claudio:now（detail = 正在放的歌，带 rec / plaza 就是推荐来的），这里跟着更新；
-// 「最近听过」里的 .rec-btn 也走这里。公用版推荐只送歌的 id（服务端从自己的记录里取歌的信息），个人版送整首歌的信息。
+// 「最近听过 / 队列」里的 .rec-btn 也走这里。公用版推荐只送歌的 id（服务端从自己的记录里取歌的信息），个人版送整首歌的信息。
 // 要插队来听时发 claudio:insert（{ kind: 'friend' | 'plaza', id }），广场有新推荐时发 claudio:plaza-prompt（念一句「要听吗」），
 // 两件事由播放引擎（app.js / public.js）做。
-import { showToast } from './toast.js';
+import { showToast } from './toast.js?v=68';
 
 const $ = (id) => document.getElementById(id);
 const PLAZA = 'plaza';
@@ -44,30 +44,39 @@ const button = (text, cls, fn) => {
 };
 function say(id, text, kind = '') {
   const node = $(id);
+  if (!node) return;
   node.textContent = text;
   node.className = `result${kind ? ` ${kind}` : ''}`;
 }
 
-function open(id) { $(id).classList.remove('hidden'); }
-function close(id) { $(id).classList.add('hidden'); }
+function openModal(id) { $(id)?.classList.remove('hidden'); }
+function closeModal(id) { $(id)?.classList.add('hidden'); }
+function closeMusicLib() { globalThis.claudioMusicLib?.close?.(); }
 
 // ---- 正在放 ----
 function paintNow() {
-  $('recBtn').disabled = !now?.id;
+  if ($('recBtn')) $('recBtn').disabled = !now?.id;
   const from = now?.rec?.from || now?.plaza?.from;
-  $('recFrom').classList.toggle('hidden', !from);
-  $('recFrom').textContent = from ? `来自 ${from}` : '';
+  if ($('recFrom')) {
+    $('recFrom').classList.toggle('hidden', !from);
+    $('recFrom').textContent = from ? `来自 ${from}` : '';
+  }
 }
 
-// ---- 好友面板 ----
+// ---- 好友与广场列表 ----
 const SENT = { sent: '已送达', played: '已播', expired: '过期了', unplayable: '对方放不了' };
 const RECEIVED = { new: '待插队', held: '等你点', played: '已播', expired: '过期了', unplayable: '放不了' };
 const insert = (kind, id) => window.dispatchEvent(new CustomEvent('claudio:insert', { detail: { kind, id } }));
 
-function songLine(rec, extra) {
+function songLine(rec, extra, { avatarName = '' } = {}) {
   const li = el('li');
+  if (avatarName) {
+    const av = el('span', 'rec-avatar', String(avatarName).trim().slice(0, 1) || '友');
+    av.setAttribute('aria-hidden', 'true');
+    li.append(av);
+  }
   const text = el('div', 'rec-text');
-  text.append(el('span', '', `${rec.song.title}${rec.song.artist ? ` · ${rec.song.artist}` : ''}`));
+  text.append(el('span', 'rec-song', `${rec.song.title}${rec.song.artist ? ` · ${rec.song.artist}` : ''}`));
   text.append(el('span', 'dim', extra));
   if (rec.note) text.append(el('span', 'rec-note', `「${rec.note}」`));
   li.append(text);
@@ -76,6 +85,7 @@ function songLine(rec, extra) {
 
 function render() {
   const v = view;
+  if (!v) return;
   $('friendNick').value = v.me.nick || '';
   $('friendNick').placeholder = v.me.name;
   for (const b of $('friendAccept').querySelectorAll('button')) b.setAttribute('aria-checked', String((b.dataset.value === 'on') === v.me.accept));
@@ -100,8 +110,8 @@ function render() {
   const inbox = $('recInbox');
   inbox.textContent = '';
   for (const r of v.inbox) {
-    const li = songLine(r, `${r.from.name} · ${RECEIVED[r.status] || ''}`);
-    if (r.status === 'new' || r.status === 'held') li.append(button('听', 'btn-line', () => { insert('friend', r.id); close('friendsBackdrop'); }));
+    const li = songLine(r, `${r.from.name} · ${RECEIVED[r.status] || ''}`, { avatarName: r.from.name });
+    if (r.status === 'new' || r.status === 'held') li.append(button('听', 'btn-line rec-listen', () => { insert('friend', r.id); closeMusicLib(); }));
     else if (r.liked) li.append(el('span', 'liked', '♥'));
     else if (r.status !== 'unplayable') li.append(button('好听', 'btn-line', async () => { await act('like', { rec: r.id }); }));
     inbox.append(li);
@@ -142,11 +152,12 @@ const ago = (at) => {
 };
 function renderPlaza() {
   const v = plazaView;
+  if (!v) return;
   const list = $('plazaList');
   list.textContent = '';
   for (const p of v.posts) {
-    const li = songLine(p, `${p.from.name} · ${ago(p.at)}`);
-    li.append(button(p.heard ? '再听' : '听', 'btn-line', () => { insert(PLAZA, p.id); close('friendsBackdrop'); }));
+    const li = songLine(p, `${p.from.name} · ${ago(p.at)}`, { avatarName: p.from.name });
+    li.append(button(p.heard ? '再听' : '听', 'btn-line rec-listen', () => { insert(PLAZA, p.id); closeMusicLib(); }));
     list.append(li);
   }
   $('plazaEmpty').classList.toggle('hidden', v.posts.length > 0);
@@ -169,11 +180,15 @@ async function loadPlaza() {
   } catch (error) { say('friendMsg', error.message, 'error'); }
 }
 function showTab(name) {
-  tab = name;
-  for (const b of $('friendsTabs').querySelectorAll('button')) b.setAttribute('aria-checked', String(b.dataset.value === name));
-  $('friendsPane').classList.toggle('hidden', name !== 'friends');
-  $('plazaPane').classList.toggle('hidden', name !== PLAZA);
-  if (name === PLAZA) loadPlaza(); else load();
+  tab = name === PLAZA && plazaOn ? PLAZA : 'friends';
+  for (const b of $('friendsTabs').querySelectorAll('button')) {
+    const on = b.dataset.value === tab;
+    b.setAttribute('aria-selected', String(on));
+    b.setAttribute('aria-checked', String(on));
+  }
+  $('friendsPane').classList.toggle('hidden', tab !== 'friends');
+  $('plazaPane').classList.toggle('hidden', tab !== PLAZA);
+  if (tab === PLAZA) loadPlaza(); else load();
 }
 
 // 每分钟看一眼广场：有别人新推荐的（20 分钟以内、没提示过）就弹一条「XX 推荐了《Y》 · 听」，再让引擎念一句「要听吗」。
@@ -217,7 +232,9 @@ function openRecommend(song) {
   say('recMsg', '');
   $('recSend').disabled = true;
   $('recPick').textContent = '';
-  open('recBackdrop');
+  const fromLib = Boolean($('musicLibBackdrop') && !$('musicLibBackdrop').classList.contains('hidden'));
+  globalThis.claudioShell?.syncBackLabel?.($('recBackdrop'), fromLib ? '目录' : '');
+  openModal('recBackdrop');
   Promise.all([api('/api/friends'), plazaOn ? api('/api/plaza').catch(() => null) : null]).then(([v, pz]) => {
     view = v;
     const usable = v.friends.filter((f) => f.accept);
@@ -243,7 +260,7 @@ function openRecommend(song) {
       $('recPick').append(b);
     }
     if (pz) say('recMsg', '');
-    else if (!v.friends.length) say('recMsg', '还没有好友。在「好友」里互加好友码。');
+    else if (!v.friends.length) say('recMsg', '还没有好友。在目录「好友」里互加好友码。');
     else if (!usable.length) say('recMsg', '好友都暂时不接收推荐。');
     else if (v.dayLeft <= 0) say('recMsg', '今天的推荐用完了，明天再来。');
     else say('recMsg', `今天还能推荐 ${v.dayLeft} 首`);
@@ -263,7 +280,7 @@ async function sendRecommend() {
     const pending = (out.rec || out.post)?.noteState === 'pending';
     say('recMsg', toPlaza ? (pending ? '推荐到广场了，附言检查过了大家才看得到。' : '推荐到广场了。')
       : (pending ? '推荐出去了，附言检查过了才给对方看。' : '推荐出去了。'), 'ok');
-    setTimeout(() => close('recBackdrop'), 1200);
+    setTimeout(() => closeModal('recBackdrop'), 1200);
   } catch (error) {
     say('recMsg', error.message, 'error');
     $('recSend').disabled = false;
@@ -280,19 +297,55 @@ export function initFriends({ mode: m = 'public', plaza = false } = {}) {
     pollPlaza(true);
     setInterval(() => { if (document.visibilityState === 'visible' || document.body.classList.contains('playing')) pollPlaza(); }, PLAZA_POLL_MS);
   }
+  now = globalThis.claudioNowSong || null;
   window.addEventListener('claudio:now', (event) => { now = event.detail || null; paintNow(); });
   paintNow();
-  $('recBtn').addEventListener('click', () => openRecommend(now));
-  $('friendsBtn').addEventListener('click', () => { say('friendMsg', ''); $('friendCode').value = ''; $('myCode').classList.add('hidden'); open('friendsBackdrop'); showTab(tab); });
-  // 「最近听过」里每首后面的推荐键
+  $('recBtn')?.addEventListener('click', () => openRecommend(now));
+
+  const onShown = () => {
+    say('friendMsg', '');
+    if ($('friendCode')) $('friendCode').value = '';
+    $('myCode')?.classList.add('hidden');
+    showTab(tab);
+  };
+  const openFriends = ({ subtab = '' } = {}) => {
+    if (subtab === PLAZA && plazaOn) tab = PLAZA;
+    else if (subtab === 'friends') tab = 'friends';
+    globalThis.claudioMusicLib?.open?.('friends');
+  };
+  globalThis.claudioFriends = {
+    open: openFriends,
+    close: closeMusicLib,
+    onShown,
+    refresh: () => showTab(tab),
+    showSubtab: (name) => showTab(name),
+  };
+
+  // 若目录先加载并记住停在「好友」栏，初始化完立刻载入数据
+  if ($('friendsRoot') && !$('friendsRoot').classList.contains('hidden')) {
+    onShown();
+  }
+
+  // 「最近听过 / 队列」里每首后面的推荐键
   document.addEventListener('click', (event) => {
     const b = event.target.closest?.('.rec-btn');
     if (!b) return;
     try { openRecommend(JSON.parse(b.dataset.song)); } catch { /* 坏数据不理 */ }
   });
-  for (const id of ['friendsBackdrop', 'recBackdrop']) {
-    $(id).addEventListener('click', (event) => { if (event.target === $(id) || event.target.closest('[data-close]')) close(id); });
-  }
+
+  $('recBackdrop')?.addEventListener('click', (event) => {
+    if (event.target === $('recBackdrop') || event.target.closest('[data-close]')) {
+      closeModal('recBackdrop');
+    }
+  });
+  document.addEventListener('keydown', (event) => {
+    if (event.defaultPrevented || event.key !== 'Escape') return;
+    if ($('recBackdrop') && !$('recBackdrop').classList.contains('hidden')) {
+      event.preventDefault();
+      closeModal('recBackdrop');
+    }
+  });
+
   $('recSend').addEventListener('click', sendRecommend);
   $('myCodeBtn').addEventListener('click', async () => {
     try {
@@ -322,4 +375,3 @@ export function initFriends({ mode: m = 'public', plaza = false } = {}) {
     b.addEventListener('click', () => act('profile', { insert: b.dataset.value === 'on' }));
   }
 }
-

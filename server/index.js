@@ -4,6 +4,7 @@
 import http from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
@@ -51,7 +52,11 @@ import {
   cooldownError as pc5090CooldownError,
   probeLane as probeTtsLane,
   synthesizeIfIdle as synthesizeGuestLine,
+  isIdleReady as isPc5090IdleReady,
+  isColdForFallback as isPc5090ColdForFallback,
+  wakeIfIdle as wakePc5090IfIdle,
 } from './tts/pc5090.js';
+import { createVoicePack, applyPersonalColdFallback } from './voice-pack.js';
 import * as state from './state.js';
 import { startWeather, getCached as getWeather } from './weather.js';
 import { startScheduler } from './scheduler.js';
@@ -110,6 +115,9 @@ import { stripTags } from './tts/tags.js';
 import { readToneExtension, toneFor, toneKey, ttsText } from './tone.js';
 import { applyTalk, createTalkTracker, createTodayFile, effectiveTalk, hourKeyOf, speakReasons, talkAck, talkFromText } from './talk.js';
 import { createPodcastStore, mountPodcastRoutes } from './podcasts.js';
+import { createDramaStore, mountDramaRoutes } from './dramas.js';
+import { createCompressionMiddleware } from './http-compress.js';
+import { applyStaticCacheHeaders, createWebAssets } from './static-cache.js';
 
 // CLAUDIO_PROMPT_LOG=1 才记提示词和回复（只在数据目录、0600、留 3 天），见 server/prompt-log.js
 const promptLog = createPromptLog();
@@ -128,14 +136,22 @@ const app = express();
 // Tailscale serve 从本机转发过来时，req.ip 取它带的真实来源；直接从外面来的请求不信这个头。
 app.set('trust proxy', 'loopback');
 const remoteAcks = createAckWaiter();
+app.use(createCompressionMiddleware());
 app.use(express.json({ limit: '8mb' }));
-// 前端：html/js/css 一律 no-store，避免浏览器吃旧缓存导致"改了不生效"（文件很小，重取无压力）
+// 静态资源缓存与自动内容哈希 ?v=：HTML 走 no-cache（保留弱 ETag 协商 304）；带匹配内容哈希 ?v= 的 JS/CSS/图片走强缓存 immutable；不带或过期 ?v= 走 no-cache
+const webAssets = createWebAssets(config.paths.web);
+// 首屏：boot.js 要先等 /api/mode 才去拿 app.js 和它的十几个模块（一串排队）。这里让浏览器一开始就并行预取。
+const PERSONAL_PRELOADS = () => ['boot.js', 'app.js', 'airplay.js', 'player-actions.js', 'transitions.js', 'lyrics.js',
+  'lyric-cinema.js', 'ui.js', 'scrubber.js', 'side.js', 'voice-stream.js', 'interruption.js', 'handoff.js']
+  .map((f) => `<link rel="modulepreload" href="${webAssets.urlOf(`/${f}`)}" />`).join('\n    ');
+app.get(['/', '/index.html'], webAssets.sendHtml('index.html', { extraHead: PERSONAL_PRELOADS }));
+app.get(['/notebook', '/notebook.html'], webAssets.sendHtml('notebook.html'));
+app.use(webAssets.serveVersionedJs);
 app.use(express.static(config.paths.web, {
-  setHeaders: (res, p) => { if (/\.(html|js|css)$/.test(p)) res.setHeader('Cache-Control', 'no-store'); },
+  index: false,
+  setHeaders: (res, p) => applyStaticCacheHeaders(res, p, res.req, { expectedVersion: webAssets.versionOfFile(p) }),
 }));
 app.use('/tts', express.static(config.paths.cacheTts)); // 合成的语音
-// 「Vera 的笔记本」：一个页面，四栏记忆，能看能改能删
-app.get('/notebook', (_req, res) => res.sendFile(path.join(config.paths.web, 'notebook.html')));
 
 const favoritesStore = createFavoritesStore({
   file: path.join(config.paths.user, 'favorites.md'),
@@ -170,10 +186,12 @@ function refreshTasteDigest() {
   }
 }
 
-function noteTasteChanged({ rebuild = true } = {}) {
+// keepBuffer：红心 / 取消红心只沉淀喜好，后台备好的节目照放（2026-12-12 老板定）；不喜欢、禁播照旧作废重备。
+function noteTasteChanged({ rebuild = true, keepBuffer = false } = {}) {
   refreshTasteDigest();
-  episodeBuffer.invalidate();
   filler.invalidate();
+  if (keepBuffer) return;
+  episodeBuffer.invalidate();
   if (rebuild) ensureNext();
 }
 
@@ -269,8 +287,25 @@ function talkStamp(at = Date.now()) {
 // 以前只看 WS，锁屏久了后台就不备节目，下一期领不到，歌放完就断了）
 let lastPlayerContact = 0;
 const PLAYER_GRACE_MS = 10 * 60 * 1000;
-const notePlayer = () => { lastPlayerContact = Date.now(); };
-function someoneListening() { return clients.size > 0 || Date.now() - lastPlayerContact < PLAYER_GRACE_MS; }
+// 睡眠定时到点 / 暂停太久（网页 POST /api/sleep）：页面还连着也算没人在听，后台不补备、不重备过期节目，
+// 每分钟的巡检和作废重备也不把它叫醒；直到真有播放动作（领节目、开声、报「在放」、点歌 / 聊天、插队）。
+let playerDormant = false;
+function wakePlayer() {
+  if (!playerDormant) return;
+  playerDormant = false;
+  episodeBuffer.ensure();
+  episodeBuffer.retryVoices();
+}
+const notePlayer = () => { lastPlayerContact = Date.now(); wakePlayer(); };
+function someoneListening() { return !playerDormant && (clients.size > 0 || Date.now() - lastPlayerContact < PLAYER_GRACE_MS); }
+// 「暂停太久」那种休眠（网页 reason: 'idle'）只代表这一台闲着：别的设备 30 秒内还在报在响（含听讲 / 有声剧），
+// 或者 1 分钟内刚有人领过节目 / 点过歌 / 小智点歌，就不睡。睡眠定时到点是听众明说的，照睡。
+const IDLE_SLEEP_GUARD_MS = 60 * 1000;
+function idleSleepBlocked() {
+  const s = handoffStore.get();
+  if (s && (s.playing || s.long) && Date.now() - s.updatedAt < 30_000) return true;
+  return Date.now() - lastPlayerContact < IDLE_SLEEP_GUARD_MS;
+}
 // 口播每期的结果记一行（带时刻）：查「好久没听到口播」时以前什么都看不到
 const hhmm = () => new Date().toTimeString().slice(0, 5);
 function logVoice({ id, status, reason = '', ms }) {
@@ -459,7 +494,7 @@ export async function finalizeEpisode(result, {
   // 只有本次分配的位置可信，发现池不能伪装成模型选歌。
   const pool = recommendation.poolSongs?.map((song) => ({ ...song, playOrder: undefined }));
   // 听众这句话里点名要翻唱 / Live / 「xx版」才放这类版本；候选池抄来的「翻自」不算点名
-  const allowVersion = ncm.VERSION_RE.test(String(userInput || ''));
+  const allowVersion = ncm.askedForVersion(userInput);
   const candidates = episodeCandidates(result, pool, recommendation.styleRequest).filter((song) => {
     if (allowVersion || !ncm.isCoverTitle(song.title, song.artist)) return true;
     drop(song, 'cover');
@@ -788,9 +823,19 @@ async function buildEpisodeStream({ userInput = '', mood = '', sleep = null, now
     try {
       const controller = new AbortController();
       const voiceSignal = AbortSignal.any([signal, controller.signal]);
-      const current = ['fish', 'pc5090'].includes(getSettings().tts.provider)
-        ? services.prepareLiveTts(text, { signal: voiceSignal, onError: () => { if (live === current) fail(); } })
-        : { ready: services.synthesize(text, { signal: voiceSignal }).then((audio) => { current.url = audio.url; }) };
+      const coldFallback = config.tts.personalWake
+        && getSettings().tts.provider === 'pc5090'
+        && personalVoicePack.size > 0
+        && services.prepareLiveTts === prepareLiveTts
+        && process.env.CLAUDIO_NO_LISTEN !== '1'
+        && getLaneStatus().state === 'starting'
+        ? personalVoicePack.pick('request', { key: 'owner' })
+        : null;
+      const current = coldFallback
+        ? { url: coldFallback.url, ready: Promise.resolve(), cached: true }
+        : ['fish', 'pc5090'].includes(getSettings().tts.provider)
+          ? services.prepareLiveTts(text, { signal: voiceSignal, onError: () => { if (live === current) fail(); } })
+          : { ready: services.synthesize(text, { signal: voiceSignal }).then((audio) => { current.url = audio.url; }) };
       live = current; liveText = text; liveSay = say; liveAbort = controller;
       mark('voiceStart');
       Promise.resolve(current.ready).then(() => {
@@ -809,7 +854,7 @@ async function buildEpisodeStream({ userInput = '', mood = '', sleep = null, now
   const raw = await services.stream(bundle.prompt, { signal, maxTokens: CHAT_MAX_TOKENS, onText: (text) => {
     mark('llmFirst');
     firstAt ??= Date.now();
-    if (isValid()) for (const song of extractClosedPlayItems(text).slice(0, 3)) startEarlyResolve(song, signal, ncm.VERSION_RE.test(userInput));
+    if (isValid()) for (const song of extractClosedPlayItems(text).slice(0, 3)) startEarlyResolve(song, signal, ncm.askedForVersion(userInput));
     if (!draftSent && isValid()) {
       // 口播稿一写完就先推文字、先合成，前端不用等选歌
       const draft = extractSayValue(text);
@@ -886,6 +931,7 @@ async function takeEpisode(claimId) { return episodeBuffer.claim(claimId); }
 
 async function onScheduled(reason) {
   if (!clients.size || episodeBuffer.snapshot().foreground) return;
+  wakePlayer(); // 定时节目是明确要开播的，休眠了也叫醒
   const moodMap = { 'morning-plan': '清晨，为新的一天挑几首', 'morning-show': '早间节目', 'hourly-mood': '' };
   recommendationMood = moodMap[reason] || '';
   const epoch = episodeBuffer.invalidate();
@@ -918,6 +964,7 @@ app.post('/api/chat', async (req, res) => {
   activeChat?.controller.abort(new Error('这次请求已被新的请求替换'));
   activeRemote?.controller.abort(new Error('这次请求已被新的请求替换'));
   const chat = { requestId, controller: new AbortController() };
+  notePlayer();
   activeChat = chat;
   const isCurrent = () => activeChat === chat && !chat.controller.signal.aborted
     && (chat.epoch == null || chat.epoch === episodeBuffer.snapshot().epoch);
@@ -1038,26 +1085,29 @@ app.get('/proxy', async (req, res) => {
   const target = req.query.url;
   if (typeof target !== 'string' || !isAllowedAudio(target)) return res.status(400).end('bad url');
   const ac = new AbortController();
+  // 客户端断开（切歌 / 关页 / Safari 取消 Range）→ 中止上游，不在后台把整首拉完。监听一直挂到响应结束。
   const onClose = () => ac.abort();
-  req.on('close', onClose); // 客户端断开（切歌 / 关页）→ 中止上游，不挂连接占资源
-  const timer = setTimeout(() => ac.abort(), 30000); // 上游 30s 无响应即放弃
+  res.once('close', onClose);
+  const timer = setTimeout(() => ac.abort(), 30000); // 上游 30s 没回响应头即放弃（拿到头就清，长歌不会被掐断）
   try {
     const headers = {};
     if (req.headers.range) headers.range = req.headers.range; // 透传 Range → 支持 seek
     const up = await fetchAudio(target, { headers, signal: ac.signal });
+    clearTimeout(timer);
     res.status(up.status);
     for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'cache-control']) {
       const v = up.headers.get(h);
       if (v) res.setHeader(h, v);
     }
     if (!up.body) return res.end();
-    Readable.fromWeb(up.body).pipe(res);
+    // pipeline 会接住上游中途断流的错误（以前 .pipe 没有 error 监听，CDN 断一下就打崩进程）
+    await pipeline(Readable.fromWeb(up.body), res);
   } catch (e) {
     if (!res.headersSent) res.status(502).end('proxy error');
-    console.warn('[proxy]', e.message);
+    else res.destroy();
+    if (!ac.signal.aborted) console.warn('[proxy]', e.message);
   } finally {
     clearTimeout(timer);
-    req.off('close', onClose);
   }
 });
 
@@ -1103,6 +1153,15 @@ app.post('/api/playback', (req, res) => {
   if (req.body?.playing === true) notePlayer();
   const result = handoffStore.report(req.body ?? {});
   if (result.taken) broadcast({ kind: 'handoff', deviceId: result.state.deviceId, deviceName: result.state.deviceName });
+  // yield：这台的心跳想抢另一台的控制权，不认，叫它自己停（锁屏漏了 WS 通知的 iPhone）
+  if (result.yield) return res.json({ ok: true, yield: true, deviceId: result.state?.deviceId, deviceName: result.state?.deviceName });
+  res.json({ ok: result.ok !== false });
+});
+// 听讲 / 有声剧在某台开始响：别的设备（电台、听讲、有声剧）都停
+app.post('/api/playback/sound', (req, res) => {
+  const result = handoffStore.claimSound(req.body ?? {});
+  if (result.yield) return res.json({ ok: true, yield: true, deviceId: result.state?.deviceId, deviceName: result.state?.deviceName });
+  if (result.taken) broadcast({ kind: 'handoff', source: 'long', deviceId: result.state.deviceId, deviceName: result.state.deviceName });
   res.json({ ok: result.ok !== false });
 });
 app.get('/api/playback', async (_req, res) => {
@@ -1353,6 +1412,7 @@ app.get('/api/plaza/ask', async (_req, res) => {
 // 点一下插队（广场、好友推荐列表里的「听」）：取歌做成一期回给网页，网页交叉淡入放，放完接回原来那首。
 app.post('/api/insert', async (req, res) => {
   if (!friendsLink) return res.status(404).json({ error: 'not_found' });
+  notePlayer();
   const kind = req.body?.kind === 'plaza' ? 'plaza' : 'friend';
   try {
     const ep = await ncm.withNcmSource('chat', () => buildTakenEpisode({
@@ -1597,6 +1657,7 @@ app.post('/api/remote/play', async (req, res) => {
     return res.status(403).json({ ok: false, error: '这台机器不能点歌' });
   }
   activeRemote?.controller.abort(new Error('这次请求已被新的请求替换'));
+  notePlayer();
   try {
     let where = String(req.body?.where || '').trim();
     if (!where) where = '开发板';
@@ -1733,14 +1794,24 @@ app.post('/api/outputs', async (req, res) => {
 });
 
 // 网页（web/，两版同一份）先问这个，决定露出哪些控件、加载哪个播放引擎（web/boot.js）
-app.get('/api/mode', (_req, res) => res.json({
-  mode: 'personal',
-  features: { settings: true, dislike: true, prev: true, stop: true, outputs: true, sleep: true, voice: true, meter: true, webFonts: true, drive: true, driveSync: true, notebook: true, podcasts: true, ...(friendsLink ? { friends: true, plaza: true } : {}), ...(config.chat.enabled ? { chatMode: true } : {}) },
-  chat: { bed: config.chat.bed, idleMs: config.chat.idleMs },
-  version: appVersion(),
-}));
+const dramaEnabled = process.env.CLAUDIO_DRAMA !== '0';
+const dramaOnlyPreview = dramaEnabled && process.env.CLAUDIO_DRAMA_ONLY === '1';
+app.get('/api/mode', (_req, res) => {
+  const payload = {
+    mode: 'personal',
+    features: { settings: true, dislike: true, prev: true, stop: true, outputs: true, sleep: true, voice: true, meter: true, webFonts: true, drive: true, driveSync: true, notebook: true, podcasts: true, ...(dramaEnabled ? { drama: true } : {}), ...(friendsLink ? { friends: true, plaza: true } : {}), ...(config.chat.enabled ? { chatMode: true } : {}) },
+    chat: { bed: config.chat.bed, idleMs: config.chat.idleMs },
+    version: appVersion(),
+  };
+  if (dramaOnlyPreview) {
+    payload.features = { drama: true, dramaOnly: true, webFonts: true };
+  }
+  return res.json(payload);
+});
 const podcastStore = createPodcastStore();
 mountPodcastRoutes(app, { store: podcastStore });
+const dramaStore = createDramaStore();
+if (dramaEnabled) mountDramaRoutes(app, { store: dramaStore, mode: 'personal' });
 app.get('/api/status', (_req, res) => res.json({
   ok: true, nextReady: Boolean(episodeBuffer.snapshot().buffered), buffered: episodeBuffer.snapshot().buffered, epoch: episodeBuffer.snapshot().epoch, generating: episodeBuffer.snapshot().generating, weather: getWeather(),
   next: slimEp(episodeBuffer.snapshot().next), current: slimEp(currentEpisode),
@@ -1774,7 +1845,7 @@ app.post('/api/fav', (req, res) => {
     state.removeFav({ title, artist });
     logEvent({ type: 'unfavorite', song: { title, artist }, source: 'button', discoveryType });
     statsStore.noteLike({ title, artist }, false);
-    noteTasteChanged();
+    noteTasteChanged({ keepBuffer: true });
     return res.json({ ok: true, removed: result.removed });
   }
   const count = state.addFav({ title, artist });
@@ -1783,24 +1854,46 @@ app.post('/api/fav', (req, res) => {
   // 朋友推荐来的歌，红心也算「好听」，告诉推荐人
   if (req.body?.friendRec) friendsLink?.post('like', { rec: String(req.body.friendRec) }).catch(() => {});
   const remembered = artist ? favoritesStore.rememberSong({ title, artist }) : null;
-  noteTasteChanged();
+  noteTasteChanged({ keepBuffer: true });
   console.log(`[收藏] ${title} — ${artist}（曲库 ${remembered?.total ?? count} 首，${remembered?.added ? '新记下' : '已在库里'}）`);
   res.json({ ok: true, count, added: remembered?.added ?? 0, tags: feedbackTags({ title, artist }) });
 });
+
+const personalVoicePack = createVoicePack({ dir: path.join(config.paths.web, 'voice-pack') });
+let personalSessionCount = 0;
 
 app.get('/api/next', async (req, res) => {
   notePlayer();
   const claimId = String(req.query.claimId || '');
   if (!claimId) return res.status(400).json({ ok: false, error: '缺少领取编号' });
   try {
-    const ep = await takeEpisode(claimId);
+    let ep = await takeEpisode(claimId);
     if (!ep) return res.status(202).json({ ok: false, busy: true });
+    const useColdFallback = config.tts.personalWake
+      && getSettings().tts.provider === 'pc5090'
+      && personalVoicePack.size > 0
+      && services.synthesize === synthesize
+      && process.env.CLAUDIO_NO_LISTEN !== '1'
+      && ep.say && !ep.muted && ep.voice?.status !== 'ready';
+    if (useColdFallback) {
+      const cold = await isPc5090ColdForFallback();
+      if (cold) {
+        void wakePc5090IfIdle({ source: 'personal' });
+        ep = applyPersonalColdFallback(ep, { voicePack: personalVoicePack, isFirst: personalSessionCount === 0 });
+      }
+    }
+    personalSessionCount += 1;
     res.json({ ok: true, claimId, episode: ep });
   } catch (error) {
     res.status(500).json({ ok: false, error: clientError(error) });
   }
 });
-app.post('/api/sleep', (_req, res) => { episodeBuffer.idle(); res.json({ ok: true }); });
+app.post('/api/sleep', (req, res) => {
+  if (req.body?.reason === 'idle' && idleSleepBlocked()) return res.json({ ok: true, ignored: true });
+  playerDormant = true;
+  episodeBuffer.idle();
+  res.json({ ok: true });
+});
 // 驾驶模式开关（网页开着时每隔一会儿再报一次）
 // 开驾驶模式时备好的节目不作废（作废了按「下一首」要等现场重新生成），只把口播改成一句、重新合成；
 // 之后新备的节目按驾驶模式写。关掉时已改短的就短着放，后面的照常。
@@ -1855,12 +1948,21 @@ const wss = new WebSocketServer({ server, path: '/stream' });
 const clients = new Set();
 
 wss.on('connection', (ws) => {
+  const firstClient = clients.size === 0;
   clients.add(ws);
-  if (getSettings().tts.provider === 'pc5090') ws.send(JSON.stringify({ kind: 'ttsLane', ...getLaneStatus() }));
+  if (firstClient) personalSessionCount = 0;
+  if (getSettings().tts.provider === 'pc5090') {
+    ws.send(JSON.stringify({ kind: 'ttsLane', ...getLaneStatus() }));
+    // 老板打开个人版电台页面：按不抢占规则异步预热 5090 语音档（默认开，PERSONAL_TTS_WAKE=0 可单独关）
+    if (config.tts.personalWake && !playerDormant) void wakePc5090IfIdle({ source: 'personal' });
+  }
   ws.send(JSON.stringify({ kind: 'hello', epoch: episodeBuffer.snapshot().epoch, buffered: episodeBuffer.snapshot().buffered, episode: currentEpisode, nextReady: Boolean(episodeBuffer.snapshot().buffered) }));
-  ensureNext();
-  episodeBuffer.retryVoices();
-  void filler.fill();
+  // 休眠中网页断线重连不算播放动作：不补备、不重合成口播、不拉起 5090
+  if (!playerDormant) {
+    ensureNext();
+    episodeBuffer.retryVoices();
+    void filler.fill();
+  }
   ws.on('message', (raw) => {
     let msg;
     try { msg = JSON.parse(raw.toString()); } catch { return; }
@@ -1874,7 +1976,7 @@ wss.on('connection', (ws) => {
 pc5090LaneEvents.on('status', (status) => {
   ttsLaneState = status.state;
   broadcast({ kind: 'ttsLane', ...status });
-  if (status.state === 'ready') episodeBuffer.retryVoices();
+  if (status.state === 'ready' && !playerDormant) episodeBuffer.retryVoices();
 });
 const voiceRetryController = new AbortController();
 const voiceRetryTimer = setInterval(async () => {
@@ -1895,10 +1997,12 @@ function broadcast(msg) {
   }
 }
 
-// 8099 名额服务顺带给公用版念一句短口播：只在语音用 5090 且老板这边闲着时（见 pc5090.synthesizeIfIdle）
+// 8099 名额服务顺带给公用版念一句短口播、暴露就绪探测与低优先级异步预热：只在语音用 5090 且老板这边闲着时
 void ncm.sources.ready();
 if (process.env.CLAUDIO_NO_LISTEN !== '1') ncm.startSharedLimitServer(undefined, {
   tts: (text) => (getSettings().tts.provider === 'pc5090' ? synthesizeGuestLine(text, { timeout: 20_000 }) : null),
+  ttsStatus: () => (getSettings().tts.provider === 'pc5090' ? isPc5090IdleReady() : false),
+  ttsWake: () => (getSettings().tts.provider === 'pc5090' ? wakePc5090IfIdle({ source: 'public' }) : { ok: false, reason: 'provider_not_pc5090' }),
   podcasts: podcastStore,
 });
 if (process.env.CLAUDIO_NO_LISTEN !== '1') server.listen(config.port, config.host || undefined, () => {

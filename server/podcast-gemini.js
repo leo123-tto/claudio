@@ -18,7 +18,13 @@ import {
   estimateCost,
 } from './podcast-budget.js';
 import { isValidHttpUrl } from './podcasts.js';
-import { formatLintFeedback, lintScript } from './podcast-lint.js';
+import {
+  downgradeSoftLintErrors,
+  formatLintFeedback,
+  formatTargetedLintFeedback,
+  isOnlySoftLintErrors,
+  lintScript,
+} from './podcast-lint.js';
 
 const GEMINI_BASE = 'https://generativelanguage.googleapis.com/v1beta';
 
@@ -967,8 +973,10 @@ export async function runFactCheckGate({
   };
 }
 
-// v3 质量闸门：写稿 → 纯代码文稿检查（不过最多重写 1 次）→ 低温度事实复核（不过最多重写 1 次并重跑文稿检查）→ 仍不过抛 PODCAST_QUALITY_FAILED。
-// 全程写稿调用最多 3 次，所有模型调用均由各自客户端入账。
+// v3 质量闸门：首稿 → 纯代码文稿检查 → 低温度事实复核；全流程重写/定向修改最多 maxRewrites=2 次（写稿调用总计最多 3 次）。
+// - 仅命中 L8「主讲自己的比方数量超限」这类软约束时，先按位置清单做局部定向删减（传上一稿，不整篇重写）；仍不过则降为告警放行。
+// - 事实、引文（L4）、来源/归属（L8 论文说没挂事实、事实不在底稿、比方未标 kind=metaphor）、禁词、结构等硬检查及低温度事实复核绝不放宽，用尽修改次数仍不过即抛 PODCAST_QUALITY_FAILED。
+// 所有模型调用均由各自客户端入账。
 export async function runQualityGate({
   apiKey,
   brief,
@@ -977,13 +985,17 @@ export async function runQualityGate({
   listenerBlock = '',
   model = process.env.PODCAST_FACTCHECK_MODEL || DEFAULT_FACTCHECK_MODEL,
   episodeId = '-',
+  maxRewrites = 2,
   budget,
   fetchFn = fetch,
   onProgress = () => {},
 } = {}) {
+  const rewriteLimit = Math.max(0, Math.floor(Number(maxRewrites) || 0));
   let scriptUsd = 0;
   let factCheckUsd = 0;
   let attempts = 0;
+  let rewritesUsed = 0;
+  let softTargetedTried = false;
 
   const makeCost = () => ({
     scriptUsd,
@@ -991,29 +1003,72 @@ export async function runQualityGate({
     totalUsd: Math.round((scriptUsd + factCheckUsd) * 10000) / 10000,
   });
 
-  // 1. 首稿 + 纯代码文稿检查（最多重写 1 次）
-  let writeRes = await writeFn({ feedback: '' });
-  attempts += 1;
-  scriptUsd = Math.round((scriptUsd + (Number(writeRes?.cost?.usd) || 0)) * 10000) / 10000;
-  let script = writeRes.script;
-
-  let lint = lintScript(script, brief, lintOpts);
-  if (!lint.ok) {
-    onProgress(`文稿检查发现 ${lint.errors.length} 处错误，按清单重写（第 1 次）…`);
-    writeRes = await writeFn({ feedback: formatLintFeedback(lint) });
+  const invokeWrite = async ({ feedback = '', previousScript = null, mode = 'draft' } = {}) => {
+    const res = await writeFn({ feedback, previousScript, mode });
     attempts += 1;
-    scriptUsd = Math.round((scriptUsd + (Number(writeRes?.cost?.usd) || 0)) * 10000) / 10000;
-    script = writeRes.script;
-    lint = lintScript(script, brief, lintOpts);
-    if (!lint.ok) {
-      throw Object.assign(
-        new Error(`重写后文稿检查仍未通过（${lint.errors.length} 处错误），已中止：${lint.errors.slice(0, 3).join('；')}`),
-        { code: 'PODCAST_QUALITY_FAILED', stage: 'lint', lint, attempts, cost: makeCost() },
-      );
-    }
-  }
+    scriptUsd = Math.round((scriptUsd + (Number(res?.cost?.usd) || 0)) * 10000) / 10000;
+    return res.script;
+  };
 
-  // 2. 低温度事实复核（不过最多重写 1 次，且重写后必须再过文稿检查与复核）
+  const resolveLint = async (currentScript, failStage, factCheckContext = null) => {
+    let cur = currentScript;
+    let lint = lintScript(cur, brief, lintOpts);
+    while (!lint.ok) {
+      if (isOnlySoftLintErrors(lint)) {
+        if (!softTargetedTried && rewritesUsed < rewriteLimit) {
+          rewritesUsed += 1;
+          softTargetedTried = true;
+          onProgress(`文稿检查仅命中 L8 比方数量超限（${lint.errors[0]}），按清单定向删减多余比方（第 ${rewritesUsed}/${rewriteLimit} 次修改）…`);
+          cur = await invokeWrite({
+            feedback: formatTargetedLintFeedback(lint),
+            previousScript: cur,
+            mode: 'targeted',
+          });
+          lint = lintScript(cur, brief, lintOpts);
+          continue;
+        }
+        const downgraded = downgradeSoftLintErrors(lint);
+        onProgress(`文稿检查 L8 比方数量仍超限（${(downgraded.downgradedErrors || []).join('；')}），已降为告警放行（事实、引文、来源检查保持严格）`);
+        lint = downgraded;
+        break;
+      }
+
+      if (rewritesUsed >= rewriteLimit) {
+        const label = failStage === 'lint_after_factcheck'
+          ? '事实复核重写后文稿检查未通过'
+          : '重写后文稿检查仍未通过';
+        throw Object.assign(
+          new Error(`${label}（${lint.errors.length} 处错误），已中止：${lint.errors.slice(0, 3).join('；')}`),
+          {
+            code: 'PODCAST_QUALITY_FAILED',
+            stage: failStage,
+            lint,
+            ...(factCheckContext ? { factCheck: factCheckContext } : {}),
+            attempts,
+            rewritesUsed,
+            cost: makeCost(),
+          },
+        );
+      }
+
+      rewritesUsed += 1;
+      onProgress(`文稿检查发现 ${lint.errors.length} 处错误，按清单重写（第 ${rewritesUsed}/${rewriteLimit} 次修改）…`);
+      cur = await invokeWrite({
+        feedback: formatLintFeedback(lint),
+        previousScript: cur,
+        mode: 'rewrite',
+      });
+      lint = lintScript(cur, brief, lintOpts);
+    }
+    return { script: cur, lint };
+  };
+
+  // 1. 首稿 + 纯代码文稿检查（含 L8 比方超限定向修改与告警降级）
+  let script = await invokeWrite({ feedback: '', previousScript: null, mode: 'draft' });
+  let lint;
+  ({ script, lint } = await resolveLint(script, 'lint'));
+
+  // 2. 低温度事实复核（绝不放宽；有错且有剩余修改次数则重写并重跑文稿检查与复核）
   let factCheck = await factCheckScript({
     apiKey,
     brief,
@@ -1026,20 +1081,24 @@ export async function runQualityGate({
   });
   factCheckUsd = Math.round((factCheckUsd + factCheck.cost.usd) * 10000) / 10000;
 
-  if (!factCheck.passed) {
-    onProgress(`事实复核发现 ${factCheck.errors.length} 处问题，按复核意见重写…`);
-    writeRes = await writeFn({ feedback: formatFactCheckFeedback(factCheck) });
-    attempts += 1;
-    scriptUsd = Math.round((scriptUsd + (Number(writeRes?.cost?.usd) || 0)) * 10000) / 10000;
-    script = writeRes.script;
-
-    lint = lintScript(script, brief, lintOpts);
-    if (!lint.ok) {
+  while (!factCheck.passed) {
+    if (rewritesUsed >= rewriteLimit) {
+      const summary = factCheck.errors.slice(0, 3).map((e) => `${e.type}:${e.reason}`).join('；');
       throw Object.assign(
-        new Error(`事实复核重写后文稿检查未通过（${lint.errors.length} 处错误），已中止：${lint.errors.slice(0, 3).join('；')}`),
-        { code: 'PODCAST_QUALITY_FAILED', stage: 'lint_after_factcheck', lint, factCheck, attempts, cost: makeCost() },
+        new Error(`重写后事实复核仍未通过（${factCheck.errors.length} 处错误），已中止：${summary}`),
+        { code: 'PODCAST_QUALITY_FAILED', stage: 'factcheck', lint, factCheck, attempts, rewritesUsed, cost: makeCost() },
       );
     }
+
+    rewritesUsed += 1;
+    onProgress(`事实复核发现 ${factCheck.errors.length} 处问题，按复核意见重写（第 ${rewritesUsed}/${rewriteLimit} 次修改）…`);
+    script = await invokeWrite({
+      feedback: formatFactCheckFeedback(factCheck),
+      previousScript: script,
+      mode: 'factcheck',
+    });
+
+    ({ script, lint } = await resolveLint(script, 'lint_after_factcheck', factCheck));
 
     factCheck = await factCheckScript({
       apiKey,
@@ -1052,13 +1111,6 @@ export async function runQualityGate({
       fetchFn,
     });
     factCheckUsd = Math.round((factCheckUsd + factCheck.cost.usd) * 10000) / 10000;
-    if (!factCheck.passed) {
-      const summary = factCheck.errors.slice(0, 3).map((e) => `${e.type}:${e.reason}`).join('；');
-      throw Object.assign(
-        new Error(`重写后事实复核仍未通过（${factCheck.errors.length} 处错误），已中止：${summary}`),
-        { code: 'PODCAST_QUALITY_FAILED', stage: 'factcheck', lint, factCheck, attempts, cost: makeCost() },
-      );
-    }
   }
 
   return {
@@ -1066,6 +1118,7 @@ export async function runQualityGate({
     lint,
     factCheck,
     attempts,
+    rewritesUsed,
     cost: makeCost(),
   };
 }
@@ -1220,6 +1273,43 @@ export function normalizeScriptPayload(raw, {
   };
 }
 
+function stripScriptForEdit(script) {
+  if (!script || typeof script !== 'object') return {};
+  const {
+    sources: _omitSources,
+    warnings: _omitWarnings,
+    formatVersion: _omitFmt,
+    ...rest
+  } = script;
+  return rest;
+}
+
+// 仅做局部定向修改（例如删减 L8 超限的多余比方），避免整篇重写破坏已通过的事实、引文与结构。
+export function buildTargetedScriptEditPrompt({
+  script,
+  feedback = '',
+  quoteMode = 'voice',
+} = {}) {
+  const effectiveQuoteMode = quoteMode === 'narrator' ? 'narrator' : 'voice';
+  return [
+    '你是一位中文音频节目审校编辑。下面是一份已经写好、其余硬性检查均已通过的播客台词 JSON。你的任务不是重写整篇，而是严格按修改清单只做局部定向删改，然后输出完整合法的 JSON。',
+    '',
+    '【铁律】',
+    '1. 只修改清单中点名的轮次，其余所有章节和轮次尽量逐字原样保留。',
+    `2. 本期 quoteMode=${effectiveQuoteMode}：严禁改动任何 speaker="B" 轮次或带 quoteId 轮次的文字、quoteId 和顺序。`,
+    '3. 严禁改动任何未点名轮次的 factIds、kind、pause，严禁改动 glossary、carry、title、summary 和章节数量。',
+    '4. 严禁新增任何原文里没有的事实、数字、年份、人名、机构名或额外比方。',
+    '5. 改写后的句子仍保持简短口语（单句 ≤ 32 字、单轮 ≤ 130 字）；如果某轮删掉比方后不再是比方，把它的 kind="metaphor" 去掉。',
+    '',
+    '【输出：严格返回完整 JSON 对象（字段结构与原稿完全一致，不要任何额外文字）】',
+    '',
+    feedback || '请按最小改动修正清单中的问题。',
+    '',
+    '=== 待定向修改的当前成稿 JSON ===',
+    JSON.stringify(stripScriptForEdit(script), null, 2),
+  ].join('\n');
+}
+
 // v3 说书式写稿提示词（模板不含任何个人信息；listenerBlock 由调用方从数据目录 podcasts/listener.md 注入）。
 export function buildStoryScriptPrompt({
   brief,
@@ -1230,6 +1320,7 @@ export function buildStoryScriptPrompt({
   callbacks = [],
   quoteMode = 'voice',
   feedback = '',
+  previousScript = null,
 } = {}) {
   const effectiveListener = String(listenerBlock || '').trim() || DEFAULT_LISTENER_BLOCK;
   const effectiveForm = String(form || brief?.form || 'question').trim();
@@ -1319,10 +1410,15 @@ export function buildStoryScriptPrompt({
     '- 全部 turns 的汉字总数在 2,800 到 3,800 之间。',
     '- glossary 3 到 6 条，取自底稿 terms。',
     '- 不要输出 sources、readScope、时间戳。',
-    ...(feedback ? ['', feedback] : []),
     '',
     '=== 底稿 ===',
     JSON.stringify(brief || {}, null, 2),
+    ...(previousScript ? [
+      '',
+      '=== 上一稿（请优先在此基础上只修正下方清单指出的问题，其余已通过检查的轮次、quoteId、factIds、glossary、carry 尽量保持原样，避免引入新错）===',
+      JSON.stringify(stripScriptForEdit(previousScript), null, 2),
+    ] : []),
+    ...(feedback ? ['', feedback] : []),
   ].join('\n');
 }
 
@@ -1433,6 +1529,8 @@ export async function generateScript({
   model = process.env.PODCAST_SCRIPT_MODEL || DEFAULT_SCRIPT_MODEL,
   titleHint = '',
   factCheckFeedback = '',
+  previousScript = null,
+  editMode = 'draft',
   injectedSources = null,
   episodeId = '-',
   budget,
@@ -1440,22 +1538,30 @@ export async function generateScript({
 } = {}) {
   budget?.assertMonthlyBudget();
   const isV3 = Boolean(brief) || Number(formatVersion) >= 3;
-  const prompt = brief
-    ? buildStoryScriptPrompt({
-      brief,
-      listenerBlock,
-      form: form || brief.form || 'question',
-      domain,
-      prevCarry,
-      callbacks,
-      quoteMode,
+  const useTargetedEdit = isV3 && editMode === 'targeted' && Boolean(previousScript);
+  const prompt = useTargetedEdit
+    ? buildTargetedScriptEditPrompt({
+      script: previousScript,
       feedback: factCheckFeedback,
+      quoteMode,
     })
-    : (() => {
-      const basePrompt = buildScriptPrompt({ sourceText, kind, domain, topicTitle, whyUseful, practiceFocus, singleHost, titleHint });
-      return factCheckFeedback ? `${basePrompt}\n\n${factCheckFeedback}` : basePrompt;
-    })();
-  const temperature = factCheckFeedback ? 0.4 : (isV3 ? 0.65 : 0.7);
+    : brief
+      ? buildStoryScriptPrompt({
+        brief,
+        listenerBlock,
+        form: form || brief.form || 'question',
+        domain,
+        prevCarry,
+        callbacks,
+        quoteMode,
+        feedback: factCheckFeedback,
+        previousScript,
+      })
+      : (() => {
+        const basePrompt = buildScriptPrompt({ sourceText, kind, domain, topicTitle, whyUseful, practiceFocus, singleHost, titleHint });
+        return factCheckFeedback ? `${basePrompt}\n\n${factCheckFeedback}` : basePrompt;
+      })();
+  const temperature = useTargetedEdit ? 0.2 : (factCheckFeedback ? 0.4 : (isV3 ? 0.65 : 0.7));
   const res = await fetchFn(`${GEMINI_BASE}/models/${encodeURIComponent(model)}:generateContent`, {
     method: 'POST',
     headers: {

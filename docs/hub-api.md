@@ -35,17 +35,21 @@
   "daily_total": 50,
   "devices": 2,
   "max_devices": 3,
-  "expires": "2026-12-31T23:59:59Z"
+  "expires": "2026-12-31T23:59:59Z",
+  "drama": false,
+  "drama_only": false
 }
 ```
+
+> 可选权限字段（默认缺省按 `false` 处理）：放行型字段 `drama` 严格要求布尔 `true` 才允许公用版挂载有声剧时访问 `/api/dramas*`；拒绝型字段 `drama_only` 只要为真值（含 `true` / `1` / `"true"`）即按「只听剧」处理——无论有声剧是否已挂载，其访问电台、听讲、笔记本与默认音源接口一律返回 404，绝不触碰电台或借用运营者默认音源（而授予有声剧访问权限仍严格要求布尔 `true`）。
 
 ## 接口
 
 | 方法 | 路径 | 请求 | 成功返回 | 用途 |
 |---|---|---|---|---|
 | POST | `/claudio/v1/apply` | `{name, note, wechat, ip}` | `{id, claim}` | 申请页提交，等管理员审批。`claim` 是只属于这份申请的凭据（hub 只存哈希），公用版放进申请人浏览器的 httpOnly cookie；不返回 `claim` 的老 hub 照旧只靠邀请链接 |
-| POST | `/claudio/v1/claim/redeem` | `{claim, label}` | `{status}`；批准了是 `{status: "approved", device_token, device_id, member}` | 申请人回来看结果：`pending` / `rejected` 只回状态；批准了就把这台绑成第一台设备，凭据作废。凭据批准后 7 天内有效 |
-| POST | `/claudio/v1/link/redeem` | `{token, label}` | `{device_token, member}` | 用一次性邀请链接加入；`label` 是设备名（如 iPhone Safari） |
+| POST | `/claudio/v1/claim/redeem` | `{claim, label}` | `{status}`；批准了是 `{status: "approved", device_token, device_id, member}` | 申请人回来看结果：`pending` / `rejected` 只回状态；批准了就把这台绑成第一台设备，凭据作废。凭据批准后 30 天内有效 |
+| POST | `/claudio/v1/link/redeem` | `{token, label}` | `{device_token, member}` | 用一次性邀请链接加入（批准后 30 天内有效）；`label` 是设备名（如 iPhone Safari） |
 | POST | `/claudio/v1/pair/create` | `{device_token}` | `{code, expires}` | 已登录设备生成 6 位配对码，给新设备用 |
 | POST | `/claudio/v1/pair/redeem` | `{code, label}` | `{device_token, member}` | 新设备用配对码加入 |
 | POST | `/claudio/v1/device/verify` | `{device_token}` | `{device_id, member}` | 每个需要登录的请求都核一次（公用版只缓存 5 秒） |

@@ -1,7 +1,7 @@
 // 音质菜单（两版共用）：点歌曲信息里的音质角标，弹出可选档位。
 // 引擎给三样：state() 现在的选择 / 自动降档 / 是否走 /media；levels(song) 这首能要哪几档（null = 不知道，不标灰）；pick(level) 选了以后换链。
 // 驾驶模式不弹（驾驶屏那个角标只是镜像，只读）。
-import { qualityLabel } from './ui.js';
+import { qualityLabel } from './ui.js?v=68';
 
 export const LEVELS = [
   { key: 'standard', name: '标准', spec: '128k' },

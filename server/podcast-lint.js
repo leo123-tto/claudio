@@ -297,17 +297,32 @@ export function lintScript(script, brief = {}, opts = {}) {
       }
     }
   }
-  let ownMetaphors = 0;
+  const ownMetaphorHits = [];
   for (const { ci, ti, turn } of A) {
     const text = String(turn.text || '');
     const m = text.match(OWN_METAPHOR_RE);
-    if (m) ownMetaphors += m.length;
+    if (m && m.length) {
+      ownMetaphorHits.push({
+        ci,
+        ti,
+        loc: `${ci + 1}.${ti + 1}`,
+        kind: turn.kind || '',
+        matches: [...new Set(m)],
+        text,
+      });
+    }
     if (OWN_METAPHOR_TAG_RE.test(text) && turn.kind !== 'metaphor') {
       errors.push(`L8 自己的比方要标 kind=metaphor（${ci + 1}.${ti + 1}）`);
     }
   }
-  if (ownMetaphors > 2) {
-    errors.push(`L8 主讲自己的比方 ${ownMetaphors} 处 > 2`);
+  const softErrors = [];
+  if (ownMetaphorHits.length > 2) {
+    const locSummary = ownMetaphorHits
+      .map((h) => `${h.loc}「${h.matches.join('/')}」`)
+      .join('、');
+    const msg = `L8 主讲自己的比方 ${ownMetaphorHits.length} 处 > 2（${locSummary}）`;
+    errors.push(msg);
+    softErrors.push(msg);
   }
 
   // L9 收尾与回问
@@ -369,7 +384,9 @@ export function lintScript(script, brief = {}, opts = {}) {
   return {
     ok: errors.length === 0,
     errors,
+    softErrors,
     warnings,
+    ownMetaphorHits,
     stats: {
       totalCjk: total,
       narratorSentences: allS.length,
@@ -380,15 +397,80 @@ export function lintScript(script, brief = {}, opts = {}) {
       quoteShare: total > 0 ? `${((bchars / total) * 100).toFixed(1)}%` : '0.0%',
       beats,
       longs,
+      ownMetaphors: ownMetaphorHits.length,
       estMinutes: `${(total / 250).toFixed(1)}–${(total / 215).toFixed(1)}`,
     },
   };
+}
+
+// 仅当全部错误都属于软约束（当前仅 L8 主讲比方数量略超；事实/引文/来源/归属类永不入列）时返回 true。
+export function isOnlySoftLintErrors(result) {
+  if (!result || result.ok) return false;
+  const errs = Array.isArray(result.errors) ? result.errors : [];
+  const soft = Array.isArray(result.softErrors) ? result.softErrors : [];
+  if (!errs.length || soft.length !== errs.length) return false;
+  const softSet = new Set(soft);
+  return errs.every((e) => softSet.has(e));
+}
+
+// 仅将 softErrors 降为告警，所有硬错误（事实/引文/来源/归属等）保持原样拦截。
+export function downgradeSoftLintErrors(result) {
+  const errs = Array.isArray(result?.errors) ? result.errors : [];
+  const softSet = new Set(Array.isArray(result?.softErrors) ? result.softErrors : []);
+  const remainingErrors = [];
+  const downgradedErrors = [];
+  for (const e of errs) {
+    if (softSet.has(e)) downgradedErrors.push(e);
+    else remainingErrors.push(e);
+  }
+  const warnings = [
+    ...(Array.isArray(result?.warnings) ? result.warnings : []),
+    ...downgradedErrors.map((e) => `L8 降级告警（定向修改后仍超限，已放行）：${e}`),
+  ];
+  return {
+    ...result,
+    ok: remainingErrors.length === 0,
+    errors: remainingErrors,
+    softErrors: [],
+    downgradedErrors,
+    warnings,
+  };
+}
+
+export function formatTargetedLintFeedback(result) {
+  if (!result?.errors?.length) return '';
+  const hits = Array.isArray(result.ownMetaphorHits) ? result.ownMetaphorHits : [];
+  const lines = [
+    '【定向修改清单：只删减多余比方，不要重写整篇】',
+    `当前文稿其余硬性检查均已通过，仅存在软性数量超限：${result.errors.join('；')}。`,
+  ];
+  if (hits.length) {
+    lines.push('检测到的主讲比方/类比表达清单（章.轮）：');
+    for (const h of hits) {
+      const kindTag = h.kind ? `，kind=${h.kind}` : '';
+      lines.push(`- [${h.loc}]（命中：${h.matches.join('、')}${kindTag}）原句：「${h.text}」`);
+    }
+  }
+  lines.push(
+    '修改要求：',
+    '1. 最多保留 2 处最核心的比方（优先保留已标 kind="metaphor" 的轮次），其余清单位置里的「打个比方」「好比」「就像」「像是」请删掉或改写成平实直述句，使全篇含上述表达的主讲轮次 ≤ 2 处。',
+    '2. 只改上面清单里需要删减的轮次，如果某轮删掉比方后不再是比方，把它的 kind="metaphor" 去掉；其余所有轮次逐字保持原样，不要重写整篇。',
+    '3. 严禁修改任何 speaker="B" 原文声轮次、quoteId、factIds、glossary、carry、章节标题与顺序，也不要新增任何底稿里没有的事实、数字、年份或人名。',
+  );
+  return lines.join('\n');
 }
 
 export function formatLintFeedback(result) {
   if (!result?.errors?.length) return '';
   const lines = ['【上一稿没通过，这一稿必须逐条改掉】', '文稿检查：'];
   for (const err of result.errors) lines.push(`- ${err}`);
+  const hits = Array.isArray(result.ownMetaphorHits) ? result.ownMetaphorHits : [];
+  if (hits.length > 2) {
+    lines.push('其中 L8 检出的主讲比方位置（章.轮，最多保留 2 处，其余删掉「打个比方/好比/就像/像是」）：');
+    for (const h of hits) {
+      lines.push(`- [${h.loc}]（${h.matches.join('、')}）：「${h.text}」`);
+    }
+  }
   lines.push('其他地方不要动。');
   return lines.join('\n');
 }

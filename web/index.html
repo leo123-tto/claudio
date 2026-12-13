@@ -3,6 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover" />
+    <meta name="robots" content="noindex, nofollow" />
     <title>Claudio</title>
     <link rel="icon" type="image/png" href="/favicon.png" />
     <link rel="manifest" href="/manifest.webmanifest" />
@@ -11,11 +12,12 @@
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-title" content="Claudio" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-    <script src="/theme.js?v=2"></script>
-    <link rel="stylesheet" href="/styles.css?v=32" />
-    <link rel="stylesheet" href="/friends.css?v=3" />
-    <link rel="stylesheet" href="/notebook.css?v=3" />
-    <link rel="stylesheet" href="/podcasts.css?v=5" />
+    <script src="/theme.js?v=3"></script>
+    <link rel="stylesheet" href="/styles.css?v=34" />
+    <link rel="stylesheet" href="/friends.css?v=4" />
+    <link rel="stylesheet" href="/notebook.css?v=4" />
+    <link rel="stylesheet" href="/podcasts.css?v=6" />
+    <link rel="stylesheet" href="/drama.css?v=1" />
   </head>
   <body>
     <svg class="sprite" width="0" height="0" aria-hidden="true" focusable="false">
@@ -43,6 +45,8 @@
         <symbol id="i-friends" viewBox="0 0 24 24"><circle cx="9" cy="8.5" r="3.2"/><path d="M3.5 19c.6-3.2 2.8-5 5.5-5s4.9 1.8 5.5 5"/><circle cx="16.6" cy="9.2" r="2.5"/><path d="M15.8 14.1c2.4-.2 4.2 1.3 4.7 4.2"/></symbol>
         <symbol id="i-share" viewBox="0 0 24 24"><path d="M12 14.5V4M7.5 8.2L12 3.8l4.5 4.4"/><path d="M5.5 12.5v5.2c0 1 .8 1.8 1.8 1.8h9.4c1 0 1.8-.8 1.8-1.8v-5.2"/></symbol>
         <symbol id="i-qr" viewBox="0 0 24 24"><rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><path d="M14 14h2.5v2.5H14zM17.5 17.5H20V20h-2.5zM14 20h2"/></symbol>
+        <symbol id="i-lib" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></symbol>
+        <symbol id="i-back" viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></symbol>
       </defs>
     </svg>
 
@@ -67,28 +71,23 @@
 
     <div class="app hidden" id="app">
       <header class="topbar">
-        <div class="brand">
-          <span class="logo">CLAUDIO</span>
-          <span class="live-tag" id="liveTag">OFFLINE</span>
-        </div>
-        <div class="lane-pill hidden" id="lanePill" data-state="starting"><i class="lane-dot"></i><span id="laneText"></span></div>
-        <div class="chat-mode hidden" id="chatMode"><span class="chat-mode-tag" id="chatModeTag"><i class="lane-dot"></i>在聊 · 歌在背景</span><button class="chat-mode-exit" id="chatModeExit" type="button">就听歌</button></div>
+        <nav class="top-nav" id="topNav" aria-label="功能">
+          <button class="top-tab" id="musicTabBtn" data-tab="music" type="button" aria-current="page">音乐<span class="eq" aria-label="正在播放"><i></i><i></i><i></i></span></button>
+          <button class="top-tab hidden" id="podcastBtn" data-cap="podcasts" data-tab="talk" type="button" aria-current="false">听讲<span class="eq" aria-label="正在播放"><i></i><i></i><i></i></span></button>
+          <button class="top-tab hidden" id="dramaBtn" data-cap="drama" data-tab="drama" type="button" aria-current="false">有声剧<span class="eq" aria-label="正在播放"><i></i><i></i><i></i></span></button>
+        </nav>
         <div class="top-actions">
-          <span class="quota hidden" id="quotaTag" data-cap="quota"></span>
-          <button class="icon-btn hidden" id="historyBtn" data-cap="history" type="button" aria-label="最近听过" title="最近听过"><svg class="ico"><use href="#i-history"/></svg></button>
+          <button class="icon-btn hidden" id="historyBtn" data-cap="history" type="button" aria-label="目录" title="目录"><svg class="ico"><use href="#i-lib"/></svg></button>
           <button class="icon-btn hidden" id="settingsBtn" data-cap="settings" type="button" aria-label="设置" title="设置"><svg class="ico"><use href="#i-gear"/></svg></button>
-          <button class="icon-btn hidden" id="driveBtn" data-cap="drive" type="button" aria-label="驾驶模式" title="驾驶模式"><svg class="ico"><use href="#i-car"/></svg></button>
-          <button class="icon-btn hidden" id="friendsBtn" data-cap="friends" type="button" aria-label="好友" title="好友"><svg class="ico"><use href="#i-friends"/></svg></button>
-          <button class="icon-btn" id="fullscreenBtn" type="button" aria-label="沉浸歌词" title="沉浸歌词（F）"><svg class="ico"><use href="#i-fullscreen"/></svg></button>
-          <button class="icon-btn hidden" id="accountBtn" data-cap="account" type="button" aria-label="账号与设备" title="账号与设备"><svg class="ico"><use href="#i-more"/></svg></button>
+          <button class="icon-btn hidden" id="accountBtn" data-cap="account" type="button" aria-label="设置" title="设置"><svg class="ico"><use href="#i-gear"/></svg></button>
         </div>
       </header>
 
       <div class="deck">
-        <div class="cover cover-lg"><img class="cover-img" src="/mascot.png" alt="" draggable="false" /></div>
+        <div class="cover cover-lg"><img class="cover-img" src="/mascot.webp?v=1" alt="" draggable="false" /></div>
 
         <section class="now">
-          <div class="cover cover-sm"><img class="cover-img" src="/mascot.png" alt="" draggable="false" /></div>
+          <div class="cover cover-sm"><img class="cover-img" src="/mascot.webp?v=1" alt="" draggable="false" /></div>
           <div class="now-text">
             <div class="now-title" id="nowTitle">—</div>
             <div class="now-meta" id="nowMeta"></div>
@@ -97,59 +96,73 @@
               <button type="button" class="chip quality hidden" id="nowQuality" aria-label="音质"></button>
               <div class="chip rec-from hidden" id="recFrom"></div>
             </div>
-            <div class="lane-note hidden" id="laneNote"></div>
+            <button type="button" class="lane-pill hidden" id="lanePill" data-state="starting"><i class="lane-dot"></i><span id="laneText"></span></button>
           </div>
           <div class="now-actions">
             <button class="icon-btn hidden" id="recBtn" data-cap="friends" type="button" aria-label="推荐" title="推荐"><svg class="ico"><use href="#i-share"/></svg></button>
           </div>
         </section>
 
-        <section class="transport">
+        <section class="talk-head" id="talkHead" aria-label="听讲信息"></section>
+        <section class="drama-head" id="dramaHead" aria-label="有声剧信息"></section>
+
+        <section class="transport" id="transport" aria-label="播放控制">
+          <div class="transport-status hidden" id="transportStatus" role="status"></div>
           <div class="progress">
             <span class="time" id="curTime">0:00</span>
-            <div class="bar" id="bar" role="slider" aria-label="播放进度" tabindex="0"><div class="bar-bubble hidden" id="barBubble" aria-hidden="true"></div><div class="bar-fill" id="barFill"></div></div>
+            <div class="bar" id="bar" role="slider" aria-label="播放进度" tabindex="0"><div class="bar-bubble hidden" id="barBubble" aria-hidden="true"></div><div class="bar-ticks" id="barTicks" aria-hidden="true"></div><div class="bar-fill" id="barFill"></div></div>
             <span class="time" id="durTime">0:00</span>
           </div>
           <button class="lyric-mood" id="lyricMoodBtn" type="button" aria-label="氛围">自动</button>
           <button class="lyric-style" id="lyricStyleBtn" type="button" aria-label="歌词样式">运镜</button>
           <div class="main-row">
-            <button class="btn-side ban hidden" id="dislikeBtn" data-cap="dislike" type="button" aria-label="以后不放" title="以后不放这首"><svg class="ico"><use href="#i-ban"/></svg></button>
-            <button class="btn-skip hidden" id="prevBtn" data-cap="prev" type="button" aria-label="上一段" title="上一段"><svg class="ico"><use href="#i-prev"/></svg></button>
+            <button class="btn-side ban hidden music-ctl" id="dislikeBtn" data-cap="dislike" type="button" aria-label="以后不放" title="以后不放这首"><svg class="ico"><use href="#i-ban"/></svg></button>
+            <button class="btn-skip hidden music-ctl" id="prevBtn" data-cap="prev" type="button" aria-label="上一段" title="上一段"><svg class="ico"><use href="#i-prev"/></svg></button>
+            <button class="btn-side long-ctl speed-btn" id="speedBtn" type="button" aria-label="倍速">1.0×</button>
+            <button class="btn-skip long-ctl" id="skipBackBtn" type="button" aria-label="后退 15 秒"><svg class="ico ico-jump" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12a7 7 0 1 0 2.1-5"/><path d="M4 4v4h4"/><text x="12" y="15.2" text-anchor="middle" font-size="7.5" font-weight="700" fill="currentColor" stroke="none" font-family="-apple-system, sans-serif">15</text></svg></button>
             <button class="btn-play" id="playBtn" type="button" aria-label="播放/暂停" title="播放">
               <svg class="ico ico-play"><use href="#i-play"/></svg>
               <svg class="ico ico-pause"><use href="#i-pause"/></svg>
             </button>
-            <button class="btn-skip" id="nextBtn" type="button" aria-label="下一首" title="下一首"><svg class="ico"><use href="#i-next"/></svg></button>
-            <button class="btn-side heart" id="favBtn" type="button" aria-label="收藏" title="收藏这首"><svg class="ico"><use href="#i-heart"/></svg></button>
+            <button class="btn-skip music-ctl" id="nextBtn" type="button" aria-label="下一首" title="下一首"><svg class="ico"><use href="#i-next"/></svg></button>
+            <button class="btn-side heart music-ctl" id="favBtn" type="button" aria-label="收藏" title="收藏这首"><svg class="ico"><use href="#i-heart"/></svg></button>
+            <button class="btn-skip long-ctl" id="skipFwdBtn" type="button" aria-label="前进 30 秒"><svg class="ico ico-jump" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12a7 7 0 1 1-2.1-5"/><path d="M20 4v4h-4"/><text x="12" y="15.2" text-anchor="middle" font-size="7.5" font-weight="700" fill="currentColor" stroke="none" font-family="-apple-system, sans-serif">30</text></svg></button>
+            <button class="btn-side long-ctl" id="nextSectionBtn" type="button" aria-label="下一章"><svg class="ico"><use href="#i-next"/></svg></button>
           </div>
           <div class="sub-row">
+            <div class="sub-tools">
+              <button class="icon-btn hidden" id="airplayBtn" data-cap="outputs" type="button" aria-label="投放到音箱" title="投放到音箱"><svg class="ico"><use href="#i-airplay"/></svg></button>
+              <button class="icon-btn hidden" id="driveBtn" data-cap="drive" type="button" aria-label="驾驶模式" title="驾驶模式"><svg class="ico"><use href="#i-car"/></svg></button>
+              <button class="icon-btn sleep hidden" id="sleepBtn" data-cap="sleep" type="button" aria-label="睡眠定时" title="睡眠定时"><svg class="ico"><use href="#i-moon"/></svg><span class="sleep-badge" id="sleepBadge"></span></button>
+            </div>
             <div class="vol">
               <svg class="ico vol-ico"><use href="#i-vol"/></svg>
               <input type="range" id="vol" min="0" max="100" value="100" aria-label="音量" />
             </div>
-            <button class="icon-btn hidden" id="airplayBtn" data-cap="outputs" type="button" aria-label="投放到音箱" title="投放到音箱"><svg class="ico"><use href="#i-airplay"/></svg></button>
-            <button class="icon-btn sleep hidden" id="sleepBtn" data-cap="sleep" type="button" aria-label="睡眠定时" title="睡眠定时"><svg class="ico"><use href="#i-moon"/></svg><span class="sleep-badge" id="sleepBadge"></span></button>
-            <button class="icon-btn hidden" id="stopBtn" data-cap="stop" type="button" aria-label="停止" title="停止"><svg class="ico"><use href="#i-stop"/></svg></button>
           </div>
         </section>
       </div>
 
+      <section class="talk-body" id="talkBody" aria-label="章节"></section>
+      <section class="drama-body" id="dramaBody" aria-label="场次"></section>
+      <section class="drama-cold-page" id="dramaCold" aria-label="有声剧"></section>
+
       <section class="stage">
         <div class="stage-head">
-          <img class="avatar" src="/mascot.png" alt="Vera" title="Vera 记得的事" draggable="false" />
+          <img class="avatar" src="/mascot.webp?v=1" alt="Vera" title="Vera 记得的事" draggable="false" />
           <span class="stage-name">CLAUDIO</span>
           <button class="nb-pill hidden" data-cap="notebook" data-nb type="button">笔记本</button>
-          <button class="nb-pill hidden" data-cap="podcasts" id="podcastBtn" type="button">听讲</button>
           <canvas class="meter hidden" id="meter" data-cap="meter" aria-hidden="true"></canvas>
         </div>
         <button class="say-card hidden" id="sayCard" type="button" aria-expanded="true" aria-label="本首口播，点一下收起或展开"><span class="say-card-text" id="sayCardText"></span></button>
         <div class="stream" id="stream"></div>
-        <div class="pane-pills"><button class="lyric-mood" id="lyricMoodPane" type="button" aria-label="氛围">自动</button><button class="lyric-style" id="lyricStylePane" type="button" aria-label="歌词样式">悬浮</button></div>
+        <div class="pane-pills"><button class="lyric-mood" id="lyricMoodPane" type="button" aria-label="氛围">自动</button><button class="lyric-style" id="lyricStylePane" type="button" aria-label="歌词样式">悬浮</button><button class="pane-fs" id="fullscreenBtn" type="button" aria-label="沉浸歌词" title="沉浸歌词（F）"><svg class="ico"><use href="#i-fullscreen"/></svg></button></div>
         <div class="stage-empty" aria-hidden="true">CLAUDIO</div>
         <div class="memory hidden" id="memoryPanel"><div class="memory-scroll"><div id="memoryText"></div></div></div>
       </section>
 
       <button class="bind-tip hidden" id="bindTip" type="button"><svg class="ico"><use href="#i-qr"/></svg><span>绑定网易云：点歌、用你自己的会员音质</span><b>扫码</b></button>
+      <div class="starter-chips hidden" id="starterChips" role="group" aria-label="快捷点歌"></div>
       <section class="chat hidden" id="chat">
         <div class="chat-glass"><div class="chat-log" id="chatLog"></div></div>
         <button class="chat-toggle" id="chatToggle" type="button" aria-expanded="false" aria-label="展开对话"><svg class="ico"><use href="#i-chevron"/></svg></button>
@@ -157,36 +170,43 @@
 
       <p class="notice" id="notice" role="status"></p>
 
-      <div class="composer">
-        <button class="icon-btn chat-peek" id="chatPeek" type="button" aria-label="看对话" title="看对话" aria-expanded="false"><svg class="ico"><use href="#i-chat"/></svg></button>
-        <input id="moodInput" type="text" maxlength="200" placeholder="跟 Vera 说点什么" autocomplete="off" enterkeyhint="send" />
-        <button class="icon-btn mic hidden" id="voiceBtn" data-cap="voice" type="button" aria-label="语音输入" title="按一下说话，再按一下送出"><svg class="ico"><use href="#i-mic"/></svg></button>
-        <button class="btn-send" id="sendBtn" type="button" aria-label="发送" title="发送"><svg class="ico"><use href="#i-send"/></svg></button>
+      <div class="composer-wrap">
+        <div class="chat-mode hidden" id="chatMode"><span class="chat-mode-tag" id="chatModeTag"><i class="lane-dot"></i>在聊 · 歌在背景</span><button class="chat-mode-exit" id="chatModeExit" type="button">就听歌</button></div>
+        <div class="composer">
+          <button class="icon-btn chat-peek" id="chatPeek" type="button" aria-label="看对话" title="看对话" aria-expanded="false"><svg class="ico"><use href="#i-chat"/></svg></button>
+          <input id="moodInput" type="text" maxlength="200" placeholder="跟 Vera 说点什么" autocomplete="off" enterkeyhint="send" />
+          <button class="icon-btn mic hidden" id="voiceBtn" data-cap="voice" type="button" aria-label="语音输入" title="按一下说话，再按一下送出"><svg class="ico"><use href="#i-mic"/></svg></button>
+          <button class="btn-send" id="sendBtn" type="button" aria-label="发送" title="发送"><svg class="ico"><use href="#i-send"/></svg></button>
+        </div>
       </div>
 
-      <aside class="side" id="side" aria-label="队列与最近听过"></aside>
+      <aside class="side" id="side" aria-label="音乐目录"></aside>
 
-      <!-- 驾驶模式：只剩大按钮和大字（drive.js；按钮转给上面那几个，播放逻辑不变） -->
-      <section class="drive hidden" id="drive" aria-label="驾驶模式">
+      <!-- 驾驶模式：接管正在响的那一路，只剩大按钮和大字（drive.js） -->
+      <section class="drive hidden" id="drive" data-target="music" data-playing="false" aria-label="驾驶模式">
         <div class="drive-top">
-          <button class="drive-exit" id="driveExit" type="button"><svg class="ico"><use href="#i-close"/></svg><span>退出驾驶</span></button>
-          <button class="drive-listen hidden" id="driveListen" type="button">就听歌</button>
-          <span class="drive-quality chip quality hidden" id="driveQuality"></span>
+          <button class="back-btn drive-exit" id="driveExit" type="button" aria-label="返回音乐"><svg class="ico"><use href="#i-back"/></svg><span data-back-label>音乐</span></button>
+          <div class="drive-top-right">
+            <button class="drive-listen hidden" id="driveListen" type="button">就听歌</button>
+            <span class="drive-quality chip quality hidden" id="driveQuality"></span>
+          </div>
         </div>
         <div class="drive-info">
-          <div class="drive-title" id="driveTitle"></div>
           <div class="drive-artist" id="driveArtist"></div>
+          <div class="drive-title" id="driveTitle"></div>
           <div class="drive-status" id="driveStatus" role="status"></div>
         </div>
         <div class="drive-keys">
-          <button class="drive-key heart" id="driveFav" type="button" aria-label="收藏" aria-pressed="false"><svg class="ico"><use href="#i-heart"/></svg></button>
-          <button class="drive-key play" id="drivePlay" type="button" aria-label="播放/暂停">
+          <button class="drive-key heart drive-music-ctl" id="driveFav" type="button" aria-label="喜欢" aria-pressed="false"><svg class="ico"><use href="#i-heart"/></svg></button>
+          <button class="drive-key drive-skip drive-long-ctl" id="driveBack15" type="button" aria-label="后退 15 秒">−15</button>
+          <button class="drive-key play" id="drivePlay" type="button" aria-label="播放">
             <svg class="ico ico-play"><use href="#i-play"/></svg>
             <svg class="ico ico-pause"><use href="#i-pause"/></svg>
           </button>
-          <button class="drive-key" id="driveNext" type="button" aria-label="下一首"><svg class="ico"><use href="#i-next"/></svg></button>
+          <button class="drive-key drive-music-ctl" id="driveNext" type="button" aria-label="下一首"><svg class="ico"><use href="#i-next"/></svg></button>
+          <button class="drive-key drive-skip drive-long-ctl" id="driveFwd30" type="button" aria-label="前进 30 秒">+30</button>
         </div>
-        <button class="drive-mic" id="driveMic" type="button" aria-pressed="false"><svg class="ico"><use href="#i-mic"/></svg><span id="driveMicText">点一下说话</span></button>
+        <button class="drive-mic" id="driveMic" type="button" aria-pressed="false"><svg class="ico"><use href="#i-mic"/></svg><span id="driveMicText">跟 Vera 说</span></button>
         <form class="drive-type hidden" id="driveType" autocomplete="off">
           <input id="driveInput" type="text" maxlength="200" enterkeyhint="send" placeholder="点键盘上的麦克风说" aria-label="想听什么" />
           <button class="drive-send" type="submit">发送</button>
@@ -201,17 +221,99 @@
       </div>
     </div>
 
-    <div class="sheet-backdrop hidden" id="settingsBackdrop" aria-hidden="true">
-      <section class="sheet" role="dialog" aria-modal="true" aria-label="设置">
-        <header class="sheet-head">
-          <h2>设置</h2>
-          <button class="icon-btn" id="settingsClose" type="button" aria-label="关闭" title="关闭"><svg class="ico"><use href="#i-close"/></svg></button>
+    <div class="sheet-backdrop set-backdrop hidden" id="settingsBackdrop" aria-hidden="true">
+      <section class="sheet set-shell" id="settingsShell" role="dialog" aria-modal="true" aria-label="设置" data-page="home">
+        <header class="set-head">
+          <button class="back-btn" id="settingsClose" type="button" aria-label="返回音乐"><svg class="ico"><use href="#i-back"/></svg><span data-back-label>音乐</span></button>
+          <button class="back-btn hidden" id="settingsSubBack" type="button" aria-label="返回设置"><svg class="ico"><use href="#i-back"/></svg><span>设置</span></button>
         </header>
 
-        <div class="sheet-body">
-          <section class="group">
-            <h3>大脑</h3>
-            <div class="seg" id="providerSeg" role="radiogroup" aria-label="大脑">
+        <!-- ══ 设置首页（规则 8：即点即生效，无底部保存键）══ -->
+        <div class="set-body set-page" data-settings-page="home">
+          <h1 class="set-title">设置</h1>
+          <p class="result set-feedback" id="settingsResult" role="status"></p>
+
+          <div class="set-cap">音乐</div>
+          <div class="set-card">
+            <div class="set-it set-it-seg">
+              <span class="set-row-label">推荐</span>
+              <div class="seg set-seg" id="modeSeg" role="radiogroup" aria-label="推荐">
+                <button type="button" role="radio" data-value="discovery" aria-checked="true">发现</button>
+                <button type="button" role="radio" data-value="balanced" aria-checked="false">平衡</button>
+                <button type="button" role="radio" data-value="familiar" aria-checked="false">熟悉</button>
+              </div>
+            </div>
+            <div class="set-it set-it-seg">
+              <span class="set-row-label">口播</span>
+              <div class="seg set-seg set-seg-talk" id="settingsTalkSeg" role="radiogroup" aria-label="口播">
+                <button type="button" role="radio" data-value="chatty" aria-checked="false">话多</button>
+                <button type="button" role="radio" data-value="normal" aria-checked="true">适中</button>
+                <button type="button" role="radio" data-value="quiet" aria-checked="false">安静</button>
+                <button type="button" role="radio" data-value="minimal" aria-checked="false">几乎不说</button>
+              </div>
+            </div>
+            <div class="set-it hidden" id="toneExtensionField">
+              <span class="set-label" id="toneExtensionLabel">我的语气补充</span>
+              <button class="set-switch" id="toneExtensionSwitch" type="button" role="switch" aria-checked="true" aria-labelledby="toneExtensionLabel"><span class="set-switch-track"><span class="set-switch-knob"></span></span></button>
+            </div>
+            <div class="set-it set-select-row">
+              <span class="set-label">音质</span>
+              <span class="set-val" id="audioQualityVal">—</span>
+              <span class="set-chev" aria-hidden="true">›</span>
+              <select class="set-native-select" id="audioQualitySelect" aria-label="音质"></select>
+            </div>
+            <button class="set-it set-nav" id="settingsGoLib" type="button">
+              <span class="set-label">曲库</span>
+              <span class="set-val" id="settingsLibSummary">—</span>
+              <span class="set-chev" aria-hidden="true">›</span>
+            </button>
+          </div>
+
+          <div class="set-cap">声音与大脑</div>
+          <div class="set-card">
+            <button class="set-it set-nav" id="settingsGoBrain" type="button">
+              <span class="set-label">大脑</span>
+              <span class="set-val" id="settingsBrainVal">—</span>
+              <span class="set-dot" id="settingsBrainDot" data-status="unknown" aria-hidden="true"></span>
+              <span class="set-chev" aria-hidden="true">›</span>
+            </button>
+            <button class="set-it set-nav" id="settingsGoVoice" type="button">
+              <span class="set-label">语音</span>
+              <span class="set-val" id="settingsVoiceVal">—</span>
+              <span class="set-dot" id="settingsVoiceDot" data-status="unknown" aria-hidden="true"></span>
+              <span class="set-chev" aria-hidden="true">›</span>
+            </button>
+          </div>
+
+          <div class="set-cap">记忆</div>
+          <div class="set-card">
+            <button class="set-it set-nav" id="settingsGoMemory" type="button">
+              <span class="set-label">听歌画像</span>
+              <span class="set-chev" aria-hidden="true">›</span>
+            </button>
+            <button class="set-it set-nav hidden" id="settingsGoNotebook" data-cap="notebook" data-nb type="button">
+              <span class="set-label">Vera 的笔记本</span>
+              <span class="set-chev" aria-hidden="true">›</span>
+            </button>
+          </div>
+
+          <div class="set-cap">外观</div>
+          <div class="set-card set-card-seg">
+            <div class="seg set-seg" id="themeSeg" role="radiogroup" aria-label="外观">
+              <button type="button" role="radio" data-value="dark" aria-checked="true">深色</button>
+              <button type="button" role="radio" data-value="light" aria-checked="false">浅色</button>
+              <button type="button" role="radio" data-value="auto" aria-checked="false">跟随系统</button>
+            </div>
+          </div>
+
+          <p class="version set-version hidden" data-version></p>
+        </div>
+
+        <!-- ══ 大脑子页 ══ -->
+        <div class="set-sub-wrap hidden" data-settings-page="brain">
+          <div class="set-body">
+            <h1 class="set-title">大脑</h1>
+            <div class="seg set-seg set-sub-seg" id="providerSeg" role="radiogroup" aria-label="大脑">
               <button type="button" role="radio" data-value="local" aria-checked="true">本地盒子</button>
               <button type="button" role="radio" data-value="claude" aria-checked="false">Claude</button>
               <button type="button" role="radio" data-value="deepseek" aria-checked="false">DeepSeek</button>
@@ -219,32 +321,60 @@
             </div>
             <div class="pane" data-for="providerSeg" data-pane="local">
               <label class="field"><span>服务地址</span><input id="localBaseUrl" type="text" autocomplete="off" spellcheck="false" /></label>
-              <label class="field"><span>模型名</span><input id="localModel" type="text" autocomplete="off" spellcheck="false" /></label>
-              <label class="field"><span>API Key</span><input id="localLlmApiKey" type="password" autocomplete="off" spellcheck="false" /></label>
+              <label class="field"><span>模型</span><input id="localModel" type="text" autocomplete="off" spellcheck="false" /></label>
+              <div class="field key-field" data-key-field="local">
+                <span>API Key</span>
+                <div class="key-mask hidden" id="localKeyMask">
+                  <span class="mono set-val">已设置 ••••</span>
+                  <button class="btn-line key-replace" type="button" data-key-replace="local">更换</button>
+                </div>
+                <div class="key-input-row" id="localKeyInputRow">
+                  <input id="localLlmApiKey" type="password" autocomplete="off" spellcheck="false" />
+                  <button class="btn-line key-cancel hidden" type="button" data-key-cancel="local">取消</button>
+                </div>
+              </div>
             </div>
             <div class="pane hidden" data-for="providerSeg" data-pane="claude">
               <label class="field"><span>模型</span><select id="claudeModelSelect"></select></label>
+              <p class="risk">你说的话和口播稿会发送到 Anthropic 云端。</p>
             </div>
             <div class="pane hidden" data-for="providerSeg" data-pane="deepseek">
               <label class="field"><span>模型</span><select id="deepseekModelSelect"></select></label>
-              <label class="field"><span>API Key</span><input id="deepseekApiKey" type="password" autocomplete="off" spellcheck="false" /></label>
+              <div class="field key-field" data-key-field="deepseek">
+                <span>API Key</span>
+                <div class="key-mask hidden" id="deepseekKeyMask">
+                  <span class="mono set-val">已设置 ••••</span>
+                  <button class="btn-line key-replace" type="button" data-key-replace="deepseek">更换</button>
+                </div>
+                <div class="key-input-row" id="deepseekKeyInputRow">
+                  <input id="deepseekApiKey" type="password" autocomplete="off" spellcheck="false" />
+                  <button class="btn-line key-cancel hidden" type="button" data-key-cancel="deepseek">取消</button>
+                </div>
+              </div>
               <p class="risk">你说的话和口播稿会发送到 DeepSeek 云端。</p>
             </div>
             <div class="pane hidden" data-for="providerSeg" data-pane="gateway">
               <label class="field"><span>服务地址</span><input id="gatewayBaseUrl" type="text" autocomplete="off" spellcheck="false" /></label>
-              <label class="field"><span>模型名</span><input id="gatewayModel" type="text" autocomplete="off" spellcheck="false" /></label>
+              <label class="field"><span>模型</span><input id="gatewayModel" type="text" autocomplete="off" spellcheck="false" /></label>
             </div>
             <p class="warn hidden" id="llmWarn"></p>
             <div class="test-row">
               <button class="btn-line" id="testModelBtn" type="button">测速</button>
-              <span class="result" id="modelResult"></span>
+              <span class="result mono" id="modelResult"></span>
             </div>
-          </section>
+          </div>
+          <footer class="set-foot">
+            <p class="result set-foot-msg" id="brainSaveResult" role="status"></p>
+            <button class="set-save-btn" id="saveBrainBtn" type="button" disabled>已保存</button>
+          </footer>
+        </div>
 
-          <section class="group">
-            <h3>语音</h3>
-            <div class="seg" id="ttsSeg" role="radiogroup" aria-label="语音">
-              <button type="button" role="radio" data-value="pc5090" aria-checked="true">5090 语音</button>
+        <!-- ══ 语音子页 ══ -->
+        <div class="set-sub-wrap hidden" data-settings-page="voice">
+          <div class="set-body">
+            <h1 class="set-title">语音</h1>
+            <div class="seg set-seg set-sub-seg" id="ttsSeg" role="radiogroup" aria-label="语音">
+              <button type="button" role="radio" data-value="pc5090" aria-checked="true">5090</button>
               <button type="button" role="radio" data-value="fish" aria-checked="false">Fish</button>
             </div>
             <div class="pane" data-for="ttsSeg" data-pane="pc5090">
@@ -252,183 +382,232 @@
               <label class="field"><span>音色</span><input id="pc5090Voice" type="text" autocomplete="off" spellcheck="false" /></label>
             </div>
             <div class="pane hidden" data-for="ttsSeg" data-pane="fish">
-              <label class="field"><span>API Key</span><input id="fishApiKey" type="password" autocomplete="off" spellcheck="false" /></label>
+              <div class="field key-field" data-key-field="fish">
+                <span>API Key</span>
+                <div class="key-mask hidden" id="fishKeyMask">
+                  <span class="mono set-val">已设置 ••••</span>
+                  <button class="btn-line key-replace" type="button" data-key-replace="fish">更换</button>
+                </div>
+                <div class="key-input-row" id="fishKeyInputRow">
+                  <input id="fishApiKey" type="password" autocomplete="off" spellcheck="false" />
+                  <button class="btn-line key-cancel hidden" type="button" data-key-cancel="fish">取消</button>
+                </div>
+              </div>
               <div class="field-row">
                 <label class="field"><span>模型</span><select id="fishModelSelect"></select></label>
                 <label class="field"><span>音色 ID</span><input id="fishVoiceId" type="text" autocomplete="off" spellcheck="false" /></label>
               </div>
-              <button class="balance hidden" id="fishBalance" type="button"><span>余额</span><b id="fishBalanceVal">—</b></button>
+              <button class="balance set-balance hidden" id="fishBalance" type="button"><span>余额</span><b class="mono" id="fishBalanceVal">—</b></button>
             </div>
             <div class="test-row">
               <button class="btn-line" id="testTtsBtn" type="button">试听</button>
-              <span class="result" id="ttsResult"></span>
+              <span class="result mono" id="ttsResult"></span>
             </div>
             <audio class="preview hidden" id="ttsPreview" controls preload="none"></audio>
-          </section>
+          </div>
+          <footer class="set-foot">
+            <p class="result set-foot-msg" id="voiceSaveResult" role="status"></p>
+            <button class="set-save-btn" id="saveVoiceBtn" type="button" disabled>已保存</button>
+          </footer>
+        </div>
 
-          <section class="group">
-            <h3>推荐</h3>
-            <div class="seg" id="modeSeg" role="radiogroup" aria-label="推荐">
-              <button type="button" role="radio" data-value="discovery" aria-checked="true">发现</button>
-              <button type="button" role="radio" data-value="balanced" aria-checked="false">平衡</button>
-              <button type="button" role="radio" data-value="familiar" aria-checked="false">熟悉</button>
-            </div>
-            <label class="field"><span>音质</span><select id="audioQualitySelect"></select></label>
-            <label class="field"><span>口播</span><select id="talkSelect"><option value="chatty">话多</option><option value="normal">适中</option><option value="quiet">安静</option><option value="minimal">几乎不说</option></select></label>
-            <label class="field hidden" id="toneExtensionField"><span id="toneExtensionLabel"></span><select id="toneExtensionSelect"><option value="on">开</option><option value="off">关</option></select></label>
-          </section>
+        <!-- ══ 曲库子页（即时生效）══ -->
+        <div class="set-body set-page hidden" data-settings-page="lib">
+          <h1 class="set-title">曲库</h1>
+          <div class="set-sub-count">口味曲库 <span id="favoritesCount">—</span></div>
+          <div class="inline-form set-import-form">
+            <input id="favoritePlaylistInput" type="text" placeholder="网易云歌单链接或 ID" aria-label="网易云歌单" autocomplete="off" spellcheck="false" />
+            <button class="btn-line" id="importFavoritesBtn" type="button">导入</button>
+          </div>
+          <p class="result" id="favoritesImportResult" role="status"></p>
+          <div class="set-cap">以后不放</div>
+          <div class="set-card set-ban-card" id="banList"></div>
+        </div>
 
-          <section class="group">
-            <h3>曲库<span class="count" id="favoritesCount">—</span></h3>
-            <div class="inline-form">
-              <input id="favoritePlaylistInput" type="text" placeholder="网易云歌单链接或 ID" autocomplete="off" spellcheck="false" />
-              <button class="btn-line" id="importFavoritesBtn" type="button">导入</button>
-            </div>
-            <p class="result" id="favoritesImportResult"></p>
-            <h4>以后不放</h4>
-            <div class="ban-list" id="banList"></div>
-          </section>
-
-          <section class="group">
-            <h3>记忆<button class="link" id="refreshProfileBtn" type="button">刷新</button></h3>
+        <!-- ══ 记忆子页 ══ -->
+        <div class="set-body set-page hidden" data-settings-page="memory">
+          <div class="set-title-row">
+            <h1 class="set-title">记忆</h1>
+            <button class="btn-line" id="refreshProfileBtn" type="button">刷新</button>
+          </div>
+          <div class="set-card set-profile-card">
             <div class="profile" id="profileSummary"></div>
-          </section>
-
-          <section class="group">
-            <h3>外观</h3>
-            <div class="seg" id="themeSeg" role="radiogroup" aria-label="外观">
-              <button type="button" role="radio" data-value="dark" aria-checked="true">DARK</button>
-              <button type="button" role="radio" data-value="light" aria-checked="false">LIGHT</button>
-            </div>
-          </section>
-          <p class="version hidden" data-version></p>
-        </div>
-
-        <footer class="sheet-foot">
-          <span class="result" id="settingsResult"></span>
-          <button class="btn-solid" id="saveSettingsBtn" type="button">保存</button>
-        </footer>
-      </section>
-    </div>
-
-    <!-- 公用版：账号与设备、最近听过、绑定网易云 -->
-    <div class="sheet-backdrop hidden" id="accountBackdrop">
-      <section class="sheet" role="dialog" aria-modal="true" aria-label="账号与设备">
-        <header class="sheet-head"><h2 id="meName">Claudio</h2><button class="icon-btn" data-close type="button" aria-label="关闭"><svg class="ico"><use href="#i-close"/></svg></button></header>
-        <div class="sheet-body">
-          <section class="group">
-            <h3>网易云</h3>
-            <div class="row"><span id="ncmState"></span><button class="btn-line" id="ncmBtn" type="button"></button></div>
-          </section>
-          <section class="group">
-            <h3>口播</h3>
-            <div class="seg" id="talkSeg" role="radiogroup" aria-label="口播">
-              <button type="button" role="radio" data-value="chatty" aria-checked="false">话多</button>
-              <button type="button" role="radio" data-value="normal" aria-checked="true">适中</button>
-              <button type="button" role="radio" data-value="quiet" aria-checked="false">安静</button>
-              <button type="button" role="radio" data-value="minimal" aria-checked="false">几乎不说</button>
-            </div>
-          </section>
-          <section class="group hidden" id="chatGroup" data-cap="chatMode">
-            <h3>聊天模式</h3>
-            <div class="seg" id="chatSeg" role="radiogroup" aria-label="聊天模式">
-              <button type="button" role="radio" data-value="on" aria-checked="true">开</button>
-              <button type="button" role="radio" data-value="off" aria-checked="false">关</button>
-            </div>
-          </section>
-          <section class="group hidden" id="adultGroup">
-            <h3 id="adultTitle"></h3>
-            <div class="seg" id="adultSeg" role="radiogroup" aria-label="开关">
-              <button type="button" role="radio" data-value="off" aria-checked="true">关</button>
-              <button type="button" role="radio" data-value="on" aria-checked="false">开</button>
-            </div>
-          </section>
-          <section class="group">
-            <h3>设备<span class="count" id="devState"></span></h3>
-            <div class="row"><span class="dim">在另一台设备上输入配对码</span><button class="btn-line" id="pairBtn" type="button">添加设备</button></div>
-            <div class="pair hidden" id="pairShow"></div>
-            <div class="row hidden" id="pairLinkRow"><span class="dim pair-url" id="pairUrl"></span><button class="btn-line" id="pairCopy" type="button">复制链接</button></div>
-          </section>
-          <section class="group">
-            <h3>记忆</h3>
-            <div class="row"><span class="dim" id="memState"></span><button class="btn-line" id="memBtn" type="button">清空（含最近听过）</button></div>
-            <div class="row"><span class="dim">她记得你，不记得别人</span><a class="btn-line" href="/notebook">打开笔记本</a></div>
-          </section>
-          <section class="group">
-            <div class="row"><span></span><button class="btn-line danger" id="logoutBtn" type="button">退出这台设备</button></div>
-          </section>
-          <p class="version hidden" data-version></p>
-        </div>
-      </section>
-    </div>
-
-    <div class="sheet-backdrop hidden" id="historyBackdrop">
-      <section class="sheet" role="dialog" aria-modal="true" aria-label="最近听过">
-        <header class="sheet-head"><h2>最近听过</h2><button class="icon-btn" data-close type="button" aria-label="关闭"><svg class="ico"><use href="#i-close"/></svg></button></header>
-        <div class="sheet-body">
-          <ol class="history" id="historyList"></ol>
-          <p class="result hidden" id="historyEmpty">还没听过歌</p>
-        </div>
-      </section>
-    </div>
-
-    <!-- 好友互荐（两版共用，web/friends.js） -->
-    <div class="sheet-backdrop hidden" id="friendsBackdrop">
-      <section class="sheet" role="dialog" aria-modal="true" aria-label="好友">
-        <header class="sheet-head"><h2>好友</h2><button class="icon-btn" data-close type="button" aria-label="关闭"><svg class="ico"><use href="#i-close"/></svg></button></header>
-        <div class="sheet-body">
-          <div class="seg friends-tabs hidden" id="friendsTabs" role="radiogroup" aria-label="好友 / 广场">
-            <button type="button" role="radio" data-value="friends" aria-checked="true">好友</button>
-            <button type="button" role="radio" data-value="plaza" aria-checked="false">广场</button>
           </div>
-          <div id="plazaPane" class="hidden">
-            <section class="group">
-              <ol class="rec-list" id="plazaList"></ol>
-              <p class="dim" id="plazaEmpty">广场上还没有推荐</p>
-            </section>
-            <section class="group hidden" id="plazaMineGroup">
-              <h3>我推荐的</h3>
-              <ol class="rec-list" id="plazaMine"></ol>
-            </section>
+        </div>
+
+        <!-- ══ 没保存就返回：底部确认 ══ -->
+        <div class="set-ask-veil hidden" id="settingsUnsavedVeil" aria-hidden="true">
+          <div class="set-ask-sheet" role="alertdialog" aria-modal="true" aria-label="改动还没保存">
+            <div class="set-ask-title">改动还没保存</div>
+            <button class="set-ask-save" id="settingsAskSave" type="button">保存</button>
+            <button class="set-ask-discard" id="settingsAskDiscard" type="button">不保存</button>
           </div>
-          <div id="friendsPane">
-          <section class="group">
-            <div class="inline-form"><input id="friendCode" inputmode="numeric" maxlength="6" placeholder="对方的好友码" autocomplete="off" aria-label="好友码" /><button class="btn-line" id="friendAdd" type="button">加好友</button></div>
-            <div class="row friend-code-row"><span class="dim">让对方输入你的好友码</span><button class="btn-line" id="myCodeBtn" type="button">我的好友码</button></div>
-            <div class="pair hidden" id="myCode"></div>
-            <p class="result" id="friendMsg"></p>
-          </section>
-          <section class="group">
-            <h3>好友<span class="count" id="friendCount"></span></h3>
-            <ul class="friend-list" id="friendList"></ul>
-            <p class="dim" id="friendEmpty">还没有好友</p>
-          </section>
-          <section class="group hidden" id="recInboxGroup">
-            <h3>收到的</h3>
-            <ol class="rec-list" id="recInbox"></ol>
-          </section>
-          <section class="group hidden" id="recSentGroup">
-            <h3>发出的</h3>
-            <ol class="rec-list" id="recSent"></ol>
-          </section>
-          <section class="group">
-            <h3>我</h3>
-            <div class="inline-form"><input id="friendNick" maxlength="12" autocomplete="off" aria-label="昵称" /></div>
-            <h4>接收推荐</h4>
-            <div class="seg" id="friendAccept" role="radiogroup" aria-label="接收推荐">
-              <button type="button" role="radio" data-value="on" aria-checked="true">接收</button>
-              <button type="button" role="radio" data-value="off" aria-checked="false">暂不接收</button>
+        </div>
+      </section>
+    </div>
+
+    <!-- 公用版：设置（二级页样式，即点即生效，无 ×） -->
+    <div class="sheet-backdrop set-backdrop hidden" id="accountBackdrop" aria-hidden="true">
+      <section class="sheet set-shell" role="dialog" aria-modal="true" aria-label="设置">
+        <header class="set-head">
+          <button class="back-btn" data-close type="button" aria-label="返回音乐"><svg class="ico"><use href="#i-back"/></svg><span data-back-label>音乐</span></button>
+        </header>
+        <div class="set-body">
+          <h1 class="set-title" id="meName">Claudio</h1>
+          <p class="result set-feedback" id="accountResult" role="status"></p>
+
+          <div class="set-cap">音乐</div>
+          <div class="set-card">
+            <div class="set-it set-it-seg">
+              <span class="set-row-label">口播</span>
+              <div class="seg set-seg set-seg-talk" id="talkSeg" role="radiogroup" aria-label="口播">
+                <button type="button" role="radio" data-value="chatty" aria-checked="false">话多</button>
+                <button type="button" role="radio" data-value="normal" aria-checked="true">适中</button>
+                <button type="button" role="radio" data-value="quiet" aria-checked="false">安静</button>
+                <button type="button" role="radio" data-value="minimal" aria-checked="false">几乎不说</button>
+              </div>
             </div>
-            <h4>好友插队</h4>
-            <div class="seg" id="friendInsert" role="radiogroup" aria-label="好友推荐自动插队">
-              <button type="button" role="radio" data-value="on" aria-checked="true">自动插队</button>
-              <button type="button" role="radio" data-value="off" aria-checked="false">放进列表</button>
+            <div class="set-it set-it-seg hidden" id="chatGroup" data-cap="chatMode">
+              <span class="set-row-label set-row-label-wide">聊天模式</span>
+              <div class="seg set-seg" id="chatSeg" role="radiogroup" aria-label="聊天模式">
+                <button type="button" role="radio" data-value="on" aria-checked="true">开</button>
+                <button type="button" role="radio" data-value="off" aria-checked="false">关</button>
+              </div>
             </div>
-          </section>
-          <section class="group hidden" id="blockedGroup">
-            <h3>已屏蔽</h3>
-            <ul class="friend-list" id="blockedList"></ul>
-          </section>
+            <div class="set-it set-it-seg hidden" id="adultGroup">
+              <span class="set-row-label set-row-label-wide" id="adultTitle"></span>
+              <div class="seg set-seg" id="adultSeg" role="radiogroup" aria-label="开关">
+                <button type="button" role="radio" data-value="off" aria-checked="true">关</button>
+                <button type="button" role="radio" data-value="on" aria-checked="false">开</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="set-cap">账号</div>
+          <div class="set-card">
+            <div class="set-it set-it-action">
+              <div class="set-stack">
+                <span class="set-label">网易云</span>
+                <span class="set-val set-sub" id="ncmState"></span>
+              </div>
+              <button class="btn-line" id="ncmBtn" type="button"></button>
+            </div>
+            <div class="set-it hidden" id="quotaGroup" data-cap="quota">
+              <span class="set-label">额度</span>
+              <span class="set-val quota-in-sheet" id="quotaTag"></span>
+            </div>
+          </div>
+
+          <div class="set-cap">设备<span class="set-cap-count mono" id="devState"></span></div>
+          <div class="set-card">
+            <div class="set-it set-it-action">
+              <span class="set-label dim">在另一台设备上输入配对码</span>
+              <button class="btn-line" id="pairBtn" type="button">添加设备</button>
+            </div>
+            <div class="pair set-pair hidden" id="pairShow"></div>
+            <div class="set-it set-it-action hidden" id="pairLinkRow">
+              <span class="dim pair-url" id="pairUrl"></span>
+              <button class="btn-line" id="pairCopy" type="button">复制链接</button>
+            </div>
+          </div>
+
+          <div class="set-cap">记忆</div>
+          <div class="set-card">
+            <div class="set-it set-it-action">
+              <span class="set-label dim" id="memState"></span>
+              <button class="btn-line" id="memBtn" type="button">清空（含最近听过）</button>
+            </div>
+            <a class="set-it set-nav set-link hidden" href="/notebook" data-cap="notebook">
+              <span class="set-label">Vera 的笔记本</span>
+              <span class="set-chev" aria-hidden="true">›</span>
+            </a>
+          </div>
+
+          <div class="set-cap">外观</div>
+          <div class="set-card set-card-seg">
+            <div class="seg set-seg" id="publicThemeSeg" role="radiogroup" aria-label="外观">
+              <button type="button" role="radio" data-value="dark" aria-checked="true">深色</button>
+              <button type="button" role="radio" data-value="light" aria-checked="false">浅色</button>
+              <button type="button" role="radio" data-value="auto" aria-checked="false">跟随系统</button>
+            </div>
+          </div>
+
+          <div class="set-card set-card-logout">
+            <button class="set-it set-danger" id="logoutBtn" type="button">退出这台设备</button>
+          </div>
+          <p class="version set-version hidden" data-version></p>
+        </div>
+      </section>
+    </div>
+
+    <!-- 音乐目录二级页（<1440 宽全屏 / 弹窗；≥1440 宽由右侧常驻栏 #side 直接承载同一套内容） -->
+    <div class="lib-backdrop hidden" id="musicLibBackdrop" aria-hidden="true">
+      <section class="lib-shell" role="dialog" aria-modal="true" aria-label="音乐目录">
+        <header class="lib-head">
+          <button class="back-btn" id="musicLibBack" data-close type="button" aria-label="返回音乐"><svg class="ico"><use href="#i-back"/></svg><span data-back-label>音乐</span></button>
+        </header>
+        <div class="lib-tabs-wrap" id="musicLibTabsWrap"></div>
+        <div class="lib-body" id="musicLibBody">
+          <ol class="history lib-list" id="musicLibList"></ol>
+          <p class="dim lib-empty hidden" id="musicLibEmpty">还没听过歌</p>
+          <div class="stats lib-stats hidden" id="musicLibStats"></div>
+          <div class="lib-friends-slot hidden" id="musicLibFriendsSlot">
+            <!-- 好友互荐与广场（两版共用，web/friends.js；按宽度挂在目录二级页或右侧常驻栏 #side 中） -->
+            <div class="friends-root hidden" id="friendsRoot">
+              <div class="seg friends-tabs hidden" id="friendsTabs" role="tablist" aria-label="好友 / 广场">
+                <button type="button" role="tab" data-value="friends" aria-selected="true" aria-checked="true">好友</button>
+                <button type="button" role="tab" data-value="plaza" aria-selected="false" aria-checked="false">广场</button>
+              </div>
+              <p class="result" id="friendMsg" role="status"></p>
+              <div id="plazaPane" class="hidden">
+                <section class="group">
+                  <ol class="rec-list" id="plazaList"></ol>
+                  <p class="dim" id="plazaEmpty">广场上还没有推荐</p>
+                </section>
+                <section class="group hidden" id="plazaMineGroup">
+                  <h3>我推荐的</h3>
+                  <ol class="rec-list" id="plazaMine"></ol>
+                </section>
+              </div>
+              <div id="friendsPane">
+                <section class="group hidden" id="recInboxGroup">
+                  <h3>收到的</h3>
+                  <ol class="rec-list" id="recInbox"></ol>
+                </section>
+                <section class="group">
+                  <div class="inline-form"><input id="friendCode" inputmode="numeric" maxlength="6" placeholder="对方的好友码" autocomplete="off" aria-label="好友码" /><button class="btn-line" id="friendAdd" type="button">加好友</button></div>
+                  <div class="row friend-code-row"><span class="dim">让对方输入你的好友码</span><button class="btn-line" id="myCodeBtn" type="button">我的好友码</button></div>
+                  <div class="pair hidden" id="myCode"></div>
+                </section>
+                <section class="group">
+                  <h3>好友<span class="count" id="friendCount"></span></h3>
+                  <ul class="friend-list" id="friendList"></ul>
+                  <p class="dim" id="friendEmpty">还没有好友</p>
+                </section>
+                <section class="group hidden" id="recSentGroup">
+                  <h3>发出的</h3>
+                  <ol class="rec-list" id="recSent"></ol>
+                </section>
+                <section class="group">
+                  <h3>我</h3>
+                  <div class="inline-form"><input id="friendNick" maxlength="12" autocomplete="off" aria-label="昵称" /></div>
+                  <h4>接收推荐</h4>
+                  <div class="seg" id="friendAccept" role="radiogroup" aria-label="接收推荐">
+                    <button type="button" role="radio" data-value="on" aria-checked="true">接收</button>
+                    <button type="button" role="radio" data-value="off" aria-checked="false">暂不接收</button>
+                  </div>
+                  <h4>好友插队</h4>
+                  <div class="seg" id="friendInsert" role="radiogroup" aria-label="好友推荐自动插队">
+                    <button type="button" role="radio" data-value="on" aria-checked="true">自动插队</button>
+                    <button type="button" role="radio" data-value="off" aria-checked="false">放进列表</button>
+                  </div>
+                </section>
+                <section class="group hidden" id="blockedGroup">
+                  <h3>已屏蔽</h3>
+                  <ul class="friend-list" id="blockedList"></ul>
+                </section>
+              </div>
+            </div>
           </div>
         </div>
       </section>
@@ -436,8 +615,9 @@
 
     <div class="sheet-backdrop hidden" id="recBackdrop">
       <section class="sheet sheet-sm" role="dialog" aria-modal="true" aria-label="推荐给好友">
-        <header class="sheet-head"><h2 id="recTitle">推荐</h2><button class="icon-btn" data-close type="button" aria-label="关闭"><svg class="ico"><use href="#i-close"/></svg></button></header>
+        <header class="sheet-head sheet-head-back"><button class="back-btn" data-close type="button" aria-label="返回音乐"><svg class="ico"><use href="#i-back"/></svg><span data-back-label>音乐</span></button></header>
         <div class="sheet-body rec-body">
+          <p class="sheet-lead" id="recTitle">推荐</p>
           <div class="rec-pick" id="recPick" role="radiogroup" aria-label="推荐给谁"></div>
           <div class="inline-form"><input id="recNote" maxlength="30" placeholder="附一句话（可不填）" autocomplete="off" aria-label="附言" /></div>
           <div class="row"><p class="result" id="recMsg"></p><button class="btn-solid" id="recSend" type="button" disabled>推荐</button></div>
@@ -447,7 +627,7 @@
 
     <div class="sheet-backdrop hidden" id="qrBackdrop">
       <section class="sheet sheet-sm" role="dialog" aria-modal="true" aria-label="绑定网易云">
-        <header class="sheet-head"><h2>绑定网易云</h2><button class="icon-btn" data-close type="button" aria-label="关闭"><svg class="ico"><use href="#i-close"/></svg></button></header>
+        <header class="sheet-head sheet-head-back"><button class="back-btn" data-close type="button" aria-label="返回设置"><svg class="ico"><use href="#i-back"/></svg><span data-back-label>设置</span></button></header>
         <div class="sheet-body qr-body">
           <img id="qrImg" alt="网易云登录二维码" width="200" height="200" />
           <p class="result" id="qrMsg">用网易云音乐 App 扫码</p>
@@ -455,6 +635,15 @@
       </section>
     </div>
 
-    <script src="/boot.js?v=32" type="module"></script>
+    <!-- 睡眠定时：底部小抽屉（三入口共用，跟着正在响的那一路走） -->
+    <div class="sleep-backdrop hidden" id="sleepBackdrop" aria-hidden="true">
+      <button class="sleep-veil" id="sleepVeil" type="button" aria-label="关闭"></button>
+      <div class="sleep-sheet" id="sleepSheet" role="dialog" aria-modal="true" aria-label="睡眠定时">
+        <div class="sleep-handle" aria-hidden="true"></div>
+        <div class="sleep-opts" id="sleepOpts"></div>
+      </div>
+    </div>
+
+    <script src="/boot.js?v=68" type="module"></script>
   </body>
 </html>

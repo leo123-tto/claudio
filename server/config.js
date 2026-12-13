@@ -32,6 +32,7 @@ export function resolvePaths({ resourceRoot: resources, dataRoot: data }) {
     logs: path.join(cache, 'logs'),
     state: path.join(cache, 'state.json'),
     podcasts: path.join(writable, 'podcasts'),
+    dramas: path.join(writable, 'dramas'),
   };
 }
 
@@ -96,6 +97,8 @@ export const config = {
 
   tts: {
     provider: env.TTS_PROVIDER ?? 'fish', // 默认 Fish；绝不自动回退到 macOS say
+    // 老板打开个人版电台页面时按不抢占规则异步预热 5090 语音档（默认开，PERSONAL_TTS_WAKE=0 可单独关）
+    personalWake: env.PERSONAL_TTS_WAKE !== '0',
     say: {
       voice: env.SAY_VOICE ?? 'Tingting',
     },

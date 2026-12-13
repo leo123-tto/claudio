@@ -1,21 +1,23 @@
-import { resolveAirPlayMode, resolveAudioEngine } from './airplay.js';
-import { executePlayerAction } from './player-actions.js';
-import { classifyPlaybackFault } from './playback-fault.js';
-import { SAY_LEAD_S } from './say-sync.js';
-import { attachVoice } from './voice-stream.js';
-import { laneView, shortText } from './lane-status.js';
-import { isSystemPause, planOnReturn, rewindTarget } from './interruption.js';
-import { deviceIdentity } from './handoff.js';
-import { envelopeValue, equalPower, crossfadeDuration, mediaDeadline, waitForPlaying, waitForCanPlay } from './transitions.js';
-import { parseLrc, createLyricView, startLyricClock, LYRIC_LEAD } from './lyrics.js';
-import { createCinema, fetchLyricFull } from './lyric-cinema.js?v=5';
-import { typewriter, renderStatic } from './subtitle.js';
-import { createCovers, createChatStrip, wireImmersive, BUBBLE_LINE, fmtTime, paintProgress, paintHeart, onEnter, createSayCard } from './ui.js';
-import { attachScrubber } from './scrubber.js';
-import { createQualityMenu } from './quality-menu.js';
-import { initSide } from './side.js';
-import { createListenLog } from './listen-meter.js';
-import { showToast, setToastText, tagFeedback } from './toast.js';
+import { resolveAirPlayMode, resolveAudioEngine } from './airplay.js?v=68';
+import { executePlayerAction } from './player-actions.js?v=68';
+import { classifyPlaybackFault } from './playback-fault.js?v=68';
+import { SAY_LEAD_S } from './say-sync.js?v=68';
+import { attachVoice } from './voice-stream.js?v=68';
+import { laneView, shortText } from './lane-status.js?v=68';
+import { isSystemPause, planOnReturn, rewindTarget } from './interruption.js?v=68';
+import { deviceIdentity } from './handoff.js?v=68';
+import { envelopeValue, equalPower, crossfadeDuration, mediaDeadline, waitForPlaying, waitForCanPlay } from './transitions.js?v=68';
+import { parseLrc, createLyricView, startLyricClock, LYRIC_LEAD } from './lyrics.js?v=68';
+import { createCinema, fetchLyricFull } from './lyric-cinema.js?v=68';
+import { typewriter, renderStatic } from './subtitle.js?v=68';
+import { createCovers, createChatStrip, wireImmersive, BUBBLE_LINE, fmtTime, paintProgress, paintHeart, onEnter, createSayCard } from './ui.js?v=68';
+import { attachScrubber } from './scrubber.js?v=68';
+import { createQualityMenu } from './quality-menu.js?v=68';
+import { initSide } from './side.js?v=68';
+import { createListenLog } from './listen-meter.js?v=68';
+import { showToast, setToastText, tagFeedback } from './toast.js?v=68';
+import { createIdleSleepState, stepIdleSleep } from './idle-sleep.js?v=68';
+import { THEME_STORAGE_KEY, PROVIDER_NAMES, VOICE_NAMES, normalizeThemePref, resolveEffectiveTheme, brainDotStatus, voiceDotStatus, formatLibSummary, isBrainDirty, isVoiceDirty, buildBrainPatch, buildBrainCredsPatch, buildVoicePatch, buildVoiceCredsPatch, resolveSettingsBack, createHomePatchQueue } from './settings-model.js?v=68';
 
 // Claudio · 点阵电台播放器
 // 两路音乐与独立口播混音；声音编排不依赖窗口绘制。
@@ -23,19 +25,27 @@ const $ = (id) => document.getElementById(id);
 const el = {};
 [
   'nowTitle', 'nowMeta', 'nowState', 'nowQuality',
-  'prevBtn', 'playBtn', 'nextBtn', 'stopBtn', 'dislikeBtn', 'favBtn', 'vol',
+  'prevBtn', 'playBtn', 'nextBtn', 'dislikeBtn', 'favBtn', 'vol',
   'curTime', 'durTime', 'bar', 'barFill', 'barBubble', 'queueCount',
-  'liveTag', 'lanePill', 'laneText', 'laneNote', 'chatMode', 'chatModeTag', 'chatModeExit', 'driveListen', 'connMsg', 'stream', 'nowPlaying', 'moodInput', 'voiceBtn', 'sleepBtn', 'sleepBadge', 'sendBtn', 'connState',
+  'lanePill', 'laneText', 'laneNote', 'chatMode', 'chatModeTag', 'chatModeExit', 'driveListen', 'connMsg', 'notice', 'stream', 'nowPlaying', 'moodInput', 'voiceBtn', 'sleepBtn', 'sleepBadge', 'sendBtn', 'connState',
   'meter', 'bdA', 'bdB', 'chat', 'chatLog', 'chatToggle', 'memoryPanel', 'memoryText',
   'fullscreenBtn', 'airplayBtn',
-  'settingsBtn', 'settingsBackdrop', 'settingsClose', 'settingsResult', 'saveSettingsBtn',
+  'settingsBtn', 'settingsBackdrop', 'settingsShell', 'settingsClose', 'settingsSubBack', 'settingsResult',
+  'settingsTalkSeg', 'toneExtensionField', 'toneExtensionLabel', 'toneExtensionSwitch',
+  'audioQualitySelect', 'audioQualityVal',
+  'settingsGoLib', 'settingsLibSummary',
+  'settingsGoBrain', 'settingsBrainVal', 'settingsBrainDot',
+  'settingsGoVoice', 'settingsVoiceVal', 'settingsVoiceDot',
+  'settingsGoMemory',
   'providerSeg', 'ttsSeg', 'modeSeg', 'themeSeg', 'llmWarn',
   'localBaseUrl', 'localModel', 'gatewayBaseUrl', 'gatewayModel', 'localLlmApiKey', 'claudeModelSelect', 'deepseekModelSelect', 'deepseekApiKey',
-  'testModelBtn', 'modelResult',
+  'localKeyMask', 'localKeyInputRow', 'deepseekKeyMask', 'deepseekKeyInputRow', 'fishKeyMask', 'fishKeyInputRow',
+  'testModelBtn', 'modelResult', 'saveBrainBtn', 'brainSaveResult',
   'pc5090BaseUrl', 'pc5090Voice', 'fishApiKey', 'fishModelSelect', 'fishVoiceId', 'fishBalance', 'fishBalanceVal',
-  'testTtsBtn', 'ttsResult', 'ttsPreview',
-  'audioQualitySelect', 'toneExtensionField', 'toneExtensionLabel', 'toneExtensionSelect', 'talkSelect', 'favoritesCount', 'favoritePlaylistInput', 'importFavoritesBtn', 'favoritesImportResult', 'banList',
+  'testTtsBtn', 'ttsResult', 'ttsPreview', 'saveVoiceBtn', 'voiceSaveResult',
+  'favoritesCount', 'favoritePlaylistInput', 'importFavoritesBtn', 'favoritesImportResult', 'banList',
   'profileSummary', 'refreshProfileBtn',
+  'settingsUnsavedVeil', 'settingsAskSave', 'settingsAskDiscard',
 ].forEach((id) => (el[id] = $(id)));
 const progressEls = { fill: el.barFill, cur: el.curTime, dur: el.durTime };
 
@@ -101,8 +111,7 @@ function reportVoiceSkip(reason, { soft = false } = {}) {
   } catch { /* 记不下来不影响放歌 */ }
 }
 
-// ── 设置：大脑 / 语音 / 推荐 / 音质 / 曲库 / 记忆 ──
-const PROVIDER_NAMES = { local: '本地盒子', claude: 'Claude', deepseek: 'DeepSeek', gateway: '网关' };
+// ── 设置：二级页（首页即点即生效；大脑 / 语音子页手动保存 + 未保存返回确认）──
 const OPTION_LABELS = {
   sonnet: 'Sonnet', opus: 'Opus',
   'deepseek-flash': 'V4.1 Flash', 'deepseek-v4-pro': 'V4 Pro',
@@ -112,9 +121,21 @@ const OPTION_LABELS = {
 const FISH_RECHARGE = 'https://fish.audio/zh-CN/app/developers/';
 const seconds = (ms) => (ms / 1000).toFixed(1);
 
+let settingsPage = 'home';
+let settingsAskTarget = 'home';
+let settingsFavCount = null;
+let settingsBanCount = null;
+let settingsLaneState = '';
+let settingsLaneDegraded = false;
+let settingsLaneCooldown = false;
+let settingsBusy = false;
+const keyEditing = { local: false, deepseek: false, fish: false };
+
 function showResult(node, text, kind = '') {
+  if (!node) return;
   node.textContent = text;
-  node.className = `result ${kind}`.trim();
+  node.classList.remove('ok', 'error', 'pending');
+  if (kind) node.classList.add(kind);
 }
 async function sendJson(url, method, body, fallback) {
   const init = { method };
@@ -129,23 +150,29 @@ async function sendJson(url, method, body, fallback) {
 
 // 分段按钮：同一组里只有一个 aria-checked=true
 function segValue(box) {
-  return box.querySelector('[aria-checked="true"]')?.dataset.value || '';
+  return box?.querySelector?.('[aria-checked="true"]')?.dataset?.value || '';
 }
 function segSelect(box, value) {
-  box.querySelectorAll('button').forEach((b) => b.setAttribute('aria-checked', String(b.dataset.value === value)));
+  box?.querySelectorAll?.('button').forEach((b) => b.setAttribute('aria-checked', String(b.dataset.value === value)));
 }
 function onSeg(box, handler) {
-  box.addEventListener('click', (event) => {
-    const button = event.target.closest('button');
+  box?.addEventListener('click', (event) => {
+    const button = event.target.closest?.('button');
     if (!button || button.getAttribute('aria-checked') === 'true') return;
     segSelect(box, button.dataset.value);
     handler(button.dataset.value);
   });
 }
 function fillSelect(select, ids, selected) {
+  if (!select) return;
   const list = !selected || ids.includes(selected) ? ids : [selected, ...ids];
   select.replaceChildren(...list.map((id) => new Option(OPTION_LABELS[id] || id, id)));
   select.value = list.includes(selected) ? selected : list[0];
+}
+function paintAudioQualityVal() {
+  if (!el.audioQualityVal) return;
+  const v = el.audioQualitySelect?.value || settingsPayload?.playback?.quality || '';
+  el.audioQualityVal.textContent = OPTION_LABELS[v] || v || '—';
 }
 // 每组分段按钮对应的面板：[data-for=分段 id][data-pane=值]
 function syncPanes(box) {
@@ -155,54 +182,148 @@ function syncPanes(box) {
 function syncSettingsPanes() {
   syncPanes(el.providerSeg);
   syncPanes(el.ttsSeg);
-  const provider = segValue(el.providerSeg);
-  el.llmWarn.classList.toggle('hidden', settingsPayload?.availability?.[provider] !== false);
-  el.llmWarn.textContent = provider === 'claude' ? '没找到 claude 命令'
-    : provider === 'gateway' ? '网关没配好（地址、模型名或 key 文件）' : '还没填 API Key';
-}
-function paintCredentials() {
-  const { credentials } = settingsPayload;
-  for (const [input, ready] of [
-    [el.localLlmApiKey, credentials.local],
-    [el.deepseekApiKey, credentials.deepseek],
-    [el.fishApiKey, credentials.fish],
-  ]) {
-    input.value = '';
-    input.placeholder = ready ? '已配置 · 留空不改' : '未配置';
+  const provider = segValue(el.providerSeg) || settingsPayload?.llm?.provider || 'local';
+  el.llmWarn?.classList.toggle('hidden', settingsPayload?.availability?.[provider] !== false);
+  if (el.llmWarn) {
+    el.llmWarn.textContent = provider === 'claude' ? '没找到 claude 命令'
+      : provider === 'gateway' ? '网关没配好（地址、模型名或 key 文件）' : '还没填 API Key';
   }
 }
-function paintSettings() {
-  const { llm, tts, recommendation, playback, options } = settingsPayload;
-  segSelect(el.providerSeg, llm.provider);
-  el.localBaseUrl.value = llm.local.baseUrl;
-  el.localModel.value = llm.models.local;
-  el.gatewayBaseUrl.value = llm.gateway?.baseUrl || '';
-  el.gatewayModel.value = llm.models.gateway || '';
-  fillSelect(el.claudeModelSelect, options.claudeModels, llm.models.claude);
-  fillSelect(el.deepseekModelSelect, options.deepseekModels, llm.models.deepseek);
-  segSelect(el.ttsSeg, tts.provider);
-  el.pc5090BaseUrl.value = tts.pc5090.baseUrl;
-  el.pc5090Voice.value = tts.pc5090.voice;
-  fillSelect(el.fishModelSelect, options.fishModels, tts.fish.model);
-  el.fishVoiceId.value = tts.fish.referenceId || '';
-  segSelect(el.modeSeg, recommendation.mode);
-  fillSelect(el.audioQualitySelect, options.audioQualities, playback.quality);
-  qLevel = playback.quality;
-  // 本地语气扩展：数据目录里有那个文件才出现，名字也由文件定
+function paintKeyField(kind, input, maskRow, inputRow, configured) {
+  if (!input) return;
+  input.value = '';
+  const editing = Boolean(keyEditing[kind]);
+  const showMask = configured && !editing;
+  maskRow?.classList.toggle('hidden', !showMask);
+  inputRow?.classList.toggle('hidden', showMask);
+  inputRow?.querySelector?.('.key-cancel')?.classList.toggle('hidden', !(configured && editing));
+  input.placeholder = configured ? '输入新的 API Key' : '未配置';
+}
+function paintCredentials() {
+  const credentials = settingsPayload?.credentials || {};
+  paintKeyField('local', el.localLlmApiKey, el.localKeyMask, el.localKeyInputRow, Boolean(credentials.local));
+  paintKeyField('deepseek', el.deepseekApiKey, el.deepseekKeyMask, el.deepseekKeyInputRow, Boolean(credentials.deepseek));
+  paintKeyField('fish', el.fishApiKey, el.fishKeyMask, el.fishKeyInputRow, Boolean(credentials.fish));
+}
+function paintSettingsSummaries() {
+  if (el.settingsLibSummary) {
+    el.settingsLibSummary.textContent = formatLibSummary(settingsFavCount, settingsBanCount);
+  }
+  if (!settingsPayload) return;
+  const llmProvider = settingsPayload.llm?.provider || 'local';
+  const ttsProvider = settingsPayload.tts?.provider || 'pc5090';
+  if (el.settingsBrainVal) el.settingsBrainVal.textContent = PROVIDER_NAMES[llmProvider] || llmProvider;
+  if (el.settingsVoiceVal) el.settingsVoiceVal.textContent = VOICE_NAMES[ttsProvider] || ttsProvider;
+  const brainSt = brainDotStatus(llmProvider, settingsPayload.availability);
+  const voiceSt = voiceDotStatus({
+    provider: ttsProvider,
+    laneState: settingsLaneState || laneShown,
+    degraded: settingsLaneDegraded,
+    cooldown: settingsLaneCooldown,
+    fishReady: settingsPayload.credentials ? Boolean(settingsPayload.credentials.fish) : null,
+  });
+  if (el.settingsBrainDot?.dataset) el.settingsBrainDot.dataset.status = brainSt;
+  if (el.settingsVoiceDot?.dataset) el.settingsVoiceDot.dataset.status = voiceSt;
+}
+function readBrainDraft() {
+  return {
+    provider: segValue(el.providerSeg) || settingsPayload?.llm?.provider || 'local',
+    localBaseUrl: el.localBaseUrl?.value || '',
+    localModel: el.localModel?.value || '',
+    claudeModel: el.claudeModelSelect?.value || settingsPayload?.llm?.models?.claude || '',
+    deepseekModel: el.deepseekModelSelect?.value || settingsPayload?.llm?.models?.deepseek || '',
+    gatewayBaseUrl: el.gatewayBaseUrl?.value || '',
+    gatewayModel: el.gatewayModel?.value || '',
+    localApiKey: el.localLlmApiKey?.value || '',
+    deepseekApiKey: el.deepseekApiKey?.value || '',
+  };
+}
+function readVoiceDraft() {
+  return {
+    provider: segValue(el.ttsSeg) || settingsPayload?.tts?.provider || 'pc5090',
+    pc5090BaseUrl: el.pc5090BaseUrl?.value || '',
+    pc5090Voice: el.pc5090Voice?.value || '',
+    fishModel: el.fishModelSelect?.value || settingsPayload?.tts?.fish?.model || '',
+    fishVoiceId: el.fishVoiceId?.value || '',
+    fishApiKey: el.fishApiKey?.value || '',
+  };
+}
+function syncBrainSaveState() {
+  const dirty = isBrainDirty(readBrainDraft(), settingsPayload);
+  if (el.saveBrainBtn) {
+    el.saveBrainBtn.disabled = !dirty || settingsBusy;
+    el.saveBrainBtn.textContent = settingsBusy && settingsPage === 'brain' ? '保存中…' : dirty ? '保存' : '已保存';
+  }
+  return dirty;
+}
+function syncVoiceSaveState() {
+  const dirty = isVoiceDirty(readVoiceDraft(), settingsPayload);
+  if (el.saveVoiceBtn) {
+    el.saveVoiceBtn.disabled = !dirty || settingsBusy;
+    el.saveVoiceBtn.textContent = settingsBusy && settingsPage === 'voice' ? '保存中…' : dirty ? '保存' : '已保存';
+  }
+  return dirty;
+}
+function paintSettingsHome(skipKeys = null) {
+  if (!settingsPayload) return;
+  const skip = skipKeys instanceof Set ? skipKeys : new Set();
+  const { recommendation, playback, options } = settingsPayload;
+  if (!skip.has('recommendation.mode')) segSelect(el.modeSeg, recommendation.mode);
+  if (!skip.has('voice.talk')) segSelect(el.settingsTalkSeg, settingsPayload.voice?.talk || 'normal');
   const extension = settingsPayload.toneExtension;
-  el.toneExtensionField.classList.toggle('hidden', !extension);
-  el.toneExtensionLabel.textContent = extension?.label || '';
-  el.toneExtensionSelect.value = settingsPayload.voice?.toneExtension === false ? 'off' : 'on';
-  el.talkSelect.value = settingsPayload.voice?.talk || 'normal';
-  paintCredentials();
+  el.toneExtensionField?.classList.toggle('hidden', !extension);
+  if (el.toneExtensionLabel) el.toneExtensionLabel.textContent = extension?.label || '我的语气补充';
+  if (!skip.has('voice.toneExtension')) {
+    el.toneExtensionSwitch?.setAttribute('aria-checked', String(settingsPayload.voice?.toneExtension !== false));
+  }
+  if (!skip.has('playback.quality')) {
+    fillSelect(el.audioQualitySelect, options.audioQualities, playback.quality);
+    paintAudioQualityVal();
+    qLevel = playback.quality;
+  }
+  paintSettingsSummaries();
+}
+function paintBrainFields() {
+  if (!settingsPayload) return;
+  const { llm, options, credentials } = settingsPayload;
+  segSelect(el.providerSeg, llm.provider);
+  el.localBaseUrl.value = llm.local?.baseUrl || '';
+  el.localModel.value = llm.models?.local || '';
+  el.gatewayBaseUrl.value = llm.gateway?.baseUrl || '';
+  el.gatewayModel.value = llm.models?.gateway || '';
+  fillSelect(el.claudeModelSelect, options.claudeModels, llm.models?.claude);
+  fillSelect(el.deepseekModelSelect, options.deepseekModels, llm.models?.deepseek);
+  keyEditing.local = false;
+  keyEditing.deepseek = false;
+  paintKeyField('local', el.localLlmApiKey, el.localKeyMask, el.localKeyInputRow, Boolean(credentials?.local));
+  paintKeyField('deepseek', el.deepseekApiKey, el.deepseekKeyMask, el.deepseekKeyInputRow, Boolean(credentials?.deepseek));
+  syncSettingsPanes();
+  syncBrainSaveState();
+}
+function paintVoiceFields() {
+  if (!settingsPayload) return;
+  const { tts, options, credentials } = settingsPayload;
+  segSelect(el.ttsSeg, tts.provider);
+  el.pc5090BaseUrl.value = tts.pc5090?.baseUrl || '';
+  el.pc5090Voice.value = tts.pc5090?.voice || '';
+  fillSelect(el.fishModelSelect, options.fishModels, tts.fish?.model);
+  el.fishVoiceId.value = tts.fish?.referenceId || '';
+  keyEditing.fish = false;
+  paintKeyField('fish', el.fishApiKey, el.fishKeyMask, el.fishKeyInputRow, Boolean(credentials?.fish));
   syncSettingsPanes();
   loadFishCredit();
+  syncVoiceSaveState();
+}
+function paintSettings() {
+  paintSettingsHome();
+  paintBrainFields();
+  paintVoiceFields();
 }
 
 // Fish 余额只在设置里看：有 Key 才查，低于 $1 标红，点一下去充值
 async function loadFishCredit() {
-  el.fishBalance.classList.add('hidden');
-  if (segValue(el.ttsSeg) !== 'fish' || !settingsPayload?.credentials.fish) return;
+  el.fishBalance?.classList.add('hidden');
+  if (segValue(el.ttsSeg) !== 'fish' || !settingsPayload?.credentials?.fish) return;
   try {
     const j = await (await fetch('/api/fish-credit')).json();
     const credit = j.ok && j.credit != null ? Number(j.credit) : NaN;
@@ -212,49 +333,151 @@ async function loadFishCredit() {
     el.fishBalance.classList.remove('hidden');
   } catch { /* 余额只是参考，读不到就不显示 */ }
 }
+async function refreshSettingsLaneStatus() {
+  try {
+    const data = await (await fetch('/api/status')).json();
+    const lane = data?.tts?.lane;
+    if (lane?.state) {
+      settingsLaneState = lane.state;
+      settingsLaneDegraded = Boolean(lane.degraded);
+      settingsLaneCooldown = Boolean(lane.cooldown);
+      paintSettingsSummaries();
+    }
+  } catch { /* 状态点按已有 WS 状态显示 */ }
+}
 async function loadSettings() {
   try {
     const data = await (await fetch('/api/settings')).json();
     if (!data.ok) throw new Error(data.error || '读取失败');
+    const keepBrain = settingsPage === 'brain' && isBrainDirty(readBrainDraft(), settingsPayload);
+    const keepVoice = settingsPage === 'voice' && isVoiceDirty(readVoiceDraft(), settingsPayload);
     settingsPayload = data.settings;
-    paintSettings();
+    const skipHome = homePatchQueue.activeKeys();
+    if (qualityPending) skipHome.add('playback.quality');
+    paintSettingsHome(skipHome);
+    if (!keepBrain) paintBrainFields();
+    if (!keepVoice) paintVoiceFields();
   } catch (error) {
     showResult(el.settingsResult, `设置读取失败：${error.message}`, 'error');
   }
 }
+const homePatchQueue = createHomePatchQueue({
+  send: (mergedPatch) => sendJson('/api/settings', 'PATCH', mergedPatch, '保存失败'),
+  onApplied: (data, stillPending) => {
+    settingsPayload = data.settings;
+    paintSettingsHome(stillPending);
+  },
+  onError: (error, rolledBack) => {
+    if (rolledBack.length) showResult(el.settingsResult, `保存失败：${error.message}`, 'error');
+  },
+});
+function patchHomeSetting(key, patch, rollback) {
+  if (!settingsPayload) {
+    rollback();
+    showResult(el.settingsResult, '设置还没读到，稍后再试', 'error');
+    return Promise.resolve(false);
+  }
+  showResult(el.settingsResult, '');
+  return homePatchQueue.enqueue({ key, patch, rollback });
+}
+async function saveBrainSettings({ quiet = false } = {}) {
+  if (!settingsPayload) {
+    showResult(el.brainSaveResult, '设置还没读到，稍后再试', 'error');
+    return false;
+  }
+  const draft = readBrainDraft();
+  settingsBusy = true;
+  syncBrainSaveState();
+  showResult(el.brainSaveResult, '');
+  try {
+    const creds = buildBrainCredsPatch(draft);
+    if (creds) {
+      const credData = await sendJson('/api/settings/credentials', 'PATCH', creds, '密钥保存失败');
+      if (credData?.settings) {
+        settingsPayload = credData.settings;
+        if (creds.localLlmApiKey) keyEditing.local = false;
+        if (creds.deepseekApiKey) keyEditing.deepseek = false;
+        paintCredentials();
+        paintSettingsSummaries();
+      }
+    }
+    const data = await sendJson('/api/settings', 'PATCH', buildBrainPatch(draft), '保存失败');
+    settingsPayload = data.settings;
+    newGeneration({ preserveMusic: true });
+    paintSettingsHome();
+    paintBrainFields();
+    if (!quiet) showResult(el.brainSaveResult, '');
+    return true;
+  } catch (error) {
+    showResult(el.brainSaveResult, `保存失败：${error.message}`, 'error');
+    return false;
+  } finally {
+    settingsBusy = false;
+    syncBrainSaveState();
+  }
+}
+async function saveVoiceSettings({ quiet = false } = {}) {
+  if (!settingsPayload) {
+    showResult(el.voiceSaveResult, '设置还没读到，稍后再试', 'error');
+    return false;
+  }
+  const draft = readVoiceDraft();
+  settingsBusy = true;
+  syncVoiceSaveState();
+  showResult(el.voiceSaveResult, '');
+  try {
+    const creds = buildVoiceCredsPatch(draft);
+    if (creds) {
+      const credData = await sendJson('/api/settings/credentials', 'PATCH', creds, '密钥保存失败');
+      if (credData?.settings) {
+        settingsPayload = credData.settings;
+        if (creds.fishApiKey) keyEditing.fish = false;
+        paintCredentials();
+        paintSettingsSummaries();
+      }
+    }
+    const data = await sendJson('/api/settings', 'PATCH', buildVoicePatch(draft), '保存失败');
+    settingsPayload = data.settings;
+    newGeneration({ preserveMusic: true });
+    paintSettingsHome();
+    paintVoiceFields();
+    refreshSettingsLaneStatus();
+    if (!quiet) showResult(el.voiceSaveResult, '');
+    return true;
+  } catch (error) {
+    showResult(el.voiceSaveResult, `保存失败：${error.message}`, 'error');
+    return false;
+  } finally {
+    settingsBusy = false;
+    syncVoiceSaveState();
+  }
+}
+// 整份保存（保留给单测和兼容调用）
 async function saveSettings({ quiet = false } = {}) {
   newGeneration({ preserveMusic: true });
   if (!settingsPayload) {
     showResult(el.settingsResult, '设置还没读到，稍后再试', 'error');
     return false;
   }
+  const brain = readBrainDraft();
+  const voice = readVoiceDraft();
   try {
     // 密钥先存：空串 = 保持原值，界面不回显
-    await sendJson('/api/settings/credentials', 'PATCH', {
-      deepseekApiKey: el.deepseekApiKey.value,
-      fishApiKey: el.fishApiKey.value,
-      localLlmApiKey: el.localLlmApiKey.value,
+    const credData = await sendJson('/api/settings/credentials', 'PATCH', {
+      deepseekApiKey: brain.deepseekApiKey,
+      fishApiKey: voice.fishApiKey,
+      localLlmApiKey: brain.localApiKey,
     }, '密钥保存失败');
+    if (credData?.settings) settingsPayload = credData.settings;
     const data = await sendJson('/api/settings', 'PATCH', {
-      llm: {
-        provider: segValue(el.providerSeg),
-        models: {
-          local: el.localModel.value,
-          claude: el.claudeModelSelect.value,
-          deepseek: el.deepseekModelSelect.value,
-          gateway: el.gatewayModel.value,
-        },
-        local: { baseUrl: el.localBaseUrl.value },
-        gateway: { baseUrl: el.gatewayBaseUrl.value },
+      ...buildBrainPatch(brain),
+      ...buildVoicePatch(voice),
+      recommendation: { mode: segValue(el.modeSeg) || settingsPayload.recommendation?.mode || 'discovery' },
+      playback: { quality: el.audioQualitySelect?.value || settingsPayload.playback?.quality || 'exhigh' },
+      voice: {
+        talk: segValue(el.settingsTalkSeg) || settingsPayload.voice?.talk || 'normal',
+        ...(settingsPayload.toneExtension ? { toneExtension: el.toneExtensionSwitch?.getAttribute('aria-checked') !== 'false' } : {}),
       },
-      tts: {
-        provider: segValue(el.ttsSeg),
-        fish: { model: el.fishModelSelect.value, referenceId: el.fishVoiceId.value },
-        pc5090: { baseUrl: el.pc5090BaseUrl.value, voice: el.pc5090Voice.value },
-      },
-      recommendation: { mode: segValue(el.modeSeg) },
-      playback: { quality: el.audioQualitySelect.value },
-      voice: { talk: el.talkSelect.value, ...(settingsPayload.toneExtension ? { toneExtension: el.toneExtensionSelect.value !== 'off' } : {}) },
     }, '保存失败');
     settingsPayload = data.settings;
     paintSettings();
@@ -288,19 +511,35 @@ async function loadBans() {
   try {
     const data = await (await fetch('/api/bans')).json();
     const songs = Array.isArray(data.songs) ? data.songs : [];
+    settingsBanCount = songs.length;
+    paintSettingsSummaries();
     el.banList.replaceChildren();
     if (!songs.length) {
-      el.banList.textContent = '还没有禁播的歌。';
+      const empty = document.createElement('div');
+      empty.className = 'ban-empty';
+      empty.textContent = '还没有禁播的歌';
+      el.banList.append(empty);
       return;
     }
     for (const song of songs) {
       const row = document.createElement('div');
       row.className = 'ban-row';
-      const label = document.createElement('span');
-      label.textContent = song.artist ? `${song.title} — ${song.artist}` : song.title;
+      const info = document.createElement('span');
+      info.className = 'ban-info';
+      const title = document.createElement('span');
+      title.className = 'ban-title';
+      title.textContent = song.title || '';
+      info.append(title);
+      if (song.artist) {
+        const artist = document.createElement('span');
+        artist.className = 'ban-artist';
+        artist.textContent = song.artist;
+        info.append(artist);
+      }
       const button = document.createElement('button');
       button.type = 'button';
-      button.textContent = '恢复';
+      button.className = 'ban-undo-btn';
+      button.textContent = '撤销';
       button.addEventListener('click', async () => {
         button.disabled = true;
         try {
@@ -312,45 +551,216 @@ async function loadBans() {
         } catch { /* 下次打开再读 */ }
         loadBans();
       });
-      row.append(label, button);
+      row.append(info, button);
       el.banList.append(row);
     }
   } catch {
-    el.banList.textContent = '禁播清单读不出来。';
+    el.banList.textContent = '禁播清单读不出来';
   }
 }
 async function loadFavoritesSummary() {
   try {
     const data = await (await fetch('/api/favorites')).json();
     if (!data.ok) throw new Error(data.error || '读取失败');
+    settingsFavCount = Number.isFinite(Number(data.total)) ? Number(data.total) : null;
     el.favoritesCount.textContent = `${data.total} 首`;
+    paintSettingsSummaries();
   } catch {
     el.favoritesCount.textContent = '读取失败';
   }
 }
+function setUnsavedAskOpen(open, target = 'home') {
+  settingsAskTarget = target;
+  el.settingsUnsavedVeil?.classList.toggle('hidden', !open);
+  el.settingsUnsavedVeil?.setAttribute('aria-hidden', String(!open));
+  if (open) el.settingsAskSave?.focus?.();
+}
+function isCurrentSubpageDirty() {
+  if (settingsPage === 'brain') return isBrainDirty(readBrainDraft(), settingsPayload);
+  if (settingsPage === 'voice') return isVoiceDirty(readVoiceDraft(), settingsPayload);
+  return false;
+}
+function setSettingsPage(next) {
+  if (settingsPage === 'voice' && next !== 'voice') el.ttsPreview?.pause?.();
+  settingsPage = next;
+  if (el.settingsShell?.dataset) el.settingsShell.dataset.page = next;
+  el.settingsClose?.classList.toggle('hidden', next !== 'home');
+  el.settingsSubBack?.classList.toggle('hidden', next === 'home');
+  document.querySelectorAll('[data-settings-page]').forEach((node) => {
+    const on = node.dataset.settingsPage === next;
+    node.classList.toggle('hidden', !on);
+    if (on) {
+      const scroller = node.classList.contains('set-body') ? node : node.querySelector?.('.set-body');
+      if (scroller) scroller.scrollTop = 0;
+    }
+  });
+  if (next === 'home') {
+    showResult(el.settingsResult, '');
+    paintSettingsSummaries();
+  } else if (next === 'brain') {
+    showResult(el.brainSaveResult, '');
+    syncBrainSaveState();
+  } else if (next === 'voice') {
+    showResult(el.voiceSaveResult, '');
+    syncVoiceSaveState();
+    loadFishCredit();
+  } else if (next === 'lib') {
+    loadFavoritesSummary();
+    loadBans();
+  } else if (next === 'memory') {
+    loadProfileSummary();
+  }
+}
+function handleSettingsBack({ target = 'home' } = {}) {
+  const askOpen = Boolean(el.settingsUnsavedVeil && !el.settingsUnsavedVeil.classList.contains('hidden'));
+  const action = resolveSettingsBack({ page: settingsPage, dirty: isCurrentSubpageDirty(), askOpen });
+  if (action === 'dismiss-ask') {
+    setUnsavedAskOpen(false);
+  } else if (action === 'ask') {
+    setUnsavedAskOpen(true, target);
+  } else if (action === 'home') {
+    if (target === 'close') closeSettings();
+    else setSettingsPage('home');
+  } else {
+    closeSettings();
+  }
+}
 function openSettings() {
+  globalThis.claudioShell?.syncBackLabel?.(el.settingsBackdrop);
+  setUnsavedAskOpen(false);
+  setSettingsPage('home');
   el.settingsBackdrop.classList.remove('hidden');
   el.settingsBackdrop.setAttribute('aria-hidden', 'false');
   showResult(el.settingsResult, '');
   loadSettings();
   loadFavoritesSummary();
-  loadProfileSummary();
   loadBans();
+  refreshSettingsLaneStatus();
   idleHider.refresh();
 }
 function closeSettings() {
   el.ttsPreview.pause();
+  setUnsavedAskOpen(false);
+  setSettingsPage('home');
   el.settingsBackdrop.classList.add('hidden');
   el.settingsBackdrop.setAttribute('aria-hidden', 'true');
   idleHider.refresh();
 }
 el.settingsBtn.addEventListener('click', openSettings);
 el.settingsClose.addEventListener('click', closeSettings);
-el.settingsBackdrop.addEventListener('click', (event) => { if (event.target === el.settingsBackdrop) closeSettings(); });
-onSeg(el.providerSeg, syncSettingsPanes);
-onSeg(el.ttsSeg, () => { syncSettingsPanes(); loadFishCredit(); });
+el.settingsSubBack?.addEventListener('click', () => handleSettingsBack({ target: 'home' }));
+el.settingsBackdrop.addEventListener('click', (event) => {
+  if (event.target === el.settingsBackdrop) handleSettingsBack({ target: 'close' });
+});
+el.settingsGoLib?.addEventListener('click', () => setSettingsPage('lib'));
+el.settingsGoBrain?.addEventListener('click', () => setSettingsPage('brain'));
+el.settingsGoVoice?.addEventListener('click', () => setSettingsPage('voice'));
+el.settingsGoMemory?.addEventListener('click', () => setSettingsPage('memory'));
+
+el.settingsUnsavedVeil?.addEventListener('click', (event) => {
+  if (event.target === el.settingsUnsavedVeil) setUnsavedAskOpen(false);
+});
+el.settingsAskSave?.addEventListener('click', async () => {
+  const target = settingsAskTarget;
+  const ok = settingsPage === 'brain' ? await saveBrainSettings() : await saveVoiceSettings();
+  setUnsavedAskOpen(false);
+  if (ok) {
+    if (target === 'close') closeSettings();
+    else setSettingsPage('home');
+  }
+});
+el.settingsAskDiscard?.addEventListener('click', () => {
+  const target = settingsAskTarget;
+  if (settingsPage === 'brain') paintBrainFields();
+  else if (settingsPage === 'voice') paintVoiceFields();
+  setUnsavedAskOpen(false);
+  if (target === 'close') closeSettings();
+  else setSettingsPage('home');
+});
+
+// 首页即点即生效（串行队列合并，失败只回滚仍是最新一次的对应项）
+onSeg(el.modeSeg, (next) => {
+  patchHomeSetting('recommendation.mode', { recommendation: { mode: next } }, () => {
+    segSelect(el.modeSeg, settingsPayload?.recommendation?.mode || 'discovery');
+  });
+});
+onSeg(el.settingsTalkSeg, (next) => {
+  patchHomeSetting('voice.talk', { voice: { talk: next } }, () => {
+    segSelect(el.settingsTalkSeg, settingsPayload?.voice?.talk || 'normal');
+  });
+});
+el.toneExtensionSwitch?.addEventListener('click', () => {
+  const currentUi = el.toneExtensionSwitch.getAttribute('aria-checked') !== 'false';
+  const next = !currentUi;
+  el.toneExtensionSwitch.setAttribute('aria-checked', String(next));
+  patchHomeSetting('voice.toneExtension', { voice: { toneExtension: next } }, () => {
+    el.toneExtensionSwitch.setAttribute('aria-checked', String(settingsPayload?.voice?.toneExtension !== false));
+  });
+});
+el.audioQualitySelect?.addEventListener('change', () => {
+  const next = el.audioQualitySelect.value;
+  if (!next || next === (qLevel || settingsPayload?.playback?.quality)) return;
+  paintAudioQualityVal();
+  void applyAudioQuality(next, { fromSettings: true });
+});
+
+// 大脑 / 语音子页：改字段即标脏、点底部保存生效
+onSeg(el.providerSeg, () => {
+  syncSettingsPanes();
+  showResult(el.brainSaveResult, '');
+  syncBrainSaveState();
+});
+onSeg(el.ttsSeg, () => {
+  syncSettingsPanes();
+  loadFishCredit();
+  showResult(el.voiceSaveResult, '');
+  syncVoiceSaveState();
+});
+for (const node of [el.localBaseUrl, el.localModel, el.localLlmApiKey, el.deepseekApiKey, el.gatewayBaseUrl, el.gatewayModel]) {
+  node?.addEventListener('input', () => { showResult(el.brainSaveResult, ''); syncBrainSaveState(); });
+}
+for (const node of [el.claudeModelSelect, el.deepseekModelSelect]) {
+  node?.addEventListener('change', () => { showResult(el.brainSaveResult, ''); syncBrainSaveState(); });
+}
+for (const node of [el.pc5090BaseUrl, el.pc5090Voice, el.fishApiKey, el.fishVoiceId]) {
+  node?.addEventListener('input', () => { showResult(el.voiceSaveResult, ''); syncVoiceSaveState(); });
+}
+el.fishModelSelect?.addEventListener('change', () => { showResult(el.voiceSaveResult, ''); syncVoiceSaveState(); });
+
+// API Key「已设置 ••••」+「更换」/「取消」
+el.settingsShell?.addEventListener('click', (event) => {
+  const rep = event.target.closest?.('[data-key-replace]');
+  if (rep) {
+    const kind = rep.dataset.keyReplace;
+    keyEditing[kind] = true;
+    const map = {
+      local: [el.localLlmApiKey, el.localKeyMask, el.localKeyInputRow, Boolean(settingsPayload?.credentials?.local)],
+      deepseek: [el.deepseekApiKey, el.deepseekKeyMask, el.deepseekKeyInputRow, Boolean(settingsPayload?.credentials?.deepseek)],
+      fish: [el.fishApiKey, el.fishKeyMask, el.fishKeyInputRow, Boolean(settingsPayload?.credentials?.fish)],
+    };
+    const args = map[kind];
+    if (args) { paintKeyField(kind, ...args); args[0]?.focus?.(); }
+    return;
+  }
+  const can = event.target.closest?.('[data-key-cancel]');
+  if (can) {
+    const kind = can.dataset.keyCancel;
+    keyEditing[kind] = false;
+    const map = {
+      local: [el.localLlmApiKey, el.localKeyMask, el.localKeyInputRow, Boolean(settingsPayload?.credentials?.local)],
+      deepseek: [el.deepseekApiKey, el.deepseekKeyMask, el.deepseekKeyInputRow, Boolean(settingsPayload?.credentials?.deepseek)],
+      fish: [el.fishApiKey, el.fishKeyMask, el.fishKeyInputRow, Boolean(settingsPayload?.credentials?.fish)],
+    };
+    const args = map[kind];
+    if (args) paintKeyField(kind, ...args);
+    if (kind === 'fish') syncVoiceSaveState();
+    else syncBrainSaveState();
+  }
+});
+
+el.saveBrainBtn?.addEventListener('click', () => saveBrainSettings());
+el.saveVoiceBtn?.addEventListener('click', () => saveVoiceSettings());
 el.fishBalance.addEventListener('click', () => window.open(FISH_RECHARGE, '_blank', 'noopener'));
-el.saveSettingsBtn.addEventListener('click', () => saveSettings());
 el.refreshProfileBtn.addEventListener('click', loadProfileSummary);
 el.importFavoritesBtn.addEventListener('click', async () => {
   const playlist = el.favoritePlaylistInput.value.trim();
@@ -360,7 +770,9 @@ el.importFavoritesBtn.addEventListener('click', async () => {
   try {
     const data = await sendJson('/api/favorites/import', 'POST', { playlist }, '导入失败');
     el.favoritePlaylistInput.value = '';
+    settingsFavCount = Number.isFinite(Number(data.total)) ? Number(data.total) : settingsFavCount;
     el.favoritesCount.textContent = `${data.total} 首`;
+    paintSettingsSummaries();
     showResult(el.favoritesImportResult, `导入完成：读取 ${data.received} 首，新增 ${data.added} 首，跳过重复 ${data.duplicates} 首。`, 'ok');
   } catch (error) {
     showResult(el.favoritesImportResult, `导入失败：${error.message}`, 'error');
@@ -372,7 +784,7 @@ el.testModelBtn.addEventListener('click', async () => {
   el.testModelBtn.disabled = true;
   showResult(el.modelResult, '正在测速…', 'pending');
   try {
-    if (!await saveSettings({ quiet: true })) throw new Error('设置没存上');
+    if (isBrainDirty(readBrainDraft(), settingsPayload) && !await saveBrainSettings({ quiet: true })) throw new Error('设置没存上');
     const { timing } = await sendJson('/api/settings/test', 'POST', undefined, '测速失败');
     showResult(el.modelResult, `${PROVIDER_NAMES[timing.provider] || timing.provider} · 首字 ${seconds(timing.firstTextMs)} 秒 · 完成 ${seconds(timing.totalMs)} 秒`, 'ok');
     el.modelResult.title = timing.model;
@@ -384,13 +796,13 @@ el.testModelBtn.addEventListener('click', async () => {
 });
 // 5090 冷启动要两分钟左右：等的时候给等待态，不是错误
 el.testTtsBtn.addEventListener('click', async () => {
-  const provider = segValue(el.ttsSeg);
+  const provider = segValue(el.ttsSeg) || settingsPayload?.tts?.provider || 'pc5090';
   el.testTtsBtn.disabled = true;
   el.ttsPreview.pause();
   el.ttsPreview.classList.add('hidden');
   showResult(el.ttsResult, provider === 'pc5090' ? '合成中，冷启动要等约两分钟…' : '合成中…', 'pending');
   try {
-    if (!await saveSettings({ quiet: true })) throw new Error('设置没存上');
+    if (isVoiceDirty(readVoiceDraft(), settingsPayload) && !await saveVoiceSettings({ quiet: true })) throw new Error('设置没存上');
     const endpoint = provider === 'fish' ? '/api/settings/test-fish' : '/api/settings/test-pc5090-tts';
     const data = await sendJson(endpoint, 'POST', undefined, '试听失败');
     el.ttsPreview.src = data.audioUrl;
@@ -406,23 +818,45 @@ el.testTtsBtn.addEventListener('click', async () => {
   }
 });
 
-// ── 外观 ──
-function applyTheme(theme) {
+// ── 外观（深色 · 浅色 · 跟随系统）──
+function prefersLightNow() {
+  try { return typeof window.matchMedia === 'function' && window.matchMedia('(prefers-color-scheme: light)').matches; }
+  catch { return false; }
+}
+function readThemePref() {
+  if (window.claudioTheme?.getPref) return normalizeThemePref(window.claudioTheme.getPref());
+  try { return normalizeThemePref(localStorage.getItem(THEME_STORAGE_KEY)); } catch { return 'dark'; }
+}
+function applyTheme(pref) {
+  const nextPref = normalizeThemePref(pref);
+  segSelect(el.themeSeg, nextPref);
+  if (window.claudioTheme?.setPref) {
+    window.claudioTheme.setPref(nextPref, { transition: true });
+    readMeterColors();
+    lyricView?.recenter();
+    return;
+  }
+  const effective = resolveEffectiveTheme(nextPref, prefersLightNow());
   const apply = () => {
-    document.documentElement.dataset.theme = theme;
-    localStorage.setItem('claudio-theme', theme);
-    segSelect(el.themeSeg, theme);
+    document.documentElement.dataset.theme = effective;
+    try { localStorage.setItem(THEME_STORAGE_KEY, nextPref); } catch { /* ignore */ }
     readMeterColors();
     lyricView?.recenter();
   };
-  // 支持的浏览器用 View Transitions 做柔和揭示，不支持则即时切换（零风险回退）
-  if (document.startViewTransition) document.startViewTransition(apply);
+  if (document.startViewTransition && document.documentElement.dataset.theme !== effective) document.startViewTransition(apply);
   else apply();
 }
-const savedTheme = localStorage.getItem('claudio-theme') === 'light' ? 'light' : 'dark';
-document.documentElement.dataset.theme = savedTheme;
-segSelect(el.themeSeg, savedTheme);
+const savedThemePref = readThemePref();
+if (!window.claudioTheme) {
+  document.documentElement.dataset.theme = resolveEffectiveTheme(savedThemePref, prefersLightNow());
+}
+segSelect(el.themeSeg, savedThemePref);
 onSeg(el.themeSeg, applyTheme);
+window.addEventListener('claudio:theme-change', (event) => {
+  if (event?.detail?.pref) segSelect(el.themeSeg, normalizeThemePref(event.detail.pref));
+  readMeterColors();
+  lyricView?.recenter();
+});
 
 // ── 封面 / 曲目头：缩略图、宽窗大图、迷你条共用一张；背景另起两层交叉淡入 ──
 const covers = createCovers({ imgs: [...document.querySelectorAll('.cover-img')], bdA: el.bdA, bdB: el.bdB });
@@ -431,6 +865,35 @@ const setBackdrop = covers.setBackdrop;
 // 音质菜单（点音质角标）：选一档就改设置里的歌曲音质（不作废备好的节目），正在放的这首换链接着放，后面几首按新档重取链接。
 // 口播压着、交叉淡入、单独送音箱时正在放的不换，下一首起生效。
 let qLevel = '';
+let qualityReqSeq = 0;
+let qualityPending = false;
+async function applyAudioQuality(level, { fromSettings = false } = {}) {
+  const seq = ++qualityReqSeq;
+  qualityPending = true;
+  if (fromSettings) showResult(el.settingsResult, '');
+  try {
+    await sendJson('/api/quality', 'POST', { level }, '音质没换成');
+    if (seq !== qualityReqSeq) return false;
+    qualityPending = false;
+    qLevel = level;
+    if (settingsPayload?.playback) settingsPayload.playback.quality = level;
+    if (el.audioQualitySelect) el.audioQualitySelect.value = level;
+    paintAudioQualityVal();
+    qualityMenu.paint();
+    await Promise.all([swapActiveQuality(level), refetchUpcoming(level)]);
+    return true;
+  } catch (error) {
+    if (seq === qualityReqSeq) {
+      qualityPending = false;
+      const fallback = settingsPayload?.playback?.quality || qLevel || 'exhigh';
+      if (el.audioQualitySelect) el.audioQualitySelect.value = fallback;
+      paintAudioQualityVal();
+      if (fromSettings) showResult(el.settingsResult, `保存失败：${error.message}`, 'error');
+      else logChat('dj', error.message);
+    }
+    return false;
+  }
+}
 const qualityMenu = createQualityMenu({
   chip: el.nowQuality,
   state: () => ({ chosen: qLevel, auto: '', proxied: '', song: slots.get(active)?.item?.meta?.id ? slots.get(active).item.meta : null }),
@@ -440,10 +903,7 @@ const qualityMenu = createQualityMenu({
     return data.levels;
   },
   async pick(level) {
-    try { await sendJson('/api/quality', 'POST', { level }, '音质没换成'); } catch (error) { logChat('dj', error.message); return; }
-    qLevel = level;
-    if (settingsPayload?.playback) { settingsPayload.playback.quality = level; el.audioQualitySelect.value = level; }
-    await Promise.all([swapActiveQuality(level), refetchUpcoming(level)]);
+    await applyAudioQuality(level);
   },
 });
 
@@ -518,6 +978,10 @@ let laneStarting = false;
 let laneShown = 'ready'; // 上一次显示的状态：从不正常回到正常时才闪一下「语音就绪」
 let laneSticky = false;
 function showLane(state, message = '', degraded = false) {
+  settingsLaneState = state;
+  settingsLaneDegraded = Boolean(degraded);
+  if (state === 'ready' || state === 'starting' || state === 'busy') settingsLaneCooldown = false;
+  paintSettingsSummaries();
   const view = laneView({ state, message, degraded });
   if (!view) return;
   clearTimeout(laneTimer);
@@ -540,8 +1004,9 @@ function showLane(state, message = '', degraded = false) {
   el.lanePill.classList.remove('hidden', 'open');
   if (view.holdMs) laneTimer = setTimeout(() => { laneStarting = false; laneSticky = false; setLaneNote(''); el.lanePill.classList.add('hidden'); }, view.holdMs);
 }
-// 播放区那一行：冷启动时说一句，起来了或出错就收起（顶栏小点照旧）
+// 播放区语音状态（#lanePill 已移到 chips 下方；保留兼容旧调用的空安全函数）
 function setLaneNote(text = '') {
+  if (!el.laneNote) return;
   el.laneNote.textContent = text;
   el.laneNote.classList.toggle('hidden', !text);
 }
@@ -574,9 +1039,7 @@ const chatState = { on: false, bed: false, timer: null };
 // 所以：念口播时先停歌、念完从原处接着放；换歌不重叠，上一首放完再接下一首（volumeFixed）。
 const IS_IOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 const IOS_GAP_S = 0.3; // 上一首还剩这么多秒时接下一首（尾巴几乎是静音）
-const SLEEP_CHOICES = [15, 30, 45, 60, 90]; // 睡眠定时可选分钟
 const SLEEP_FADE_MS = 8000; // 到点淡出时长
-const SLEEP_KEY = 'claudio-sleep'; // 刷新后定时还在
 const musicA = new Audio(), musicB = new Audio(), voice = new Audio();
 const mediaTracks = [musicA, musicB, voice];
 // 口播放慢到 0.9 倍、不变调（2026-11-22 老板听样本定：5090 的音色念得偏快）
@@ -690,7 +1153,7 @@ let queue = [], idx = -1;
 let activeEpisode = null;
 let started = false, busy = false, crossing = false;
 let masterVol = 1;
-let sleepEnd = null, sleepAfterTrack = false, sleepTimer = null, sleepBadgeTimer = null;
+let sleepAfterTrack = false;
 let ducked = false; // 只有语音可播后才压低音乐
 let stopPlazaAsk = () => {}; // 广场提示正念着时，收掉它（见 claudio:plaza-prompt）
 let overlaying = false; // 口播独占 voice，active 始终是当前显示的音乐
@@ -800,12 +1263,19 @@ function reportProgress(track, clock = track) {
 }
 
 const fmt = fmtTime;
+const isMusicTab = () => !document.body?.dataset?.tab || document.body.dataset.tab === 'music';
 const setState = (s) => { el.nowState.textContent = s; el.nowState.title = s; }; // 小状态条放不下的长句，悬停可读
-// 播放 / 暂停图标由 CSS 按 body.playing 切换
+// 播放 / 暂停图标由 CSS 按 body.playing 与当前页联合切换
 const setPlayIcon = (p) => {
   document.body.classList.toggle('playing', p);
-  try { if (navigator.mediaSession) navigator.mediaSession.playbackState = p ? 'playing' : 'paused'; } catch { /* 旧 WebKit */ }
-  el.playBtn.title = p ? '暂停' : '播放';
+  try { if (djSessionInstalled && navigator.mediaSession) navigator.mediaSession.playbackState = p ? 'playing' : 'paused'; } catch { /* 旧 WebKit */ }
+  if (isMusicTab()) {
+    el.playBtn.title = p ? '暂停' : '播放';
+    el.playBtn.setAttribute('aria-label', p ? '暂停' : '播放');
+  }
+  syncIdleSleep();
+  globalThis.claudioSleep?.sync?.();
+  globalThis.claudioDrive?.refresh?.();
 };
 // 歌曲与口播各自的目标音量；直连输出时人声最终夹到 1。
 const songVol = () => (chatBedOn() ? CHAT_BED : 1) * masterVol;
@@ -814,7 +1284,13 @@ const sayVol = () => SAY_GAIN * masterVol;
 // 每次用户接管都在点击时换代，旧请求和延迟回调不能再改播放器。
 let playbackGen = 0;
 let playbackController = new AbortController();
-let paused = false, stopped = true;
+let paused = false, stopped = true, startingHandoff = false;
+const isRadioActive = () => Boolean(startingHandoff || (started && !stopped && !paused));
+let idleSleepState = createIdleSleepState();
+let idleSleepTimer = null;
+// 电台是被听讲 / 有声剧让路暂停的（不是听众自己按的暂停）：这时点下一首、点歌、插队，直接把电台拿回来
+let longPaused = false;
+let djSessionInstalled = true;
 let latestEpoch = 0;
 const requests = { chat: null, claim: null, filler: null, voice: null };
 const pendingTimers = new Set();
@@ -975,6 +1451,7 @@ function abandonPending(options) {
 }
 function newGeneration({ preservePending = false, preserveMusic = false } = {}) {
   cancelSubtitle();
+  startingHandoff = false;
   const restoreStage = overlaying;
   applyEnvelopes();
   playbackGen += 1;
@@ -1015,6 +1492,7 @@ function newGeneration({ preservePending = false, preserveMusic = false } = {}) 
   streamingActive = false; streamPending = null; streamDone = false; sayEnded = false; responseHeard = false;
   overlaying = false; ducked = false;
   busy = false; lockUI(false);
+  document.body.classList.remove('thinking');
   if (restoreStage) restoreAfterOverlay();
   lyricClock.refresh();
   return playbackGen;
@@ -1187,7 +1665,7 @@ function watchExclusive(playToken, onEnded, holder = null) {
 function updateExclusiveProgress() {
   const duration = exclusiveClock.duration;
   const currentTime = exclusiveClock.currentTime;
-  paintProgress(progressEls, currentTime, duration);
+  if (isMusicTab()) paintProgress(progressEls, currentTime, duration);
   const item = queue[idx];
   if (item?.type === 'song') reportProgress(active, exclusiveClock);
 }
@@ -1324,9 +1802,11 @@ function showSong(item, i) {
   el.nowPlaying.textContent = `Now playing: ${item.meta.title} — ${item.meta.artist}`;
   // 好友互荐（friends.js）：正在放的这首，朋友推荐来的带上是谁
   try {
-    window.dispatchEvent(new CustomEvent('claudio:now', { detail: { id: item.meta.id, title: item.meta.title, artist: item.meta.artist, cover: item.meta.cover || '',
+    const nowDetail = { id: item.meta.id, title: item.meta.title, artist: item.meta.artist, cover: item.meta.cover || '',
       ...(item.meta.friendRec ? { rec: { id: item.meta.friendRec, from: item.meta.friendFrom } } : {}),
-      ...(item.meta.plazaPost ? { plaza: { id: item.meta.plazaPost, from: item.meta.friendFrom } } : {}) } }));
+      ...(item.meta.plazaPost ? { plaza: { id: item.meta.plazaPost, from: item.meta.friendFrom } } : {}) };
+    globalThis.claudioNowSong = nowDetail;
+    window.dispatchEvent(new CustomEvent('claudio:now', { detail: nowDetail }));
   } catch { /* 好友界面出错也不影响放歌 */ }
 }
 
@@ -1339,6 +1819,8 @@ function onItemStart(item, i) {
     side.noteSong(item.meta);
   } else {
     clearStageView();
+    if (!djSessionInstalled) installDjMediaSession();
+    updateMediaSession(null);
     setNowPlaying('CLAUDIO');
     setState('正在念口播');
     highlightLine(i);
@@ -1531,12 +2013,12 @@ function onTimeUpdate() {
   reportProgress(musicA); reportProgress(musicB);
   const item = slots.get(active)?.item;
   const { duration, currentTime } = active;
-  if (item?.type === 'song' && !overlaying && !songScrubber?.isScrubbing()) {
+  if (isMusicTab() && item?.type === 'song' && !overlaying && !songScrubber?.isScrubbing()) {
     paintProgress(progressEls, currentTime, duration);
     songScrubber?.syncAria(currentTime, duration, fmtTime(currentTime));
   }
   // 睡眠定时也在播放进度里查一次：iPhone 锁屏时计时器会被推迟，进度事件还在走。
-  if (checkSleep()) return;
+  if (globalThis.claudioSleep?.checkDue?.()) return;
   if (sleepAfterTrack && item?.type === 'song' && !voiceContext?.audible) {
     // 放完这首：不预载、不领下一期，尾巴上淡出。
     const left = duration - currentTime;
@@ -1597,6 +2079,8 @@ for (const track of mediaTracks) {
     'timeupdate', 'ended', 'error', 'pause', 'waiting', 'stalled', 'seeking', 'seeked', 'progress', 'suspend', 'ratechange']) {
     track.addEventListener(event, () => {
       if (priming.has(track) && (!track.getAttribute('src') || track.src === SILENT_MP3)) return; // 解锁用的那段静音，不算播放
+      // 电台任何一路真出声：叫听讲 / 有声剧停下（不管是从哪个入口起播的），锁屏控件交回电台
+      if (event === 'play' && !paused && !stopped) announceDjSound();
       applyEnvelopes();
       if (['play', 'playing', 'pause', 'ended', 'seeking', 'seeked', 'loadedmetadata'].includes(event)) refreshLyrics();
       if (event === 'playing' && track === voice) {
@@ -1610,7 +2094,7 @@ for (const track of mediaTracks) {
         closeSongSession('completed', track);
         if (track !== active || stopped) return;
         if (sleepAfterTrack && !voiceContext?.audible) { fadeOutStop(300); return; }
-        if (checkSleep()) return;
+        if (globalThis.claudioSleep?.checkDue?.()) return;
         gated('advance', () => {
           if (voiceContext?.audible) return;
           if (pendingEpisode) maybeEnterPending(0);
@@ -1660,8 +2144,11 @@ async function startExclusiveSay(sayUrl, sayText, getEpisode) {
   }
   try { mediaTracks.forEach((track) => track.pause()); } catch { /* 口播也走音箱，避免本机再出一声 */ }
   document.body.classList.remove('thinking');
+  if (!djSessionInstalled) installDjMediaSession();
+  updateMediaSession(null);
   setNowPlaying('CLAUDIO');
   setState('正在念口播');
+  setPlayIcon(true);
   exclusiveClock.currentTime = 0;
   exclusiveClock.duration = Number(data.duration) || NaN;
   exclusiveClock.readyState = 3;
@@ -1717,7 +2204,10 @@ async function startSayOverlay(sayUrl, sayText, getEpisode, holder = null, { wai
       overlaying = true; ducked = true;
       document.body.classList.remove('thinking');
       for (const music of [musicA, musicB]) if (!music.paused && !music.ended) rampVolume(music, BG_VOL * masterVol, 1200);
+      if (!djSessionInstalled) installDjMediaSession();
+      updateMediaSession(null);
       setNowPlaying('CLAUDIO'); setState('正在念口播');
+      setPlayIcon(true);
       showSayBubble(sayText, voice);
       later(async () => {
         try {
@@ -2011,9 +2501,13 @@ function highlightLine(i) {
 async function chat(input = '', mood = '') {
   // 聊天模式里一句接一句：已经领好的下一期（可能就是她刚推的歌）留着，不每句都退回去
   const gen = newGeneration({ preserveMusic: true, preservePending: Boolean(input) && chatState.on });
+  // 听讲 / 有声剧在放时跟 Vera 说话：电台拿回来（停掉长音频），回话和歌才不会被暂停门压住、卡在「思考中」
+  if (input) claimDjForUser();
   if (pendingEpisode?.episode?.voice?.status === 'pending') pollPendingVoice();
-  beginEar(input ? 'chat' : 'next'); initAudio();
+  beginEar(input ? 'chat' : 'next'); initAudio(); markUserPlay();
   stopped = false; started = true;
+  if (!paused) setPlayIcon(true);
+  resetIdleSleep();
   busy = true; lockUI(true); setState('思考中，音乐继续');
   document.body.classList.add('thinking');
   streamingActive = true;
@@ -2023,10 +2517,11 @@ async function chat(input = '', mood = '') {
     ...(cur.meta.year ? { year: cur.meta.year } : {}), ...(cur.meta.genre ? { genre: cur.meta.genre } : {}) } : null;
   try {
     // 服务端最多 150 秒规划 + 20 秒找歌，HTTP 留出 20 秒余量。
+    const sleepRem = globalThis.claudioSleep?.remainingMin?.() ?? null;
     const { data } = await requestJson('chat', '/api/chat', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ input, mood, requestId, nowPlaying, ...(input && chatState.on ? { chatMode: true } : {}),
-        sleep: sleepEnd ? { remainingMin: Math.max(1, Math.ceil((sleepEnd - Date.now()) / 60000)) } : null }),
+        sleep: sleepRem ? { remainingMin: sleepRem } : null }),
     }, 190000);
     if (!alive(gen) || data.requestId !== currentRequestId) return;
     // 控制先执行；暂停门只管回复音频，否则“继续播放”也会被暂停。
@@ -2352,18 +2847,41 @@ function fadeAll(ms, done) {
   if (done) later(done, ms, { automatic: false });
 }
 
-function resumePlayback() {
+function announceDjSound() {
+  try { window.dispatchEvent(new CustomEvent('claudio:dj-play')); } catch { /* 测试环境无 CustomEvent */ }
+  if (!djSessionInstalled) installDjMediaSession();
+}
+// 听讲 / 有声剧在放时，听众在电台这边主动要歌（下一首、点歌、插队）：解开让路暂停，新的直接放，旧的那首不再接着放。
+// 听众在这台主动要放（播放、下一首、点歌、插队）：下一次上报带 takeover，服务端才认这台接手。
+// 平常的心跳不带，锁屏漏了通知还在响的那台就抢不回去。3 分钟内没真响起来就作废。
+let takeoverAt = 0;
+function markUserPlay() { takeoverAt = Date.now(); }
+const longAudioPlaying = () => Boolean(globalThis.claudioPodcast?.isPlaying?.() || globalThis.claudioDrama?.isPlaying?.());
+function claimDjForUser() {
+  if (!paused || !(longPaused || longAudioPlaying())) return;
+  paused = false; longPaused = false; pauseAt = 0;
+  resumeTracks.clear(); resumeVolumes.clear(); pausedWork.clear();
+  announceDjSound();
+  setPlayIcon(true);
+}
+// user：听众点的（按钮、锁屏控件）才算接手；iPhone 打断回来自动接着放不算，免得把已经在别处放的那台踢停
+function resumePlayback({ user = true } = {}) {
+  longPaused = false;
+  if (user !== false) markUserPlay();
   try { window.dispatchEvent(new CustomEvent('claudio:dj-play')); } catch { /* 测试环境无 CustomEvent */ }
   installDjMediaSession();
   emptyStreak = 0;
   initAudio();
   // 刚打开、停过，或被别的设备接走过：先看服务端记的进度，有就接着放。
   if (!started || stopped || remoteOwner) {
-    const gen = playbackGen;
+    const gen = ++playbackGen;
     started = true;
+    startingHandoff = true;
+    setPlayIcon(true);
     setState(remoteOwner ? `从 ${remoteOwner.deviceName} 接过来…` : '准备节目，先找音乐');
     fetchHandoff().then((state) => {
       if (gen !== playbackGen) return;
+      startingHandoff = false;
       if (state?.song && resumeFromHandoff(state)) return;
       remoteOwner = null;
       startFresh();
@@ -2374,6 +2892,7 @@ function resumePlayback() {
   if (stopped) { startFresh(); return; }
   const pauseDuration = pauseAt ? performance.now() - pauseAt : 0;
   paused = false;
+  syncIdleSleep();
   for (const env of envelopes.values()) env.start += pauseDuration;
   if (musicFade) musicFade.start += pauseDuration;
   if (voiceContext?.progressAt) voiceContext.progressAt += pauseDuration;
@@ -2417,7 +2936,8 @@ function resumePlayback() {
 function startFresh() {
   newGeneration();
   mediaTracks.forEach((track) => track.pause()); slots.clear(); envelopes.clear();
-  stopped = false; paused = false; started = true; emptyStreak = 0; pauseAt = 0;
+  stopped = false; paused = false; started = true; startingHandoff = false; emptyStreak = 0; pauseAt = 0;
+  setPlayIcon(true);
   setState('准备节目，先找音乐');
   prefetchFiller(); requestNext();
   firstStartTimer = later(() => { if (!soundingMusic() && !voiceContext?.audible) ensureFiller(); }, 2500, { key: 'firstStart' });
@@ -2445,14 +2965,14 @@ function resumeFromHandoff(state) {
   for (const track of [musicA, musicB]) closeSongSession('handoff', track);
   newGeneration();
   mediaTracks.forEach((track) => track.pause()); slots.clear(); envelopes.clear();
-  stopped = false; paused = false; started = true; emptyStreak = 0; pauseAt = 0; remoteOwner = null;
+  stopped = false; paused = false; started = true; emptyStreak = 0; pauseAt = 0; remoteOwner = null; longPaused = false;
   const ep = { id: `handoff-${Date.now()}`, intent: 'recommend', say: '', queue: items, epoch: latestEpoch };
   activeEpisode = ep; queue = items; idx = -1;
   // 先占住：在响的那台马上停，不用等这边加载完才停（否则两边会同时响几秒）。
   const position = Math.max(0, Number(state.position) || 0);
   fetch('/api/playback', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ deviceId: device.id, deviceName: device.name, playing: true, position,
+    body: JSON.stringify({ deviceId: device.id, deviceName: device.name, playing: true, position, takeover: true,
       song: { url: items[0].url, meta: items[0].meta }, queue: items.slice(1).map((q) => ({ url: q.url, meta: q.meta })) }),
   }).catch(() => {});
   el.queueCount.textContent = `${items.length} TRACKS`;
@@ -2477,9 +2997,14 @@ function reportPlayback() {
   const snap = playbackSnapshot();
   if (!snap || (remoteOwner && !snap.playing)) return;
   if (snap.playing) remoteOwner = null;
+  const takeover = snap.playing && takeoverAt > 0 && Date.now() - takeoverAt < 180_000;
+  if (snap.playing) takeoverAt = 0;
   fetch('/api/playback', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, keepalive: true,
-    body: JSON.stringify({ deviceId: device.id, deviceName: device.name, ...snap }),
+    body: JSON.stringify({ deviceId: device.id, deviceName: device.name, ...snap, takeover }),
+  }).then((res) => res.json()).then((data) => {
+    // 服务端说另一台已经接手了（这台锁屏时漏了通知）：自己停
+    if (data?.yield && data.deviceId) onHandoff({ deviceId: data.deviceId, deviceName: data.deviceName });
   }).catch(() => {});
 }
 function reportPlaybackSoon() { clearTimeout(reportTimer); reportTimer = setTimeout(reportPlayback, 300); }
@@ -2492,14 +3017,30 @@ fetchHandoff().then((state) => {
 });
 function onHandoff(msg) {
   if (!msg.deviceId || msg.deviceId === device.id) return;
-  remoteOwner = { deviceId: msg.deviceId, deviceName: msg.deviceName || '另一台设备' };
-  if (started && !stopped && !paused) pausePlayback();
-  setState(`正在 ${remoteOwner.deviceName} 上播放`);
+  try { window.dispatchEvent(new CustomEvent('claudio:sound-elsewhere')); } catch { /* 测试环境无 CustomEvent */ }
+  systemPause = null; interruptEvidence = null; // 已经换到别的设备：回到这台页面不再自动接着放
+  const name = msg.deviceName || '另一台设备';
+  // 那台放的是听讲 / 有声剧：电台只停，回来点播放还是这台自己接着放（服务端的歌进度没变）
+  if (msg.source !== 'long') remoteOwner = { deviceId: msg.deviceId, deviceName: name };
+  if (startingHandoff || (started && !stopped && !paused)) pausePlayback();
+  else syncIdleSleep();
+  setState(`正在 ${name} 上播放`);
 }
 
 let pauseAt = 0;
 const resumeTracks = new Set(), resumeVolumes = new Map();
 function pausePlayback() {
+  if (startingHandoff) {
+    startingHandoff = false;
+    playbackGen += 1;
+    if (stopped) { started = false; paused = false; }
+    else paused = true;
+    setPlayIcon(false);
+    setState('已暂停');
+    lyricClock.refresh();
+    syncIdleSleep();
+    return;
+  }
   if (paused || stopped) return;
   applyEnvelopes(); paused = true; pauseAt = performance.now();
   resumeTracks.clear(); resumeVolumes.clear();
@@ -2528,11 +3069,15 @@ function pausePlayback() {
   }
   setPlayIcon(false); setState('已暂停');
   lyricClock.refresh();
+  syncIdleSleep();
 }
 function switchByUser(target) {
+  markUserPlay();
+  claimDjForUser();
   newGeneration(); initAudio();
   if (exclusiveSink?.uid) stopExclusiveClient();
   stopped = false; started = true; switching = true;
+  if (!paused) setPlayIcon(true);
   const gen = playbackGen;
   for (const track of [musicA, musicB]) closeSongSession('skip', track);
   fadeAll(350, () => {
@@ -2548,16 +3093,18 @@ function previousPlayback() { switchByUser(Math.max(0, idx - 1)); }
 function nextPlayback() { beginEar('next'); switchByUser(idx + 1); }
 function stopPlayback() {
   newGeneration();
-  stopped = true; paused = false; started = false;
+  stopped = true; paused = false; started = false; longPaused = false;
   cancelSubtitle(); lyricClock.refresh();
   resumeTracks.clear(); resumeVolumes.clear();
-  clearSleep();
+  sleepAfterTrack = false;
+  globalThis.claudioSleep?.clear?.();
   fetch('/api/sleep', { method: 'POST' }).catch(() => {}); // 停了就让后台别再备节目，下次开播自动恢复
+  syncIdleSleep({ alreadyDormant: true });
   for (const track of [musicA, musicB]) closeSongSession('stopped', track);
   if (exclusiveSink?.uid) stopExclusiveClient();
   fadeAll(400, () => { slots.clear(); setPlayIcon(false); setState('已停止'); });
   setPlayIcon(false); document.body.classList.remove('thinking');
-  el.barFill.style.width = '0';
+  if (isMusicTab()) el.barFill.style.width = '0';
 }
 function dislikeCurrent() {
   const item = currentSongItem();
@@ -2627,6 +3174,8 @@ function setMasterVolume(percent) {
   for (const [track, volume] of resumeVolumes) resumeVolumes.set(track, previous ? volume * scale : (track === voice ? sayVol() : musicTarget()));
   el.vol.value = String(value);
   el.vol.style.setProperty('--v', `${value}%`); // 滑条左半段的填充
+  globalThis.claudioPodcast?.controller?.setVolume?.(masterVol);
+  globalThis.claudioDrama?.controller?.setVolume?.(masterVol);
   if (exclusiveSink?.uid) {
     fetch('/api/exclusive/control', {
       method: 'POST',
@@ -2670,11 +3219,8 @@ function showControlReply(text) {
 }
 
 el.playBtn.addEventListener('click', () => {
-  if (globalThis.claudioPodcast?.isPlaying?.()) {
-    globalThis.claudioPodcast.pauseCurrent();
-    return;
-  }
-  if (!started || !queue.length || isPlaybackPaused()) resumePlayback();
+  if (!isMusicTab()) return;
+  if (!isRadioActive()) resumePlayback();
   else pausePlayback();
 });
 // ── iPhone：被别的 App 的声音打断（规则见 web/interruption.js）──
@@ -2726,7 +3272,7 @@ function onReturn(trigger) {
   if (back != null) try { track.currentTime = back; } catch { /* 还没法跳就算了 */ }
   reportPlayerDiag(`return-${plan}-${trigger}`);
   if (plan === 'kick') { track.pause(); Promise.resolve(track.play()).catch(() => needTapToResume(track)); return; }
-  resumePlayback();
+  resumePlayback({ user: false });
   // play() 被拒时 resumePlayback 里的 waitForPlaying 会失败；两秒后还停着就退回暂停、提示点一下
   setTimeout(() => { if (!paused && track && track.paused && !track.ended && (track === active || track === voice)) needTapToResume(track); }, 2000);
 }
@@ -2763,6 +3309,9 @@ function updateMediaSession(item) {
       ? new MediaMetadata({ title: meta.title || 'Claudio', artist: meta.artist || '', album: 'Claudio',
         artwork: meta.cover ? [{ src: meta.cover, sizes: '512x512' }] : [] })
       : new MediaMetadata({ title: 'Claudio', artist: 'Vera 在说话' });
+    if (!meta && navigator.mediaSession.setPositionState) {
+      try { navigator.mediaSession.setPositionState(null); } catch { /* ignore */ }
+    }
   } catch { /* 封面地址不合法之类，不影响放歌 */ }
 }
 let positionAt = 0;
@@ -2775,20 +3324,97 @@ function updatePositionState(track) {
 }
 
 function installDjMediaSession() {
+  djSessionInstalled = true;
   if (!navigator.mediaSession?.setActionHandler) return;
+  // 听讲 / 有声剧装过拖动、快进快退：电台接回来时清掉，免得锁屏上一拖改的是已暂停的听讲进度
   for (const [action, handler] of Object.entries({ play: resumePlayback, pause: pausePlayback,
-    nexttrack: nextPlayback, previoustrack: previousPlayback, stop: stopPlayback })) {
+    nexttrack: nextPlayback, previoustrack: previousPlayback, stop: stopPlayback,
+    seekto: null, seekbackward: null, seekforward: null })) {
     try { navigator.mediaSession.setActionHandler(action, handler); } catch { /* 旧 WebKit 只支持部分动作 */ }
   }
 }
 installDjMediaSession();
-// 放每周听讲时暂停 DJ 节目（听完不自动接歌）
-window.addEventListener('claudio:podcast-play', () => {
-  if (started && !stopped && !paused) pausePlayback();
+// 放每周听讲或有声剧时暂停 DJ 节目（听完不自动接歌）
+// 听讲 / 有声剧放着时每 15 秒续一次「这台在用」（挂在它们的进度事件上，锁屏也走）；
+// 服务端说已经换到别的设备了（这台锁屏漏了通知），这台的长音频自己停。
+// ── 暂停满 10 分钟（页面开着、三路都没在响）POST 一次 /api/sleep，避免后台白备节目 ──
+function resetIdleSleep() {
+  idleSleepState = { ...idleSleepState, idleSince: null, sent: false };
+  syncIdleSleep();
+}
+function syncIdleSleep({ alreadyDormant = false } = {}) {
+  clearTimeout(idleSleepTimer);
+  idleSleepTimer = null;
+  const musicPlaying = isRadioActive();
+  const podcastPlaying = Boolean(globalThis.claudioPodcast?.isPlaying?.());
+  const dramaPlaying = Boolean(globalThis.claudioDrama?.isPlaying?.());
+  idleSleepState = stepIdleSleep(idleSleepState, {
+    now: Date.now(),
+    musicPlaying,
+    podcastPlaying,
+    dramaPlaying,
+    remotePlaying: Boolean(remoteOwner),
+    alreadyDormant,
+  });
+  if (idleSleepState.shouldSleep) {
+    fetch('/api/sleep', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason: 'idle' }),
+    }).catch(() => {});
+    return;
+  }
+  if (idleSleepState.sent) return;
+  if (idleSleepState.idleSince !== null && idleSleepState.waitMs > 0) {
+    idleSleepTimer = setTimeout(() => syncIdleSleep(), idleSleepState.waitMs);
+  } else if (!musicPlaying && (podcastPlaying || dramaPlaying)) {
+    idleSleepTimer = setTimeout(() => syncIdleSleep(), 30_000);
+  }
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') syncIdleSleep();
 });
+window.addEventListener('claudio:player-state', () => syncIdleSleep());
+
+let longRenewAt = 0;
+window.addEventListener('claudio:long-tick', () => {
+  syncIdleSleep();
+  if (Date.now() - longRenewAt < 15_000) return;
+  longRenewAt = Date.now();
+  fetch('/api/playback/sound', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ deviceId: device.id, deviceName: device.name, renew: true }),
+  }).then((res) => res.json()).then((data) => {
+    if (data?.yield && data.deviceId) onHandoff({ deviceId: data.deviceId, deviceName: data.deviceName, source: 'long' });
+  }).catch(() => {});
+});
+function yieldToLongAudio() {
+  longRenewAt = Date.now();
+  djSessionInstalled = false; // 长音频会装自己的锁屏控件（含拖动），电台下次出声时装回来
+  // 告诉别的设备：这台开始放听讲 / 有声剧了，它们都停
+  fetch('/api/playback/sound', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ deviceId: device.id, deviceName: device.name }),
+  }).catch(() => {});
+  // 起播接力查询（fetchHandoff）在途：推进代次作废本次起播并记让路
+  if (startingHandoff) {
+    startingHandoff = false;
+    playbackGen += 1;
+    if (stopped) { started = false; paused = false; }
+    else if (!paused) pausePlayback();
+    setPlayIcon(false);
+    longPaused = true;
+  } else if (started && !stopped) {
+    // 电台原来已经停着也算让路：回来点下一首 / 点歌，直接把电台拿回来
+    if (!paused) pausePlayback();
+    longPaused = true;
+  }
+  syncIdleSleep();
+}
+window.addEventListener('claudio:podcast-play', yieldToLongAudio);
+window.addEventListener('claudio:drama-play', yieldToLongAudio);
 el.prevBtn.addEventListener('click', previousPlayback);
 el.nextBtn.addEventListener('click', nextPlayback);
-el.stopBtn.addEventListener('click', stopPlayback);
 el.dislikeBtn.addEventListener('click', dislikeCurrent);
 el.favBtn.addEventListener('click', () => favoriteCurrent({ toggle: true }));
 el.vol.addEventListener('input', () => setMasterVolume(+el.vol.value));
@@ -3055,13 +3681,38 @@ const paintSongBubble = ({ sec, frac, cancelled }) => {
   el.barBubble.classList.remove('hidden');
   el.barFill.style.width = `${(frac * 100).toFixed(2)}%`;
 };
-const podControlsHomeBar = () => Boolean(globalThis.claudioPodcast?.ownsHomeProgress?.());
+function refreshMusicProgressBar() {
+  if (!isMusicTab()) return;
+  const clock = exclusiveSink?.uid ? exclusiveClock : active;
+  const dur = Number(clock?.duration) || 0;
+  const cur = Number(clock?.currentTime) || 0;
+  if (!stopped && Number.isFinite(dur) && dur > 0) {
+    paintProgress(progressEls, cur, dur);
+    songScrubber?.syncAria(cur, dur, fmtTime(cur));
+  } else {
+    el.barFill.style.width = '0';
+    el.curTime.textContent = '0:00';
+    el.durTime.textContent = '0:00';
+    songScrubber?.syncAria(0, 0, '0:00');
+  }
+}
+globalThis.claudioMusicBar = { refresh: refreshMusicProgressBar };
+window.addEventListener('claudio:tab-change', (event) => {
+  if (event?.detail?.tab === 'music') {
+    refreshMusicProgressBar();
+    requestAnimationFrame(() => lyricView?.recenter());
+  }
+});
 songScrubber = attachScrubber(el.bar, {
-  getDuration: () => (podControlsHomeBar() ? globalThis.claudioPodcast.getDurationSec() : active.duration),
-  getCurrentTime: () => (podControlsHomeBar() ? globalThis.claudioPodcast.getCurrentSec() : active.currentTime),
-  canSeek: () => (podControlsHomeBar()
-    ? globalThis.claudioPodcast.getDurationSec() > 0
-    : (!overlaying && !exclusiveSink?.uid && Number.isFinite(active.duration) && active.duration > 0)),
+  getDuration: () => active.duration,
+  getCurrentTime: () => active.currentTime,
+  canSeek: () => (
+    isMusicTab()
+    && !overlaying
+    && !exclusiveSink?.uid
+    && Number.isFinite(active.duration)
+    && active.duration > 0
+  ),
   onScrubStart(step) {
     el.bar.classList.add('scrubbing');
     paintSongBubble(step);
@@ -3072,21 +3723,12 @@ songScrubber = attachScrubber(el.bar, {
   onScrubEnd() {
     el.bar.classList.remove('scrubbing');
     el.barBubble?.classList.add('hidden');
-    if (podControlsHomeBar()) {
-      globalThis.claudioPodcast.syncHomeBar?.();
-    } else if (Number.isFinite(active.duration) && active.duration > 0) {
+    if (isMusicTab() && Number.isFinite(active.duration) && active.duration > 0) {
       paintProgress(progressEls, active.currentTime, active.duration);
     }
   },
   onCommit(sec) {
-    if (podControlsHomeBar()) {
-      globalThis.claudioPodcast.seekTo?.(sec);
-      const dur = globalThis.claudioPodcast.getDurationSec();
-      paintProgress(progressEls, sec, dur);
-      songScrubber.syncAria(sec, dur, fmtTime(sec));
-      return;
-    }
-    if (overlaying || exclusiveSink?.uid || !Number.isFinite(active.duration)) return;
+    if (!isMusicTab() || overlaying || exclusiveSink?.uid || !Number.isFinite(active.duration)) return;
     active.currentTime = sec;
     paintProgress(progressEls, sec, active.duration);
     songScrubber.syncAria(sec, active.duration, fmtTime(sec));
@@ -3095,118 +3737,22 @@ songScrubber = attachScrubber(el.bar, {
 });
 const songKey = (m) => `${m.title}|${m.artist}`;
 
-// ── 睡眠定时（到点淡出停止 + 晚安）──
-// 可见反馈：开=高亮 class + 右上角剩余分钟徽标。emoji 的 color 改不动（旧版「按了没反应」的根因），必须靠 class/徽标。
-function updateSleepBadge() {
-  const on = Boolean(sleepEnd || sleepAfterTrack);
-  el.sleepBtn.classList.toggle('sleep-on', on);
-  if (sleepEnd) {
-    const rem = Math.max(1, Math.ceil((sleepEnd - Date.now()) / 60000));
-    el.sleepBadge.textContent = String(rem);
-    el.sleepBtn.title = `睡眠定时 · 剩 ${rem} 分钟`;
-  } else {
-    el.sleepBadge.textContent = '';
-    el.sleepBtn.title = sleepAfterTrack ? '睡眠定时 · 放完这首' : '睡眠定时';
-  }
-}
-function saveSleep() {
-  try {
-    if (sleepEnd) localStorage.setItem(SLEEP_KEY, String(sleepEnd));
-    else localStorage.removeItem(SLEEP_KEY);
-  } catch {}
-}
-// rearm：马上要换一种定时，不告诉银幕「关了」（不然手动选的氛围会被清回自动）
-function clearSleep({ rearm = false } = {}) {
-  sleepEnd = null; sleepAfterTrack = false;
-  clearTimeout(sleepTimer); clearInterval(sleepBadgeTimer);
-  if (!rearm) cinema.setSleep(null);
-  saveSleep(); updateSleepBadge();
-}
-function armSleep(end) {
-  clearSleep({ rearm: true });
-  sleepEnd = end; saveSleep();
-  sleepTimer = setTimeout(checkSleep, Math.max(0, end - Date.now()));
-  // 沉浸歌词最后几分钟跟着变暗变慢（30 秒一档，CSS 里 30 秒线性过渡，看不出台阶）
-  sleepBadgeTimer = setInterval(() => { if (!checkSleep()) { updateSleepBadge(); cinema.setSleep(sleepEnd - Date.now()); } }, 30000);
-  cinema.setSleep(end - Date.now());
-  updateSleepBadge();
-}
-function checkSleep() {
-  if (!sleepEnd || Date.now() < sleepEnd) return false;
-  fadeOutStop();
-  return true;
-}
+// ── 睡眠定时停播（统一抽屉由 web/sleep.js 驱动，电台保留银幕压暗、晚安淡黑与 /api/sleep）──
 // 到点：淡出停播，退回已领的节目，并让后台别再备节目、别再合成口播。
 function fadeOutStop(ms = SLEEP_FADE_MS) {
-  cinema.goodnight(Math.max(ms, 4000)); // 沉浸时整页淡到全黑，不弹回亮界面；先于 clearSleep，氛围停在睡前
-  clearSleep();
+  cinema.goodnight(Math.max(ms, 4000)); // 沉浸时整页淡到全黑，不弹回亮界面；先于 clear，氛围停在睡前
+  sleepAfterTrack = false;
+  globalThis.claudioSleep?.clear?.();
   fetch('/api/sleep', { method: 'POST' }).catch(() => {});
-  if (stopped) return;
+  if (stopped && !startingHandoff) { syncIdleSleep({ alreadyDormant: true }); return; }
+  startingHandoff = false;
   newGeneration(); stopped = true; paused = false; started = false;
+  syncIdleSleep({ alreadyDormant: true });
   lyricClock.refresh();
   if (exclusiveSink?.uid) { stopExclusiveClient(); setPlayIcon(false); setState('晚安'); return; }
   for (const track of [musicA, musicB]) closeSongSession('completed', track);
   fadeAll(ms, () => { setPlayIcon(false); setState('晚安'); });
 }
-
-function setupSleepMenu() {
-  const menu = document.createElement('div');
-  menu.className = 'output-menu hidden';
-  menu.setAttribute('role', 'menu');
-  document.body.appendChild(menu);
-  const close = () => { menu.classList.add('hidden'); idleHider.refresh(); };
-  const place = () => {
-    const rect = el.sleepBtn.getBoundingClientRect();
-    const flip = rect.bottom + 8 + menu.offsetHeight > innerHeight && rect.top - 8 - menu.offsetHeight > 8;
-    menu.style.top = `${Math.round(flip ? rect.top - 8 - menu.offsetHeight : rect.bottom + 8)}px`;
-    menu.style.left = `${Math.max(8, Math.round(rect.right - menu.offsetWidth))}px`;
-  };
-  const item = (label, onPick, selected = false) => {
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.className = `output-item${selected ? ' selected' : ''}`;
-    button.setAttribute('role', 'menuitem');
-    button.textContent = label;
-    button.addEventListener('click', () => { close(); onPick(); });
-    menu.appendChild(button);
-  };
-  const open = () => {
-    menu.innerHTML = '';
-    for (const min of SLEEP_CHOICES) {
-      item(`${min} 分钟`, () => {
-        armSleep(Date.now() + min * 60000);
-        setState(`${min} 分钟后停`);
-        if (!started || stopped) { started = true; chat(); }
-      });
-    }
-    item('放完这首', () => {
-      clearSleep({ rearm: true }); sleepAfterTrack = true; updateSleepBadge(); cinema.setSleep(Infinity);
-      setState('放完这首就停');
-    }, sleepAfterTrack);
-    if (sleepEnd || sleepAfterTrack) item('取消定时', () => { clearSleep(); setState('已取消睡眠定时'); });
-    menu.classList.remove('hidden');
-    idleHider.refresh();
-    place();
-  };
-  el.sleepBtn.addEventListener('click', (event) => {
-    event.stopPropagation();
-    if (menu.classList.contains('hidden')) open();
-    else close();
-  });
-  document.addEventListener('click', (event) => {
-    if (!menu.contains(event.target) && !el.sleepBtn.contains(event.target)) close();
-  });
-  document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && !menu.classList.contains('hidden')) { event.preventDefault(); close(); }
-  });
-  window.addEventListener('resize', () => { if (!menu.classList.contains('hidden')) place(); });
-}
-setupSleepMenu();
-try {
-  const saved = Number(localStorage.getItem(SLEEP_KEY));
-  if (saved > Date.now() + 1000) armSleep(saved);
-  else localStorage.removeItem(SLEEP_KEY);
-} catch {}
 
 // ── 点阵电平（舞台右上角）：歌曲和口播共用。优先读 WebAudio 真频谱，拿不到就按音量拟态 ──
 const meterCtx = el.meter.getContext('2d');
@@ -3302,11 +3848,16 @@ let ws = null;
 let wsRetry = 0;
 function wsAlive() { return ws && ws.readyState === WebSocket.OPEN; }
 
+let wsHadOpen = false;
 function setConn(ok) {
   el.connState.textContent = ok ? 'CONNECTED' : 'OFFLINE';
-  el.liveTag.textContent = ok ? 'ON AIR' : 'OFFLINE';
-  el.liveTag.classList.toggle('on', ok);
   el.connMsg.textContent = ok ? 'Connected to Claudio server' : 'Disconnected';
+  if (ok) {
+    wsHadOpen = true;
+    if (el.notice?.textContent === '连接已断开，重连中…') el.notice.textContent = '';
+  } else if (wsHadOpen && el.notice) {
+    el.notice.textContent = '连接已断开，重连中…';
+  }
 }
 
 function applyLyrics(msg) {
@@ -3499,23 +4050,29 @@ document.querySelector('.avatar')?.addEventListener('click', async () => {
 });
 el.memoryPanel.addEventListener('click', closeMemory);
 document.addEventListener('keydown', (event) => {
-  if (event.key !== 'Escape') return;
-  const panelOpen = !el.settingsBackdrop.classList.contains('hidden')
-    || !el.memoryPanel.classList.contains('hidden') || el.chat.classList.contains('open');
+  if (event.defaultPrevented || event.key !== 'Escape') return;
+  if (document.querySelector('.nb-drawer-backdrop:not(.hidden)')) return;
+  if (!el.settingsBackdrop.classList.contains('hidden')) {
+    event.preventDefault();
+    handleSettingsBack({ target: 'home' });
+    return;
+  }
+  const panelOpen = !el.memoryPanel.classList.contains('hidden') || el.chat.classList.contains('open');
   if (!panelOpen) return;
   event.preventDefault();
-  closeSettings();
   closeMemory();
   setChatOpen(false);
 });
 
-// 桌面快捷键：L 喜欢 / 取消喜欢，X 不喜欢；输入框、弹窗打开时不响应
+// 桌面快捷键：L 喜欢 / 取消喜欢，X 不喜欢；输入框、弹窗或听讲 / 有声剧打开时不响应
 document.addEventListener('keydown', (event) => {
   if (event.metaKey || event.ctrlKey || event.altKey || event.isComposing) return;
   const key = event.key.toLowerCase();
   if (key !== 'l' && key !== 'x') return;
   if (event.target.closest?.('input, textarea, select, [contenteditable="true"]')) return;
-  if (document.querySelector('.sheet-backdrop:not(.hidden)') || document.body.classList.contains('drive-on')) return;
+  if (!isMusicTab()
+    || document.querySelector('.sheet-backdrop:not(.hidden), .sleep-backdrop:not(.hidden), .lib-backdrop:not(.hidden), .nb-drawer-backdrop:not(.hidden), .pod-backdrop:not(.hidden), .drama-backdrop:not(.hidden)')
+    || document.body.classList.contains('drive-on')) return;
   event.preventDefault();
   if (key === 'l') favoriteCurrent({ toggle: true });
   else if (!el.dislikeBtn.classList.contains('hidden')) dislikeCurrent();
@@ -3523,7 +4080,8 @@ document.addEventListener('keydown', (event) => {
 
 // 窗口模式只管呈现，音乐仍由播放引擎持有。
 const isInteractionActive = () => Boolean(
-  document.querySelector('.output-menu:not(.hidden), [popover]:popover-open, [role="menu"][data-open="true"]')
+  !isMusicTab()
+  || document.querySelector('.output-menu:not(.hidden), [popover]:popover-open, [role="menu"][data-open="true"], .sheet-backdrop:not(.hidden), .sleep-backdrop:not(.hidden), .lib-backdrop:not(.hidden), .nb-drawer-backdrop:not(.hidden), .pod-backdrop:not(.hidden), .drama-backdrop:not(.hidden)')
   || !el.settingsBackdrop.classList.contains('hidden')
   || !el.memoryPanel.classList.contains('hidden')
   || el.chat.classList.contains('open')
@@ -3539,6 +4097,43 @@ const immersive = wireImmersive({
   },
 });
 const idleHider = immersive.idleHider;
+
+// 暴露给驾驶模式（drive.js）和统一睡眠定时（sleep.js）的音乐控制口，不改音乐播放引擎逻辑
+globalThis.claudioMusic = {
+  kind: 'music',
+  mode: 'personal',
+  isPlaying: () => isRadioActive(),
+  play: () => resumePlayback(),
+  pause: () => pausePlayback(),
+  toggle: () => {
+    if (!isRadioActive()) resumePlayback();
+    else pausePlayback();
+  },
+  next: () => nextPlayback(),
+  favorite: () => favoriteCurrent({ toggle: true }),
+  getState: () => {
+    const cur = currentSongItem();
+    return {
+      kind: 'music',
+      playing: isRadioActive(),
+      title: cur?.meta?.title || el.nowTitle?.textContent || '',
+      kicker: cur?.meta?.artist || String(el.nowMeta?.textContent || '').split(' · ')[0].trim(),
+      liked: Boolean(el.favBtn?.classList?.contains('fav-on')),
+    };
+  },
+  setAfterTrack(on) { sleepAfterTrack = Boolean(on); },
+  setSleepCinema(msLeft) { cinema.setSleep(msLeft); },
+  sleepStop(ms = SLEEP_FADE_MS) { fadeOutStop(ms); },
+  sleepDormant() {
+    fetch('/api/sleep', { method: 'POST' }).catch(() => {});
+    syncIdleSleep({ alreadyDormant: true });
+  },
+  setStatus(text) { setState(text); },
+  ensureStartedForSleep() { if (!started || stopped) { started = true; chat(); } },
+  onSleepDrawerToggle() { idleHider.refresh(); },
+};
+globalThis.claudioSleep?.sync?.();
+globalThis.claudioDrive?.refresh?.();
 window.addEventListener('pagehide', () => {
   reportPlayback();
   clearStageView(); lyricClock.stop();
@@ -3555,7 +4150,7 @@ function upcomingSongs() {
 }
 async function replaySong(song) {
   if (!song?.id) return;
-  initAudio();
+  initAudio(); markUserPlay();
   try {
     const res = await fetch(`/api/song-url?id=${encodeURIComponent(song.id)}`);
     const data = await res.json();
@@ -3572,7 +4167,7 @@ async function replaySong(song) {
 const INSERT_FADE_MS = 3000;
 window.addEventListener('claudio:insert', async (event) => {
   const { kind, id } = event.detail || {};
-  initAudio();
+  initAudio(); markUserPlay();
   stopPlazaAsk();
   // 和点歌一样先收掉在念的口播、在等的请求（领好的下一期留着），音乐不停
   const gen = started && !stopped ? newGeneration({ preserveMusic: true, preservePending: true }) : playbackGen;
@@ -3587,7 +4182,7 @@ window.addEventListener('claudio:insert', async (event) => {
   const first = ep?.queue?.[0];
   if (!data?.ok || !first?.url) { setState(data?.message || '这首放不了'); return; }
   const sounding = !stopped && !paused && soundingMusic() && !exclusiveSink?.uid;
-  if (!sounding) { resumeFromHandoff({ song: first, queue: [] }); return; }
+  if (!sounding) { resumeFromHandoff({ song: first, queue: [] }); return; } // 起播时 announceDjSound 会叫听讲 / 有声剧停
   observeEpoch(ep.epoch, true);
   const cur = currentSongItem();
   const pos = active.currentTime || 0;
@@ -3630,10 +4225,15 @@ window.addEventListener('claudio:plaza-prompt', async () => {
   plazaAsk.play().catch(done);
 });
 const side = initSide({
+  mode: 'personal',
+  current: () => currentSongItem()?.meta || null,
   upcoming: upcomingSongs,
+  playCurrent: () => { if (!isRadioActive()) resumePlayback(); },
   replay: replaySong,
   isFav: (song) => favs.has(songKey(song)),
   toggleFav: (song) => favoriteMeta(song, { toggle: true }),
+  features: globalThis.claudioMode?.features || {},
 });
 
+syncIdleSleep();
 connectWS();

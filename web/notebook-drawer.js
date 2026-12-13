@@ -13,15 +13,16 @@ async function build() {
   const root = document.createElement('div');
   root.className = 'nb-drawer-backdrop hidden';
   root.innerHTML = '<aside class="nb-drawer" role="dialog" aria-modal="true" aria-label="Vera 的笔记本">'
-    + '<header class="nb-drawer-head"><h2>Vera 的笔记本</h2><p class="nb-inline" id="nbInline" role="status"></p>'
-    + '<button class="icon-btn" data-close type="button" aria-label="关闭" title="关闭"><svg class="ico"><use href="#i-close"/></svg></button></header>'
+    + '<header class="nb-drawer-head sheet-head-back">'
+    + '<button class="back-btn" data-close type="button" aria-label="返回音乐"><svg class="ico"><use href="#i-back"/></svg><span data-back-label>音乐</span></button>'
+    + '<p class="nb-inline" id="nbInline" role="status"></p></header>'
     + '<div class="nb-drawer-body"></div></aside>';
   root.querySelector('.nb-drawer-body').append(main, card);
   document.body.append(root);
   root.addEventListener('click', (event) => {
     if (event.target === root || event.target.closest('[data-close]')) close();
   });
-  notebook = await import('./notebook.js');
+  notebook = await import('./notebook.js?v=68');
   return root;
 }
 
@@ -33,6 +34,8 @@ export async function openNotebook() {
     location.href = '/notebook'; // 抽屉搭不起来就退回整页
     return;
   }
+  const fromSettings = Boolean(document.querySelector('#settingsBackdrop:not(.hidden), #accountBackdrop:not(.hidden)'));
+  globalThis.claudioShell?.syncBackLabel?.(drawer, fromSettings ? '设置' : '');
   drawer.classList.remove('hidden');
   notebook?.refresh?.();
 }
@@ -47,6 +50,9 @@ export function initNotebookDrawer() {
     openNotebook();
   });
   document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && drawer && !drawer.classList.contains('hidden')) close();
+    if (!event.defaultPrevented && event.key === 'Escape' && drawer && !drawer.classList.contains('hidden')) {
+      event.preventDefault();
+      close();
+    }
   });
 }

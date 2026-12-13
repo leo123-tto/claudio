@@ -16,7 +16,7 @@
  *   不要黑边、颗粒、甩镜头拖影、烟雾、暗场底（CSS 按 data-place 关）。同一个实例来回挪，样式一处切两处一致。
  *   fetchLyricFull(id)：逐字歌词按歌 id 缓存（连同在途请求），同一首在这一页只取一次；两个播放引擎的普通歌词也走它。
  */
-import { parseLrc, isCreditLine } from './lyrics.js';
+import { parseLrc, isCreditLine } from './lyrics.js?v=68';
 
 // 预设：动法（motion：drift 一镜到底 / float 原地浮现 / column 竖排一列列往左）× 背景（bg：fog 封面烟雾 / glass 纯黑玻璃 / dots 点阵）。
 // 加一种预设只要在这里加一行、在 styles.css 里按 data-preset 配色；按钮按 STYLES 的顺序循环，DEFAULT_STYLE 是第一次打开时的样式。

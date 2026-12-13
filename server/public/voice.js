@@ -89,6 +89,10 @@ export function createVoice({
   fetchFn = fetch,
   timeout = 25_000,
   slotWaitMs = 20_000,
+  statusCacheMs = 12_000,
+  wake = false,
+  wakeCooldownMs = 30 * 60_000,
+  voicePack = null,
   now = () => Date.now(),
   sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
   log = () => {},
@@ -96,10 +100,62 @@ export function createVoice({
   const lines = new Map(); // id -> { memberId, promise, until, say }
   let inflight = null; // 正在合成的一句：{ bg, abort }
   let introPending = 0;
+  // /tts/status 探活缓存：supported=false 表示旧主实例/单测不提供状态口（沿用直接试 /tts）；
+  // supported=true 且 ready=false 表示 5090 明确休眠/占卡，跳过 /tts、改用预合成兜底短句，不再让前端白等 4 秒。
+  let statusCache = { supported: null, ready: true, at: 0 };
+  let lastWakeAt = 0;
 
   function sweep() {
     const t = now();
     for (const [id, v] of lines) if (v.until <= t) lines.delete(id);
+  }
+
+  async function checkLiveReady() {
+    if (!ttsUrl) return false;
+    const t = now();
+    if (statusCache.supported !== null && statusCache.at > 0 && t - statusCache.at < statusCacheMs) {
+      return statusCache.supported ? statusCache.ready : true;
+    }
+    try {
+      const res = await fetchFn(new URL('/tts/status', ttsUrl), {
+        method: 'GET',
+        signal: AbortSignal.timeout(400),
+      });
+      if (res.status === 404 || res.status === 405) {
+        statusCache = { supported: false, ready: true, at: t };
+        return true;
+      }
+      if (!res.ok) {
+        statusCache = { supported: true, ready: false, at: t };
+        return false;
+      }
+      const data = await res.json().catch(() => null);
+      const ready = data?.ttsIdleReady === true;
+      statusCache = { supported: true, ready, at: t };
+      return ready;
+    } catch {
+      // 网络不通时按未就绪处理，避免前端空等
+      statusCache = { supported: true, ready: false, at: t };
+      return false;
+    }
+  }
+
+  function triggerWake() {
+    if (!wake || !ttsUrl) return false;
+    const t = now();
+    if (lastWakeAt > 0 && t - lastWakeAt < wakeCooldownMs) return false;
+    lastWakeAt = t;
+    Promise.resolve(fetchFn(new URL('/tts/wake', ttsUrl), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+      signal: AbortSignal.timeout(4000),
+    })).catch(() => {});
+    return true;
+  }
+
+  function pickFallback(category, { memberId = 'global', at = now() } = {}) {
+    return voicePack?.pick?.(category, { at, key: memberId }) || null;
   }
 
   async function synth(text, bg) {
@@ -113,10 +169,15 @@ export function createVoice({
         body: JSON.stringify({ text }),
         signal: AbortSignal.any([AbortSignal.timeout(timeout), ctrl.signal]),
       });
-      if (res.status !== 200) return null;
+      if (res.status !== 200) {
+        if (statusCache.supported === true) statusCache = { supported: true, ready: false, at: now() };
+        return null;
+      }
       const audio = Buffer.from(await res.arrayBuffer());
+      if (audio.length && statusCache.supported === true) statusCache = { supported: true, ready: true, at: now() };
       return audio.length ? audio : null;
     } catch {
+      if (statusCache.supported === true) statusCache = { supported: true, ready: false, at: now() };
       return null;
     } finally {
       if (inflight === job) inflight = null;
@@ -177,17 +238,25 @@ export function createVoice({
     return { audio, say: line.say };
   }
 
-  // 固定句子（广场提示）：合成一次记着，后面谁来都给这份；5090 不闲时这次不念，下次再试
+  // 固定句子（广场提示）：合成一次记着，后面谁来都给这份；5090 不闲时优先用预合成静态包里的 plaza-1，没有再跳过
   const fixedLines = new Map();
   async function fixed(text) {
     const say = voiceText(text);
-    if (!ttsUrl || !say) return null;
+    if (!say) return null;
     if (fixedLines.has(say)) return fixedLines.get(say);
-    if (inflight) return null;
-    const audio = await synth(say, true);
-    if (audio) fixedLines.set(say, audio);
-    return audio;
+    if (ttsUrl && !inflight && await checkLiveReady()) {
+      const audio = await synth(say, true);
+      if (audio) {
+        fixedLines.set(say, audio);
+        return audio;
+      }
+    }
+    if (say === voiceText(PLAZA_ASK)) {
+      const staticBuf = voicePack?.audioBuffer?.('plaza-1') || null;
+      if (staticBuf?.length) return staticBuf;
+    }
+    return null;
   }
 
-  return { request, requestIntro, get, fixed, lines };
+  return { request, requestIntro, get, fixed, checkLiveReady, triggerWake, pickFallback, lines };
 }

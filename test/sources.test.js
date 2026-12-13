@@ -157,3 +157,20 @@ test('排队：老板后台有人排队时别人等；别人最多用到 perMin 
   await assert.rejects(pacer.turn('chat'), SourceBusyError);
   await assert.rejects(pacer.turn('guest'), SourceBusyError);
 });
+
+test('「歌名 歌手」搜不到时只搜歌名再认一次（音源把歌手登记成别名）', async () => {
+  const plugin = fakePlugin({
+    async search(keywords) {
+      plugin.calls.push(`search:${keywords}`);
+      if (keywords !== '童话镇') return [];
+      return [
+        { id: '7', title: '童话镇', artist: '暗杠', duration: 247 },
+        { id: '9', title: '童话镇（总有一条蜿蜒在童话里七彩的河）', artist: '陈发发儿', duration: 258 },
+      ];
+    },
+  });
+  const reg = createSourceRegistry({ plugins: [plugin], fetchFn: mediaFetch({ '/9.mp3': { size: 10_300_000 } }) });
+  const found = await reg.find({ title: '童话镇', artist: '陈一发儿' }, { level: 'exhigh' });
+  assert.equal(found?.id, 'fk9');
+  assert.deepEqual(plugin.calls.filter((c) => c.startsWith('search')), ['search:童话镇 陈一发儿', 'search:童话镇']);
+});

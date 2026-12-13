@@ -33,5 +33,9 @@ runtime/
 # 每周听讲数据（音频、结构化 JSON、预算与费用日志，存数据目录 podcasts/，不进仓库）
 /podcasts/
 
+# 有声剧数据与本地验证截图（剧目清单、音频、预告片、封面、人物头像与截图，严禁入库）
+/dramas/
+/docs/verify-drama/
+
 # 部署时写的版本戳（scripts/stamp-version.mjs）
 /server/version.json

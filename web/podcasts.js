@@ -1,12 +1,23 @@
-// 每周听讲播放器与页内面板（两版共用；公用版只读收听，不展示试音、不上报进度、不暴露失败日志）。
+// 每周听讲一级页与播放引擎（两版共用；公用版只读收听，不展示试音、不上报进度、不暴露失败日志）。
 // 独立 <audio> 元素，支持 iOS 锁屏 Media Session（含 seekto 与上一章/下一章跳章）；
-// 播放时发 claudio:podcast-play 暂停 DJ，收起面板后主页顶部保留迷你播放条，主页大播放键不打断正在听的听讲。
-import { attachScrubber } from './scrubber.js';
+// 播放控件通过 controller 接入统一播放器 .transport；播放时发 claudio:podcast-play 与电台/有声剧三方互斥。
+import { isPriming, unlockOnFirstGesture } from './media-unlock.js?v=68';
+import { computeResumePosition } from './scrubber.js?v=68';
 
 const STORAGE_KEY = 'claudio-podcast-progress';
 const SNAPSHOT_KEY = 'claudio-podcast-last';
 const RATES = [0.85, 1, 1.25, 1.5];
-const SLEEP_CHOICES = [15, 30, 45];
+const MEDIA_SESSION_ACTIONS = ['play', 'pause', 'seekbackward', 'seekforward', 'seekto', 'previoustrack', 'nexttrack'];
+
+export function shouldPersistProgress({
+  hasItem = false,
+  hasPlayed = false,
+  hasSeeked = false,
+  finished = false,
+} = {}) {
+  if (!hasItem) return false;
+  return Boolean(hasPlayed || hasSeeked || finished);
+}
 
 export function formatClock(sec) {
   const s = Math.max(0, Math.floor(Number(sec) || 0));
@@ -78,6 +89,95 @@ export function formatSourceCitationParts(src) {
   return { authors, journal, volPages, citation, year };
 }
 
+// 规则 6：听讲页永远是「一期 + 播放器」：有听到一半的就是那期；都听完了或全未听过就是最新一期。
+export function pickDefaultPodcastEpisode(episodes, currentId = '') {
+  if (!Array.isArray(episodes) || !episodes.length) return null;
+  if (currentId) {
+    const existing = episodes.find((e) => e.id === currentId);
+    if (existing) return existing;
+  }
+  const inProgress = episodes
+    .filter((e) => !e.progress?.finished && (Number(e.progress?.positionSec) || 0) >= 15)
+    .sort((a, b) => (Date.parse(b.progress?.updatedAt || '') || 0) - (Date.parse(a.progress?.updatedAt || '') || 0))[0];
+  return inProgress || episodes[0];
+}
+
+// 规则 6：有比当前这期更新且没听过的期数时，在「第 N 期 · 全部」旁亮「● 新一期」。
+export function hasNewerUnheardEpisode(episodes, currentId) {
+  if (!Array.isArray(episodes) || !episodes.length || !currentId) return false;
+  const curIdx = episodes.findIndex((e) => e.id === currentId);
+  if (curIdx <= 0) return false;
+  return episodes
+    .slice(0, curIdx)
+    .some((ep) => !ep.progress?.finished && (Number(ep.progress?.positionSec) || 0) < 15);
+}
+
+const WEEKDAY_MAP = { 日: 0, 天: 0, 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6 };
+const WEEKDAY_NAMES = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+
+// 按排期文案（默认「周日、周二、周五晚更新」）推算最近一个将要到来的「周X晚」，按北京时间计算；自定义排期原样返回。
+export function nextPodcastSlotLabel(scheduleNote = '', now = new Date()) {
+  const text = String(scheduleNote || '').trim();
+  if (!text) return '周日晚';
+  const days = [];
+  for (const m of text.matchAll(/周([日天一二三四五六])/g)) {
+    const d = WEEKDAY_MAP[m[1]];
+    if (d !== undefined && !days.includes(d)) days.push(d);
+  }
+  if (!days.length) return text;
+  const suffix = /早/.test(text) ? '早' : '晚';
+  const cutoffHour = suffix === '早' ? 10 : 21;
+  const dt = now instanceof Date ? now : new Date(now);
+  const bj = new Date(dt.getTime() + 8 * 3600_000);
+  const bjDay = bj.getUTCDay();
+  const bjHour = bj.getUTCHours();
+  for (let offset = 0; offset <= 7; offset += 1) {
+    const cand = (bjDay + offset) % 7;
+    if (!days.includes(cand)) continue;
+    if (offset === 0 && bjHour >= cutoffHour) continue;
+    return `${WEEKDAY_NAMES[cand]}${suffix}`;
+  }
+  return `${WEEKDAY_NAMES[days[0]]}${suffix}`;
+}
+
+// 听讲目录「下一期」预告卡顶部小字：把领域名放进小字里（「下一期 · 周日晚 · 管理」），标题下方不单独挂标签
+export function formatUpcomingKicker(scheduleNote = '', domain = '', now = new Date()) {
+  const parts = ['下一期', nextPodcastSlotLabel(scheduleNote, now)];
+  const d = String(domain || '').trim();
+  if (d) parts.push(d);
+  return parts.join(' · ');
+}
+
+function formatShortRemMin(sec) {
+  const s = Math.max(0, Math.round(Number(sec) || 0));
+  if (s < 60) return '不到 1 分';
+  return `${Math.max(1, Math.round(s / 60))} 分`;
+}
+
+// 听讲目录列表的副文案：新一期带时长、正在听写「正在听 · 剩 N 分」、其余写已听完或时长。
+export function formatEpisodeListMeta(ep, {
+  isCurrent = false,
+  isPlaying = false,
+  isNewerUnheard = false,
+  currentSec = 0,
+} = {}) {
+  const dur = Number(ep?.durationSec) || 0;
+  const pos = Math.max(0, Number(currentSec) || 0);
+  if (isNewerUnheard) {
+    return dur > 0 ? `新一期 · ${formatDurationLabel(dur)}` : '新一期';
+  }
+  if (isCurrent && (isPlaying || (!ep?.progress?.finished && pos >= 15))) {
+    return dur > pos ? `正在听 · 剩 ${formatShortRemMin(dur - pos)}` : '正在听';
+  }
+  if (ep?.progress?.finished) {
+    return dur > 0 ? `已听完 · ${formatDurationLabel(dur)}` : '已听完';
+  }
+  if (pos >= 15 && dur > pos) {
+    return `剩 ${formatShortRemMin(dur - pos)} · ${formatDurationLabel(dur)}`;
+  }
+  return formatDurationLabel(dur);
+}
+
 function readLocalProgress() {
   try {
     const data = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}');
@@ -129,7 +229,6 @@ export function mergeProgress(serverProg, localProg, epMeta = null) {
   const epVer = String(epMeta?.revoicedAt || epMeta?.createdAt || '').trim();
   const epDur = Number(epMeta?.durationSec) || 0;
 
-  // 若服务端已经记录了新版本进度，直接认服务端（防止手机旧版本 localStorage 反向覆盖重配换算/重置结果）
   if (epVer && s.audioVersion && s.audioVersion === epVer && l.audioVersion !== epVer) {
     return {
       positionSec: Number(s.positionSec) || 0,
@@ -142,7 +241,6 @@ export function mergeProgress(serverProg, localProg, epMeta = null) {
     };
   }
 
-  // 公用版或离线态：本地存的是旧版本音频，按新旧总时长比例换算（已听完的标已更新提示）
   if (epVer && l.audioVersion && l.audioVersion !== epVer && !s.updatedAt) {
     const oldDur = Number(l.durationSec) || 0;
     const oldPos = Number(l.positionSec) || 0;
@@ -196,21 +294,12 @@ function episodeOrderNumber(ep, index, total) {
   return Math.max(1, total - index);
 }
 
-function skipIconSvg(dir) {
-  if (dir === 'back') {
-    return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 12a7.8 7.8 0 1 0 2.4-5.6"/><path d="M4.5 4.2v4.1h4.1"/><text x="12" y="15.3" text-anchor="middle" font-size="7.5" font-weight="600" fill="currentColor" stroke="none">15</text></svg>';
-  }
-  return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19.5 12a7.8 7.8 0 1 1-2.4-5.6"/><path d="M19.5 4.2v4.1h-4.1"/><text x="12" y="15.3" text-anchor="middle" font-size="7.5" font-weight="600" fill="currentColor" stroke="none">30</text></svg>';
-}
-
-function isWideSplitViewport() {
-  return Boolean(globalThis.matchMedia?.('(min-width: 820px) and (min-aspect-ratio: 5/4)').matches
-    || globalThis.matchMedia?.('(min-width: 560px) and (min-aspect-ratio: 5/4) and (max-height: 440px)').matches);
-}
-
 export function initPodcasts({ readOnly = globalThis.claudioMode?.mode === 'public' } = {}) {
   const btn = document.getElementById('podcastBtn');
   if (!btn) return null;
+
+  const talkHead = document.getElementById('talkHead');
+  const talkBody = document.getElementById('talkBody');
 
   const audio = document.createElement('audio');
   audio.preload = 'metadata';
@@ -221,39 +310,79 @@ export function initPodcasts({ readOnly = globalThis.claudioMode?.mode === 'publ
   audAudio.preload = 'none';
   audAudio.setAttribute('playsinline', '');
   audAudio.setAttribute('webkit-playsinline', '');
+  unlockOnFirstGesture([audio]);
 
-  let root = null;
-  let miniBar = null;
-  let homeProgressOwned = false;
-  let savedHomeBar = null;
-  let scrubber = null;
+  let subRoot = null;
+  let subview = ''; // '' | 'list' | 'glossary' | 'sources' | 'audition'
   let episodes = [];
   let upcoming = [];
+  let scheduleNote = '周日、周二、周五晚更新';
   let audition = null;
   let lastFailure = null;
   let current = null;
   let coldSnapshot = readLastSnapshot();
   let activeAuditionId = '';
-  let view = 'list'; // 'list' | 'detail' | 'glossary' | 'sources' | 'audition'
-  let rightPane = 'chapters'; // 宽双栏下右栏：'chapters' | 'glossary' | 'sources'
   let hostNotesOpen = false;
   let playbackRate = 1;
   let lastSavedAt = 0;
+  let progressHoldUntil = 0;
+  let pausedAt = 0;
+  let hasPlayedCurrent = false;
+  let hasSeekedCurrent = false;
+  let pendingStartAt = 0;
+  let mediaSessionOwned = false;
+  let volume = 1;
   let hasAudioError = false;
   let statusMsg = '';
+  let loadingError = '';
+  let listLoaded = false;
+  let activatePromise = null;
+  let playGen = 0;
+  let selectGen = 0;
+  const sentBeacons = new Map();
+  const stateListeners = new Set();
 
-  // 听讲专属睡眠定时（定时分钟或播完本章自动暂停）
-  let sleepEnd = 0;
-  let sleepAfterChapter = -1;
-  let sleepTimer = null;
-  let sleepMenuEl = null;
+  function readInitialVolume() {
+    const volEl = document.getElementById('vol');
+    if (!volEl) return 1;
+    const n = Number(volEl.value);
+    return Number.isFinite(n) ? Math.max(0, Math.min(1, n / 100)) : 1;
+  }
+
+  function applyVolume(v) {
+    const clamped = Math.max(0, Math.min(1, Number(v)));
+    if (!Number.isFinite(clamped)) return;
+    volume = clamped;
+    audio.volume = clamped;
+    audAudio.volume = clamped;
+  }
+  applyVolume(readInitialVolume());
+
+  function emitPublicBeacon(epId, event) {
+    if (!readOnly || !epId) return;
+    let set = sentBeacons.get(epId);
+    if (!set) { set = new Set(); sentBeacons.set(epId, set); }
+    if (set.has(event)) return;
+    set.add(event);
+    fetch(`/api/podcasts/${encodeURIComponent(epId)}/beacon`, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ event }),
+      keepalive: true,
+    }).catch(() => {});
+  }
 
   function isPlaying() {
     return Boolean(current && !audio.paused && !audio.ended);
   }
 
-  function isPanelOpen() {
-    return Boolean(root && !root.classList.contains('hidden'));
+  function isSubviewOpen() {
+    return Boolean(subRoot && !subRoot.classList.contains('hidden'));
+  }
+
+  function isTalkTab() {
+    return document.body?.dataset?.tab === 'talk';
   }
 
   function currentPlaybackSec() {
@@ -269,109 +398,45 @@ export function initPodcasts({ readOnly = globalThis.claudioMode?.mode === 'publ
     return Number(audio.duration) || Number(current.durationSec) || 0;
   }
 
-  function clearPodSleep() {
-    sleepEnd = 0;
-    sleepAfterChapter = -1;
-    clearTimeout(sleepTimer);
-    sleepTimer = null;
-    paintSleepButton();
-  }
-
-  function armPodSleepMinutes(min) {
-    clearPodSleep();
-    sleepEnd = Date.now() + min * 60_000;
-    sleepTimer = setTimeout(() => {
-      clearPodSleep();
-      if (isPlaying()) pauseCurrent();
-      setStatus('定时已到，已暂停');
-    }, min * 60_000);
-    paintSleepButton();
-  }
-
-  function armPodSleepChapter() {
-    clearPodSleep();
-    if (!current?.chapters?.length) return;
-    sleepAfterChapter = activeChapterIndex(current.chapters, currentPlaybackSec());
-    paintSleepButton();
-  }
-
-  function checkPodSleepOnTick(curSec) {
-    if (sleepEnd && Date.now() >= sleepEnd) {
-      clearPodSleep();
-      if (isPlaying()) pauseCurrent();
-      setStatus('定时已到，已暂停');
-      return true;
-    }
-    if (sleepAfterChapter >= 0 && current?.chapters?.length) {
-      const nextCh = current.chapters[sleepAfterChapter + 1];
-      if (nextCh && curSec >= Number(nextCh.startSec) - 0.25) {
-        clearPodSleep();
-        if (isPlaying()) pauseCurrent();
-        setStatus('本章已播完，已暂停');
-        return true;
-      }
-    }
-    return false;
-  }
-
-  function paintSleepButton() {
-    const btnSleep = root?.querySelector('#podSleepBtn');
-    if (!btnSleep) return;
-    if (sleepEnd > Date.now()) {
-      const rem = Math.max(1, Math.ceil((sleepEnd - Date.now()) / 60_000));
-      btnSleep.textContent = `${rem}分`;
-      btnSleep.classList.add('active');
-      btnSleep.setAttribute('aria-label', `睡眠定时，剩 ${rem} 分钟`);
-    } else if (sleepAfterChapter >= 0) {
-      btnSleep.textContent = '本章完';
-      btnSleep.classList.add('active');
-      btnSleep.setAttribute('aria-label', '播完本章暂停');
-    } else {
-      btnSleep.textContent = '定时';
-      btnSleep.classList.remove('active');
-      btnSleep.setAttribute('aria-label', '睡眠定时');
-    }
-  }
-
-  function closeSleepMenu() {
-    if (sleepMenuEl) {
-      sleepMenuEl.remove();
-      sleepMenuEl = null;
-    }
-  }
-
-  function toggleSleepMenu(anchor) {
-    if (sleepMenuEl) {
-      closeSleepMenu();
-      return;
-    }
-    const menu = document.createElement('div');
-    menu.className = 'pod-sleep-menu';
-    menu.setAttribute('role', 'menu');
-    const addOpt = (label, onClick, active = false) => {
-      const b = document.createElement('button');
-      b.type = 'button';
-      b.className = `pod-sleep-opt${active ? ' on' : ''}`;
-      b.setAttribute('role', 'menuitem');
-      b.textContent = label;
-      b.addEventListener('click', (ev) => {
-        ev.stopPropagation();
-        closeSleepMenu();
-        onClick();
-      });
-      menu.append(b);
+  function getControllerState() {
+    const chapters = Array.isArray(current?.chapters) ? current.chapters : [];
+    const cur = currentPlaybackSec();
+    const dur = currentDurationSec();
+    const chIdx = activeChapterIndex(chapters, cur);
+    const chTitle = chIdx >= 0 ? (chapters[chIdx]?.title || '') : '';
+    return {
+      kind: 'talk',
+      ready: Boolean(current),
+      playing: isPlaying(),
+      currentSec: cur,
+      durationSec: dur,
+      playbackRate,
+      rateLabel: formatRateLabel(playbackRate),
+      sections: chapters,
+      activeSectionIndex: chIdx,
+      hasNextSection: Boolean(current && chapters.length > 0 && chIdx >= 0 && chIdx < chapters.length - 1),
+      nextLabel: '下一章',
+      title: current?.title || '',
+      kicker: chTitle ? `听讲 · ${chTitle}` : '听讲',
+      statusMsg,
+      hasAudioError,
+      retry: hasAudioError ? retryAudioLoad : null,
     };
-    for (const m of SLEEP_CHOICES) {
-      addOpt(`${m} 分钟`, () => armPodSleepMinutes(m));
+  }
+
+  function notifyState() {
+    const snap = getControllerState();
+    for (const fn of stateListeners) {
+      try { fn(snap); } catch { /* ignore */ }
     }
-    if (current?.chapters?.length > 1) {
-      addOpt('播完本章', () => armPodSleepChapter(), sleepAfterChapter >= 0);
-    }
-    if (sleepEnd > Date.now() || sleepAfterChapter >= 0) {
-      addOpt('取消定时', () => clearPodSleep());
-    }
-    anchor.parentElement?.append(menu);
-    sleepMenuEl = menu;
+    try {
+      window.dispatchEvent(new CustomEvent('claudio:player-state', { detail: { kind: 'talk', state: snap } }));
+    } catch { /* ignore */ }
+  }
+
+  function claimMiniOwner() {
+    globalThis.__claudioMiniOwner = 'podcast';
+    try { window.dispatchEvent(new CustomEvent('claudio:mini-owner', { detail: { owner: 'podcast' } })); } catch { /* ignore */ }
   }
 
   function syncGlobalPlayState() {
@@ -379,156 +444,7 @@ export function initPodcasts({ readOnly = globalThis.claudioMode?.mode === 'publ
     const audPlaying = Boolean(activeAuditionId && !audAudio.paused && !audAudio.ended);
     btn.classList.toggle('podcast-live', epPlaying || audPlaying);
     document.body.classList.toggle('podcast-playing', epPlaying);
-    const homePlayBtn = document.getElementById('playBtn');
-    if (homePlayBtn) {
-      if (epPlaying) {
-        homePlayBtn.setAttribute('aria-label', '暂停听讲');
-        homePlayBtn.title = '暂停听讲';
-      } else if (homePlayBtn.title === '暂停听讲') {
-        homePlayBtn.setAttribute('aria-label', '播放/暂停');
-        homePlayBtn.title = document.body.classList.contains('playing') ? '暂停' : '播放';
-      }
-    }
-    paintMiniBar();
-  }
-
-  function ensureMiniBar() {
-    if (miniBar) return miniBar;
-    const transport = document.querySelector('.transport');
-    if (!transport) return null;
-    const wrap = document.createElement('div');
-    wrap.className = 'pod-mini hidden';
-    wrap.id = 'podMiniBar';
-    wrap.setAttribute('role', 'region');
-    wrap.setAttribute('aria-label', '听讲播放条');
-    wrap.innerHTML = `
-      <div class="pod-mini-row">
-        <button class="pod-mini-open" id="podMiniOpen" type="button">
-          <strong class="pod-mini-title" id="podMiniTitle"></strong>
-          <span class="pod-mini-sub" id="podMiniSub"></span>
-        </button>
-        <button class="pod-mini-pp" id="podMiniToggle" type="button" aria-label="播放听讲">
-          <svg class="ico ico-play"><use href="#i-play"/></svg>
-          <svg class="ico ico-pause"><use href="#i-pause"/></svg>
-        </button>
-      </div>
-      <div class="pod-mini-hair"><i id="podMiniFill"></i></div>
-    `;
-    transport.prepend(wrap);
-
-    wrap.querySelector('#podMiniOpen').addEventListener('click', () => {
-      if (current) {
-        open({ forceDetail: true });
-      } else if (coldSnapshot?.id) {
-        open({ targetEpisodeId: coldSnapshot.id, forceDetail: true });
-      } else {
-        open();
-      }
-    });
-    wrap.querySelector('#podMiniToggle').addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      if (current) {
-        if (isPlaying()) pauseCurrent();
-        else playCurrent();
-      } else if (coldSnapshot?.id) {
-        selectEpisode(coldSnapshot.id, { autoOpenDetail: false, autoPlay: true }).catch(() => {
-          open({ targetEpisodeId: coldSnapshot.id, forceDetail: true });
-        });
-      }
-    });
-
-    miniBar = wrap;
-    return miniBar;
-  }
-
-  function formatHomeClock(sec) {
-    const s = Math.max(0, Math.floor(Number(sec) || 0));
-    return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
-  }
-
-  function hasActiveMiniEpisode() {
-    const activeEp = current || (coldSnapshot && coldSnapshot.positionSec >= 15 ? coldSnapshot : null);
-    const epFinished = Boolean(current ? (audio.ended || current.progress?.finished) : false);
-    return Boolean(activeEp && (isPlaying() || !epFinished));
-  }
-
-  function ownsHomeProgress() {
-    if (document.body.classList.contains('playing')) return false;
-    if (currentDurationSec() <= 0) return false;
-    return isPlaying() || (!isPanelOpen() && hasActiveMiniEpisode());
-  }
-
-  function syncHomeProgressBar() {
-    const curEl = document.getElementById('curTime');
-    const durEl = document.getElementById('durTime');
-    const fillEl = document.getElementById('barFill');
-    const barEl = document.getElementById('bar');
-    if (!curEl || !durEl || !fillEl) return;
-
-    if (ownsHomeProgress()) {
-      if (!homeProgressOwned) {
-        savedHomeBar = {
-          cur: curEl.textContent,
-          dur: durEl.textContent,
-          fill: fillEl.style.width,
-        };
-        homeProgressOwned = true;
-      }
-      if (barEl?.classList.contains('scrubbing')) return;
-      const dur = currentDurationSec();
-      const cur = currentPlaybackSec();
-      const pct = dur > 0 ? Math.min(100, Math.max(0, (cur / dur) * 100)) : 0;
-      curEl.textContent = formatHomeClock(cur);
-      durEl.textContent = formatHomeClock(dur);
-      fillEl.style.width = `${pct.toFixed(2)}%`;
-      return;
-    }
-
-    if (homeProgressOwned) {
-      homeProgressOwned = false;
-      if (!document.body.classList.contains('playing') && savedHomeBar) {
-        curEl.textContent = savedHomeBar.cur;
-        durEl.textContent = savedHomeBar.dur;
-        fillEl.style.width = savedHomeBar.fill;
-      }
-      savedHomeBar = null;
-    }
-  }
-
-  function paintMiniBar() {
-    const bar = ensureMiniBar();
-    if (!bar) {
-      syncHomeProgressBar();
-      return;
-    }
-    const panelOpen = isPanelOpen();
-    const activeEp = current || (coldSnapshot && coldSnapshot.positionSec >= 15 ? coldSnapshot : null);
-    const epFinished = Boolean(current ? (audio.ended || current.progress?.finished) : false);
-    const shouldShow = !panelOpen && Boolean(activeEp) && (isPlaying() || !epFinished);
-    bar.classList.toggle('hidden', !shouldShow);
-    syncHomeProgressBar();
-    if (!shouldShow || !activeEp) return;
-
-    const epPlaying = isPlaying();
-    const dur = currentDurationSec();
-    const cur = currentPlaybackSec();
-    const rem = Math.max(0, dur - cur);
-    const pct = dur > 0 ? Math.min(100, Math.max(0, (cur / dur) * 100)) : 0;
-    const chIdx = activeChapterIndex(activeEp.chapters, cur);
-    const chTitle = chIdx >= 0 ? (activeEp.chapters[chIdx]?.title || '') : '';
-
-    bar.classList.toggle('playing', epPlaying);
-    const titleEl = bar.querySelector('#podMiniTitle');
-    const subEl = bar.querySelector('#podMiniSub');
-    const fillEl = bar.querySelector('#podMiniFill');
-    const ppBtn = bar.querySelector('#podMiniToggle');
-    if (titleEl) titleEl.textContent = activeEp.title || '听讲';
-    if (subEl) {
-      const parts = [chTitle, dur > 0 ? formatRemainingClock(rem) : ''].filter(Boolean);
-      subEl.textContent = parts.join(' · ') || '听讲';
-    }
-    if (fillEl) fillEl.style.width = `${pct.toFixed(2)}%`;
-    if (ppBtn) ppBtn.setAttribute('aria-label', epPlaying ? '暂停听讲' : '继续听讲');
+    notifyState();
   }
 
   function stopAudition({ reset = false } = {}) {
@@ -560,6 +476,7 @@ export function initPodcasts({ readOnly = globalThis.claudioMode?.mode === 'publ
 
   function installMediaSession() {
     if (!current || !navigator.mediaSession) return;
+    mediaSessionOwned = true;
     try {
       if (globalThis.MediaMetadata) {
         navigator.mediaSession.metadata = new MediaMetadata({
@@ -589,6 +506,22 @@ export function initPodcasts({ readOnly = globalThis.claudioMode?.mode === 'publ
     } catch { /* 不影响播放 */ }
   }
 
+  function clearMediaSession() {
+    if (!navigator.mediaSession) return;
+    try {
+      navigator.mediaSession.metadata = null;
+      navigator.mediaSession.playbackState = 'none';
+      if (navigator.mediaSession.setActionHandler) {
+        for (const action of MEDIA_SESSION_ACTIONS) {
+          try { navigator.mediaSession.setActionHandler(action, null); } catch { /* 旧 WebKit */ }
+        }
+      }
+      if (navigator.mediaSession.setPositionState) {
+        try { navigator.mediaSession.setPositionState(null); } catch { /* ignore */ }
+      }
+    } catch { /* ignore */ }
+  }
+
   function syncPositionState() {
     if (!current || !navigator.mediaSession?.setPositionState) return;
     const duration = currentDurationSec();
@@ -603,12 +536,18 @@ export function initPodcasts({ readOnly = globalThis.claudioMode?.mode === 'publ
   }
 
   function persistProgress({ force = false, finished = false, beacon = false, posOverride = null } = {}) {
-    if (!current) return;
+    if (!shouldPersistProgress({
+      hasItem: Boolean(current),
+      hasPlayed: hasPlayedCurrent,
+      hasSeeked: hasSeekedCurrent,
+      finished: Boolean(finished),
+    })) return;
     const now = Date.now();
     if (!force && now - lastSavedAt < 5000) return;
+    if (!force && now < progressHoldUntil) return;
     lastSavedAt = now;
     const dur = currentDurationSec();
-    const rawPos = posOverride !== null ? Number(posOverride) : (Number(audio.currentTime) || 0);
+    const rawPos = posOverride !== null ? Number(posOverride) : currentPlaybackSec();
     const pos = finished && dur > 0 ? Math.round(dur) : Math.round(Math.max(0, rawPos) * 10) / 10;
     const isFinished = Boolean(finished) || (dur > 10 && pos >= dur - 5);
     const audioVersion = current.revoicedAt || current.createdAt || '';
@@ -639,34 +578,85 @@ export function initPodcasts({ readOnly = globalThis.claudioMode?.mode === 'publ
     fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: payload }).catch(() => {});
   }
 
+  async function adoptNewerServerProgress(id, prevLocalAt = 0) {
+    if (readOnly || !id) { progressHoldUntil = 0; return; }
+    const localAt = prevLocalAt;
+    progressHoldUntil = Date.now() + 4000;
+    try {
+      const res = await fetch(`/api/podcasts/${encodeURIComponent(id)}`, { credentials: 'same-origin', cache: 'no-store' });
+      if (!res.ok) return;
+      const sp = (await res.json())?.episode?.progress;
+      if (!sp || current?.id !== id || sp.finished) return;
+      const serverAt = Date.parse(sp.updatedAt || '') || 0;
+      const pos = Number(sp.positionSec) || 0;
+      if (serverAt > localAt && Math.abs(pos - currentPlaybackSec()) > 5) {
+        try { audio.currentTime = pos; } catch { /* ignore */ }
+        current.progress = { ...current.progress, ...sp };
+        syncPositionState();
+        paintChapterHighlight();
+        notifyState();
+      }
+    } catch { /* 网络不通就按本机的接着放 */ } finally { progressHoldUntil = 0; }
+  }
+
   async function playCurrent({ fromStart = false } = {}) {
-    if (!current) return;
+    if (!current) {
+      if (activatePromise) await activatePromise.catch(() => {});
+      if (!current && coldSnapshot?.id) {
+        await selectEpisode(coldSnapshot.id, { autoPlay: true, fromStart }).catch(() => {});
+        return;
+      }
+      if (!current) return;
+    }
+    const myGen = ++playGen;
     stopAudition({ reset: true });
     hasAudioError = false;
+    claimMiniOwner();
     window.dispatchEvent(new CustomEvent('claudio:podcast-play', { detail: { id: current.id } }));
+
+    const idleMs = pausedAt > 0 ? Date.now() - pausedAt : 0;
+    const prevLocalAt = Date.parse(current.progress?.updatedAt || '') || 0;
+    if (idleMs > 60_000) progressHoldUntil = Date.now() + 5000;
     const dur = currentDurationSec();
     if (fromStart || audio.ended || current.progress?.finished || (dur > 5 && currentPlaybackSec() >= dur - 2)) {
+      pendingStartAt = 0;
       try { audio.currentTime = 0; } catch { /* ignore */ }
       if (current.progress) current.progress = { ...current.progress, positionSec: 0, finished: false };
-      if (view === 'detail') render();
+      renderPrimary();
+    } else if (pausedAt > 0) {
+      const rewound = computeResumePosition(currentPlaybackSec(), pausedAt, { durationSec: dur });
+      if (rewound < currentPlaybackSec() - 0.5) {
+        try { audio.currentTime = rewound; } catch { /* ignore */ }
+      }
     }
+    pausedAt = 0;
     audio.playbackRate = playbackRate;
     try {
       await audio.play();
+      if (myGen !== playGen) {
+        if (!audio.paused) audio.pause();
+        return;
+      }
       setStatus('');
       installMediaSession();
       syncPositionState();
       paintPlayerState();
+      if (idleMs > 60_000 && !fromStart) adoptNewerServerProgress(current.id, prevLocalAt);
+      else progressHoldUntil = 0;
     } catch (error) {
+      if (myGen !== playGen) return;
+      progressHoldUntil = 0;
       hasAudioError = true;
       setStatus(error?.message ? `播放失败：${error.message}` : '暂时播不了，请重试', { showRetry: true });
     }
   }
 
   function pauseCurrent({ silent = false } = {}) {
+    playGen += 1;
     if (!audio.paused) audio.pause();
+    pausedAt = Date.now();
     persistProgress({ force: true });
-    if (!silent && navigator.mediaSession && current) {
+    if (!silent && navigator.mediaSession && current && mediaSessionOwned) {
       try { navigator.mediaSession.playbackState = 'paused'; } catch { /* ignore */ }
     }
     paintPlayerState();
@@ -677,12 +667,15 @@ export function initPodcasts({ readOnly = globalThis.claudioMode?.mode === 'publ
     hasAudioError = false;
     setStatus('');
     const resumeAt = currentPlaybackSec();
+    hasPlayedCurrent = false;
+    pendingStartAt = resumeAt;
     const sep = current.audioUrl.includes('?') ? '&' : '?';
     audio.src = `${current.audioUrl}${sep}r=${Date.now()}`;
     audio.load();
     const onReady = () => {
-      if (resumeAt > 0 && Number.isFinite(audio.duration) && resumeAt < audio.duration - 2) {
-        try { audio.currentTime = resumeAt; } catch { /* ignore */ }
+      const target = pendingStartAt;
+      if (target > 0 && Number.isFinite(audio.duration) && target < audio.duration - 2) {
+        try { audio.currentTime = target; } catch { /* ignore */ }
       }
       playCurrent();
     };
@@ -706,6 +699,7 @@ export function initPodcasts({ readOnly = globalThis.claudioMode?.mode === 'publ
     } else if (audAudio.ended) {
       audAudio.currentTime = 0;
     }
+    audAudio.volume = volume;
     try { await audAudio.play(); } catch { /* ignore */ }
     paintAuditionState();
     syncGlobalPlayState();
@@ -716,15 +710,18 @@ export function initPodcasts({ readOnly = globalThis.claudioMode?.mode === 'publ
     const dur = currentDurationSec();
     const clamped = Math.max(0, dur > 0 ? Math.min(dur, sec) : sec);
     const wasFinished = Boolean(current.progress?.finished);
+    hasSeekedCurrent = true;
+    pendingStartAt = clamped;
     try { audio.currentTime = clamped; } catch { /* wait metadata */ }
+    pausedAt = 0;
     if (wasFinished && dur > 10 && clamped < dur - 5) {
       current.progress = { ...current.progress, positionSec: clamped, finished: false };
-      if (view === 'detail') render();
+      renderPrimary();
     }
     syncPositionState();
-    paintProgressUI(clamped);
-    paintMiniBar();
+    paintChapterHighlight(clamped);
     persistProgress({ force: true, posOverride: clamped, finished: dur > 10 && clamped >= dur - 5 });
+    notifyState();
   }
 
   function seekBy(deltaSec) {
@@ -744,93 +741,32 @@ export function initPodcasts({ readOnly = globalThis.claudioMode?.mode === 'publ
   function setStatus(msg, { showRetry = false } = {}) {
     statusMsg = msg || '';
     hasAudioError = Boolean(showRetry && msg);
-    const wrap = root?.querySelector('#podStatusWrap');
-    if (!wrap) return;
-    if (!statusMsg) {
-      wrap.replaceChildren();
-      wrap.classList.add('hidden');
-      return;
-    }
-    wrap.classList.remove('hidden');
-    const txt = document.createElement('span');
-    txt.className = 'pod-status-text';
-    txt.textContent = statusMsg;
-    wrap.replaceChildren(txt);
-    if (hasAudioError) {
-      const retry = document.createElement('button');
-      retry.type = 'button';
-      retry.className = 'pod-retry-inline';
-      retry.textContent = '重试';
-      retry.addEventListener('click', retryAudioLoad);
-      wrap.append(retry);
-    }
+    notifyState();
   }
 
-  function paintTrackAt(sec) {
-    if (!root || !current) return;
-    const dur = currentDurationSec();
-    const pct = dur > 0 ? Math.min(100, Math.max(0, (sec / dur) * 100)) : 0;
-    const fill = root.querySelector('#podBarFill');
-    const knob = root.querySelector('#podBarKnob');
-    if (fill) fill.style.width = `${pct.toFixed(2)}%`;
-    if (knob) knob.style.left = `${pct.toFixed(2)}%`;
-  }
-
-  function paintProgressUI(overrideSec = null) {
-    if (!current) {
-      paintMiniBar();
-      return;
-    }
-    const dur = currentDurationSec();
+  function paintChapterHighlight(overrideSec = null) {
+    if (!current || !talkBody) return;
     const cur = overrideSec !== null ? overrideSec : currentPlaybackSec();
-    if (root) {
-      const rem = Math.max(0, dur - cur);
-      if (!scrubber?.isScrubbing()) {
-        paintTrackAt(cur);
-      }
-      const curEl = root.querySelector('#podCurTime');
-      const remEl = root.querySelector('#podRemTime');
-      if (curEl) curEl.textContent = formatClock(cur);
-      if (remEl) remEl.textContent = dur > 0 ? `−${formatClock(rem)}` : '−00:00';
-
-      const chIdx = activeChapterIndex(current.chapters, cur);
-      const chTitle = chIdx >= 0 ? (current.chapters[chIdx]?.title || '') : '';
-      scrubber?.syncAria(cur, dur, chTitle ? `${formatClock(cur)}，${chTitle}` : formatClock(cur));
-
-      const isDone = Boolean(audio.ended || current.progress?.finished);
-      root.querySelectorAll('.pod-chap').forEach((el, idx) => {
-        el.classList.toggle('on', !isDone && idx === chIdx);
-        el.classList.toggle('done', isDone || (chIdx > 0 && idx < chIdx));
-      });
-    }
-    paintMiniBar();
+    const chIdx = activeChapterIndex(current.chapters, cur);
+    const isDone = Boolean(audio.ended || current.progress?.finished);
+    talkBody.querySelectorAll('.pod-chap').forEach((el, idx) => {
+      el.classList.toggle('on', !isDone && idx === chIdx);
+      el.classList.toggle('done', isDone || (chIdx > 0 && idx < chIdx));
+    });
   }
 
   function paintPlayerState() {
+    paintChapterHighlight();
     syncGlobalPlayState();
-    if (!root) return;
-    const epPlaying = isPlaying();
-    const playBtn = root.querySelector('#podPlayBtn');
-    if (playBtn) {
-      playBtn.classList.toggle('playing', epPlaying);
-      playBtn.setAttribute('aria-label', epPlaying ? '暂停' : '播放');
-    }
-    const rateBtn = root.querySelector('#podRateBtn');
-    if (rateBtn) {
-      rateBtn.textContent = formatRateLabel(playbackRate);
-      rateBtn.setAttribute('aria-label', `倍速 ${formatRateLabel(playbackRate)}，点一下切换`);
-    }
-    paintSleepButton();
-    paintProgressUI();
   }
 
   function paintAuditionState() {
-    if (!root) return;
+    if (!subRoot) return;
     const playing = Boolean(activeAuditionId && !audAudio.paused && !audAudio.ended);
     const dur = Number(audAudio.duration) || 0;
     const cur = Number(audAudio.currentTime) || 0;
     const pct = dur > 0 ? Math.min(100, Math.max(0, (cur / dur) * 100)) : 0;
-    root.querySelectorAll('.pod-aud-item').forEach((el) => {
+    subRoot.querySelectorAll('.pod-aud-item').forEach((el) => {
       const id = el.dataset.audId;
       const isThis = id === activeAuditionId;
       el.classList.toggle('playing', isThis && playing);
@@ -839,39 +775,40 @@ export function initPodcasts({ readOnly = globalThis.claudioMode?.mode === 'publ
     });
   }
 
-  function buildShell() {
+  function ensureSubShell() {
+    if (subRoot) return subRoot;
     const el = document.createElement('div');
-    el.className = 'pod-backdrop hidden';
+    el.className = 'pod-backdrop is-subview hidden';
     el.id = 'podcastBackdrop';
     el.innerHTML = `
       <section class="pod-shell" role="dialog" aria-modal="true" aria-label="听讲">
         <header class="pod-head">
-          <div class="pod-head-left">
-            <button class="pod-back hidden" id="podBack" type="button"><span class="pod-back-arrow" aria-hidden="true">‹</span><span id="podBackLabel">听讲</span></button>
-            <h2 class="pod-head-title" id="podHeadTitle">听讲</h2>
-          </div>
-          <button class="pod-close" id="podClose" type="button" aria-label="关闭" title="关闭"><svg class="ico"><use href="#i-close"/></svg></button>
+          <button class="back-btn" id="podBack" type="button" aria-label="返回听讲"><svg class="ico"><use href="#i-back"/></svg><span id="podBackLabel">听讲</span></button>
         </header>
         <div class="pod-body" id="podBody"></div>
       </section>
     `;
     document.body.append(el);
     el.addEventListener('click', (event) => {
-      closeSleepMenu();
-      if (event.target === el || event.target.closest('#podClose')) close();
+      if (event.target === el) closeSubview();
     });
     el.querySelector('#podBack').addEventListener('click', () => {
-      closeSleepMenu();
-      if (view === 'glossary' || view === 'sources') {
-        view = 'detail';
-        render();
+      if (subview === 'audition') {
+        stopAudition({ reset: true });
+        subview = 'list';
+        renderSubview();
         return;
       }
-      if (view === 'audition') stopAudition({ reset: true });
-      view = 'list';
-      render();
+      closeSubview();
     });
-    return el;
+    subRoot = el;
+    return subRoot;
+  }
+
+  function closeSubview() {
+    if (!audAudio.paused) stopAudition({ reset: true });
+    subview = '';
+    subRoot?.classList.add('hidden');
   }
 
   async function loadList() {
@@ -885,53 +822,70 @@ export function initPodcasts({ readOnly = globalThis.claudioMode?.mode === 'publ
       progress: mergeProgress(ep.progress, localMap[ep.id], ep),
     }));
     upcoming = Array.isArray(data.upcoming) ? data.upcoming : [];
+    if (typeof data.scheduleNote === 'string' && data.scheduleNote.trim()) {
+      scheduleNote = data.scheduleNote.trim();
+    }
     audition = !readOnly && data.audition && Array.isArray(data.audition.items) && data.audition.items.length
       ? data.audition
       : null;
     lastFailure = !readOnly && data.lastFailure && typeof data.lastFailure === 'object'
       ? data.lastFailure
       : null;
+    listLoaded = true;
+    loadingError = '';
   }
 
-  async function selectEpisode(id, { autoOpenDetail = true, autoPlay = false, fromStart = false } = {}) {
+  async function selectEpisode(id, { autoPlay = false, fromStart = false } = {}) {
     if (current && current.id === id) {
-      if (autoOpenDetail) {
-        view = 'detail';
-        rightPane = 'chapters';
-        render();
-      }
+      document.body.classList.remove('talk-empty');
+      renderPrimary();
+      paintPlayerState();
       if (autoPlay) await playCurrent({ fromStart });
       return;
     }
+    const mySelect = ++selectGen;
     const wasPlaying = isPlaying();
     if (current) persistProgress({ force: true });
-    if (wasPlaying) audio.pause();
-    clearPodSleep();
+    if (wasPlaying) {
+      playGen += 1;
+      audio.pause();
+    }
 
     const res = await fetch(`/api/podcasts/${encodeURIComponent(id)}`, { credentials: 'same-origin', cache: 'no-store' });
     if (res.status === 401) throw new Error('登录已失效，请刷新页面重新进入');
     if (!res.ok) throw new Error('打不开这一期听讲');
     const data = await res.json();
+    if (mySelect !== selectGen) return;
+
     const ep = data.episode;
     const merged = mergeProgress(ep.progress, readLocalProgress()[ep.id], ep);
     ep.progress = merged;
     current = ep;
+    hasPlayedCurrent = false;
+    hasSeekedCurrent = false;
     playbackRate = merged.playbackRate || 1;
-    rightPane = 'chapters';
     hostNotesOpen = false;
     hasAudioError = false;
     statusMsg = '';
 
     audio.src = ep.audioUrl;
     audio.playbackRate = playbackRate;
-    const startAt = (fromStart || merged.finished) ? 0 : Math.max(0, merged.positionSec || 0);
+    pausedAt = 0;
+    const rawStartAt = (fromStart || merged.finished) ? 0 : Math.max(0, merged.positionSec || 0);
+    const startAt = rawStartAt > 0
+      ? computeResumePosition(rawStartAt, merged.updatedAt, { durationSec: Number(ep.durationSec) || 0 })
+      : 0;
+    pendingStartAt = startAt;
     const applyStart = () => {
-      if (startAt > 0 && Number.isFinite(audio.duration) && startAt < audio.duration - 2) {
-        try { audio.currentTime = startAt; } catch { /* ignore */ }
+      if (current?.id !== ep.id) return;
+      const target = pendingStartAt;
+      if (target > 0 && Number.isFinite(audio.duration) && target < audio.duration - 2) {
+        try { audio.currentTime = target; } catch { /* ignore */ }
       }
       audio.playbackRate = playbackRate;
-      paintProgressUI();
+      paintChapterHighlight();
       syncPositionState();
+      notifyState();
     };
     if (audio.readyState >= 1) applyStart();
     else audio.addEventListener('loadedmetadata', applyStart, { once: true });
@@ -941,8 +895,8 @@ export function initPodcasts({ readOnly = globalThis.claudioMode?.mode === 'publ
       coldSnapshot = readLastSnapshot();
     }
 
-    if (autoOpenDetail) view = 'detail';
-    render();
+    document.body.classList.remove('talk-empty');
+    renderPrimary();
     paintPlayerState();
     if (autoPlay) await playCurrent({ fromStart });
   }
@@ -958,278 +912,327 @@ export function initPodcasts({ readOnly = globalThis.claudioMode?.mode === 'publ
     return note;
   }
 
-  function buildUpcomingSection() {
+  function buildUpcomingCard() {
     if (!upcoming.length) return null;
-    const sec = document.createElement('section');
-    sec.className = 'pod-block';
+    const item = upcoming[0];
+    const card = document.createElement('section');
+    card.className = 'pod-upcoming-card';
+    const kicker = document.createElement('div');
+    kicker.className = 'pod-upcoming-kicker';
+    kicker.textContent = formatUpcomingKicker(scheduleNote, item.domain);
+    card.append(kicker);
+    const title = document.createElement('div');
+    title.className = 'pod-next-title serif';
+    title.textContent = item.title;
+    card.append(title);
+    return card;
+  }
 
-    const head = document.createElement('div');
-    head.className = 'pod-sec';
-    const left = document.createElement('span');
-    left.textContent = '接下来';
-    const right = document.createElement('span');
-    right.className = 'pod-sec-note';
-    right.textContent = '周四、周六晚更新';
-    head.append(left, right);
+  function buildFinishedCard() {
+    const isFinished = Boolean(current && (audio.ended || current.progress?.finished));
+    if (!isFinished) return null;
+    const card = document.createElement('section');
+    card.className = 'pod-finished-card';
+    card.id = 'podFinishedCard';
 
-    const list = document.createElement('ul');
-    list.className = 'pod-next-list';
-    for (const item of upcoming) {
-      const li = document.createElement('li');
-      li.className = 'pod-next-item';
-      if (item.domain) {
-        const d = document.createElement('span');
-        d.className = 'pod-next-domain';
-        d.textContent = item.domain;
-        li.append(d);
+    const lbl = document.createElement('div');
+    lbl.className = 'pod-meta';
+    lbl.textContent = '本期已听完';
+    card.append(lbl);
+
+    if (current.carry?.oneLine) {
+      const one = document.createElement('p');
+      one.className = 'pod-carry-one';
+      one.textContent = current.carry.oneLine;
+      card.append(one);
+    }
+    if (current.carry?.roadQuestion) {
+      const road = document.createElement('p');
+      road.className = 'pod-carry-road';
+      road.textContent = current.carry.roadQuestion;
+      card.append(road);
+    }
+
+    const replayBtn = document.createElement('button');
+    replayBtn.type = 'button';
+    replayBtn.className = 'pod-line-btn';
+    replayBtn.id = 'podReplayBtn';
+    replayBtn.textContent = '从头再听';
+    replayBtn.addEventListener('click', () => playCurrent({ fromStart: true }));
+    card.append(replayBtn);
+    return card;
+  }
+
+  function renderPrimary() {
+    if (!talkHead || !talkBody) return;
+
+    if (loadingError && !current) {
+      document.body.classList.add('talk-empty');
+      talkHead.replaceChildren();
+      const box = document.createElement('div');
+      box.className = 'pod-state-box';
+      const p = document.createElement('p');
+      p.className = 'pod-state-msg';
+      p.textContent = loadingError;
+      const retryBtn = document.createElement('button');
+      retryBtn.type = 'button';
+      retryBtn.className = 'pod-line-btn';
+      retryBtn.textContent = '重试';
+      retryBtn.addEventListener('click', () => activate({ forceRefresh: true }));
+      box.append(p, retryBtn);
+      talkBody.replaceChildren(box);
+      return;
+    }
+
+    if (!current) {
+      document.body.classList.add('talk-empty');
+      talkHead.replaceChildren();
+      const wrap = document.createElement('div');
+      wrap.className = 'pod-empty-wrap';
+      const h3 = document.createElement('h3');
+      h3.className = 'pod-empty-title';
+      h3.textContent = listLoaded ? '还没有听讲节目' : '正在准备听讲…';
+      wrap.append(h3);
+      if (listLoaded) {
+        const up = buildUpcomingCard();
+        if (up) wrap.append(up);
+        else {
+          const sub = document.createElement('p');
+          sub.className = 'pod-empty-sub';
+          sub.textContent = scheduleNote;
+          wrap.append(sub);
+        }
       }
-      const t = document.createElement('span');
-      t.className = 'pod-next-title';
-      t.textContent = item.title;
-      li.append(t);
+      talkBody.replaceChildren(wrap);
+      return;
+    }
+
+    document.body.classList.remove('talk-empty');
+    const epIdx = Math.max(0, episodes.findIndex((e) => e.id === current.id));
+    const epOrder = episodeOrderNumber(current, epIdx, Math.max(1, episodes.length));
+    const showNew = hasNewerUnheardEpisode(episodes, current.id);
+
+    // ── #talkHead：第 N 期 · 全部 [● 新一期] › + 标题 + 名词/出处入口 ──
+    const switchBtn = document.createElement('button');
+    switchBtn.type = 'button';
+    switchBtn.className = 'talk-ep-switch';
+    switchBtn.id = 'podOpenList';
+    switchBtn.append(document.createTextNode(`第 ${epOrder} 期 · 全部`));
+    if (showNew) {
+      const badge = document.createElement('span');
+      badge.className = 'talk-new-pill';
+      const dot = document.createElement('i');
+      dot.className = 'talk-new-dot';
+      dot.setAttribute('aria-hidden', 'true');
+      badge.append(dot, document.createTextNode('新一期'));
+      switchBtn.append(badge);
+    }
+    const chev = document.createElement('span');
+    chev.className = 'talk-chev';
+    chev.setAttribute('aria-hidden', 'true');
+    chev.textContent = '›';
+    switchBtn.append(chev);
+    switchBtn.addEventListener('click', () => openList());
+
+    const title = document.createElement('h1');
+    title.className = 'talk-title serif';
+    title.id = 'podEpTitle';
+    title.textContent = current.title;
+
+    const headChildren = [switchBtn, title];
+
+    const glossaryCount = current.glossary?.length || 0;
+    const sourceCount = current.sources?.length || 0;
+    const quoteCount = current.quotes?.length || 0;
+    if (glossaryCount || sourceCount || quoteCount) {
+      const linksRow = document.createElement('div');
+      linksRow.className = 'talk-links';
+      if (glossaryCount) {
+        const gb = document.createElement('button');
+        gb.type = 'button';
+        gb.className = 'talk-link';
+        gb.id = 'podOpenGlossary';
+        gb.textContent = `名词 ${glossaryCount} ›`;
+        gb.addEventListener('click', () => openSubview('glossary'));
+        linksRow.append(gb);
+      }
+      if (sourceCount || quoteCount) {
+        const sb = document.createElement('button');
+        sb.type = 'button';
+        sb.className = 'talk-link';
+        sb.id = 'podOpenSources';
+        const parts = [];
+        if (sourceCount) parts.push(`出处 ${sourceCount}`);
+        if (quoteCount) parts.push(`原文 ${quoteCount} 处`);
+        sb.textContent = `${parts.join(' · ')} ›`;
+        sb.addEventListener('click', () => openSubview('sources'));
+        linksRow.append(sb);
+      }
+      headChildren.push(linksRow);
+    }
+
+    if (current.summary) {
+      const sum = document.createElement('p');
+      sum.className = 'pod-detail-sum';
+      sum.textContent = current.summary;
+      headChildren.push(sum);
+    }
+
+    if (current.progress?.rescaledNotice || current.progress?.updatedNotice) {
+      const notice = document.createElement('div');
+      notice.className = 'pod-update-notice';
+      const txt = document.createElement('span');
+      txt.textContent = current.progress.updatedNotice
+        ? '音频已更新，建议从头听'
+        : '音频已更新，已换算到相近位置';
+      const restart = document.createElement('button');
+      restart.type = 'button';
+      restart.className = 'pod-text-action';
+      restart.textContent = '从头听';
+      restart.addEventListener('click', () => playCurrent({ fromStart: true }));
+      notice.append(txt, restart);
+      headChildren.push(notice);
+    }
+
+    talkHead.replaceChildren(...headChildren);
+
+    // ── #talkBody：完播回味卡（若已完播）+ 章节列表 ──
+    const bodyChildren = [];
+    const finishedCard = buildFinishedCard();
+    if (finishedCard) bodyChildren.push(finishedCard);
+
+    const list = document.createElement('ol');
+    list.className = 'sec-list pod-chapters';
+    for (const ch of current.chapters || []) {
+      const li = document.createElement('li');
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'sec-row pod-chap';
+
+      const time = document.createElement('span');
+      time.className = 'sec-time mono num';
+      const dot = document.createElement('i');
+      dot.className = 'sec-dot';
+      dot.setAttribute('aria-hidden', 'true');
+      time.append(dot, document.createTextNode(formatClock(ch.startSec)));
+
+      const main = document.createElement('span');
+      main.className = 'sec-main';
+      const name = document.createElement('span');
+      name.className = 'sec-name';
+      name.textContent = ch.title;
+      main.append(name);
+      if (ch.summary) {
+        const small = document.createElement('small');
+        small.className = 'sec-sub';
+        small.textContent = ch.summary;
+        main.append(small);
+      }
+
+      b.append(time, main);
+      b.addEventListener('click', () => {
+        seekTo(ch.startSec);
+        playCurrent();
+      });
+      li.append(b);
       list.append(li);
     }
-
-    sec.append(head, list);
-    return sec;
+    bodyChildren.push(list);
+    talkBody.replaceChildren(...bodyChildren);
+    paintChapterHighlight();
   }
 
-  function heroProgressText(ep, playing) {
-    const dur = Number(ep.durationSec) || 0;
-    const pos = ep.id === current?.id ? currentPlaybackSec() : (Number(ep.progress?.positionSec) || 0);
-    const rem = Math.max(0, dur - pos);
-    const chIdx = activeChapterIndex(ep.chapters, pos);
-    const chTitle = chIdx >= 0 ? ep.chapters[chIdx]?.title : '';
-    if (playing) {
-      return chTitle ? `正在听「${chTitle}」· 还剩 ${formatRemainingMinutes(rem)}` : `正在听 · 还剩 ${formatRemainingMinutes(rem)}`;
-    }
-    if (ep.progress?.updatedNotice) {
-      return '音频已更新 · 建议从头听';
-    }
-    if (ep.progress?.finished) {
-      return `已听完 · ${formatDurationLabel(dur)}`;
-    }
-    if (pos >= 15) {
-      const base = chTitle
-        ? `听到「${chTitle}」· 还剩 ${formatRemainingMinutes(rem)}`
-        : `还剩 ${formatRemainingMinutes(rem)}`;
-      return ep.progress?.rescaledNotice ? `${base} · 已按新版换算` : base;
-    }
-    return formatDurationLabel(dur);
-  }
-
-  function archiveStateText(ep) {
-    const isCur = current?.id === ep.id;
-    if (isCur && isPlaying()) return { text: '正在听', cls: 'playing' };
-    if (ep.progress?.finished) return { text: '已听完', cls: 'done' };
-    const pos = isCur ? currentPlaybackSec() : (Number(ep.progress?.positionSec) || 0);
-    const dur = Number(ep.durationSec) || 0;
-    if (pos >= 15 && dur > pos) {
-      return { text: `剩 ${formatRemainingMinutes(dur - pos)}`, cls: 'num' };
-    }
-    return { text: '未听', cls: '' };
-  }
-
-  function renderErrorState(body, message, onRetry) {
-    const box = document.createElement('div');
-    box.className = 'pod-state-box';
-    const p = document.createElement('p');
-    p.className = 'pod-state-msg';
-    p.textContent = message || '加载失败';
-    const retryBtn = document.createElement('button');
-    retryBtn.type = 'button';
-    retryBtn.className = 'pod-line-btn';
-    retryBtn.textContent = '重试';
-    retryBtn.addEventListener('click', onRetry);
-    box.append(p, retryBtn);
-    body.replaceChildren(box);
-  }
-
-  function renderList(body) {
-    scrubber?.destroy();
-    scrubber = null;
-    body.className = 'pod-body is-list';
-    root.querySelector('#podBack').classList.add('hidden');
-    const titleNode = root.querySelector('#podHeadTitle');
-    titleNode.textContent = '听讲';
-    titleNode.classList.remove('hidden');
-
-    const hasRight = Boolean(upcoming.length || audition?.items?.length);
+  function buildListSubviewContent() {
     const wrap = document.createElement('div');
-    wrap.className = `pod-list-wrap${hasRight && episodes.length ? ' has-right' : ''}`;
+    wrap.className = 'pod-sub-wrap';
 
-    const leftCol = document.createElement('div');
-    leftCol.className = 'pod-list-left';
+    const up = buildUpcomingCard();
+    if (up) wrap.append(up);
 
     if (!episodes.length) {
-      const emptyWrap = document.createElement('div');
-      emptyWrap.className = 'pod-empty-wrap';
-      const emptyTitle = document.createElement('h3');
-      emptyTitle.className = 'pod-empty-title';
-      emptyTitle.textContent = '还没有听讲节目';
-      emptyWrap.append(emptyTitle);
-      const upSec = buildUpcomingSection();
-      if (upSec) {
-        emptyWrap.append(upSec);
-      } else {
-        const emptySub = document.createElement('p');
-        emptySub.className = 'pod-empty-sub';
-        emptySub.textContent = '周四、周六晚更新';
-        emptyWrap.append(emptySub);
-      }
-      leftCol.append(emptyWrap);
+      const empty = document.createElement('p');
+      empty.className = 'pod-empty-sub';
+      empty.textContent = '还没有听讲节目';
+      wrap.append(empty);
     } else {
-      // 首卡：先给「接着听」，零水印、零渐变、零胶囊堆砌
-      const first = episodes[0];
-      const firstIsCur = current?.id === first.id;
-      const firstPlaying = firstIsCur && isPlaying();
-      const firstOrder = episodeOrderNumber(first, 0, episodes.length);
-      const firstPos = firstIsCur ? currentPlaybackSec() : (Number(first.progress?.positionSec) || 0);
-      const hasProgress = firstPos >= 15 && !first.progress?.finished;
+      const curIdx = current ? episodes.findIndex((e) => e.id === current.id) : -1;
+      const ul = document.createElement('ul');
+      ul.className = 'pod-ep-list';
 
-      const hero = document.createElement('article');
-      hero.className = 'pod-hero';
+      episodes.forEach((ep, idx) => {
+        const li = document.createElement('li');
+        const row = document.createElement('button');
+        row.type = 'button';
+        row.className = 'pod-ep-row';
 
-      const openArea = document.createElement('div');
-      openArea.className = 'pod-hero-open';
-      openArea.setAttribute('role', 'button');
-      openArea.setAttribute('tabindex', '0');
+        const isCur = current?.id === ep.id;
+        const pos = isCur ? currentPlaybackSec() : (Number(ep.progress?.positionSec) || 0);
+        const dur = Number(ep.durationSec) || 0;
+        const isNewerUnheard = curIdx > 0 && idx < curIdx && !ep.progress?.finished && pos < 15;
+        row.classList.toggle('is-current', isCur);
+        row.classList.toggle('is-new', isNewerUnheard);
 
-      const meta = document.createElement('div');
-      meta.className = 'pod-meta';
-      meta.textContent = [first.domain, `第 ${firstOrder} 期`, formatCnDate(first.date)].filter(Boolean).join(' · ');
+        const dot = document.createElement('span');
+        dot.className = `pod-ep-dot${isNewerUnheard ? ' on' : ''}`;
+        dot.setAttribute('aria-hidden', 'true');
 
-      const h3 = document.createElement('h3');
-      h3.className = 'pod-title';
-      h3.textContent = first.title;
+        const info = document.createElement('span');
+        info.className = 'pod-ep-info';
+        const t = document.createElement('span');
+        t.className = 'pod-ep-title serif';
+        t.textContent = ep.title;
 
-      const progressLine = document.createElement('p');
-      progressLine.className = 'pod-hero-left';
-      progressLine.textContent = heroProgressText(first, firstPlaying);
-
-      openArea.append(meta, h3, progressLine);
-      if (!hasProgress && !firstPlaying && !first.progress?.finished && first.summary) {
-        const sum = document.createElement('p');
-        sum.className = 'pod-hero-sum';
-        sum.textContent = first.summary;
-        openArea.append(sum);
-      }
-
-      const openHero = () => selectEpisode(first.id, { autoOpenDetail: true }).catch((err) => {
-        renderErrorState(body, err?.message || '打不开这一期听讲', () => openHero());
-      });
-      openArea.addEventListener('click', openHero);
-      openArea.addEventListener('keydown', (ev) => {
-        if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); openHero(); }
-      });
-
-      const cta = document.createElement('button');
-      cta.type = 'button';
-      cta.className = 'pod-primary-btn';
-      const ctaText = firstPlaying
-        ? '暂停'
-        : (first.progress?.finished ? '再听一遍' : (hasProgress ? '接着听' : '开始听'));
-      cta.innerHTML = `<svg class="ico"><use href="#${firstPlaying ? 'i-pause' : 'i-play'}"/></svg>`;
-      const span = document.createElement('span');
-      span.textContent = ctaText;
-      cta.append(span);
-      cta.addEventListener('click', (ev) => {
-        ev.stopPropagation();
-        if (firstIsCur && isPlaying()) {
-          pauseCurrent();
-          renderList(body);
-        } else {
-          selectEpisode(first.id, {
-            autoOpenDetail: true,
-            autoPlay: true,
-            fromStart: Boolean(first.progress?.finished),
-          }).catch((err) => {
-            renderErrorState(body, err?.message || '打不开这一期听讲', () => renderList(body));
-          });
-        }
-      });
-
-      hero.append(openArea, cta);
-      leftCol.append(hero);
-
-      // 往期列表
-      if (episodes.length > 1) {
-        const sec = document.createElement('section');
-        sec.className = 'pod-block';
-        const secHead = document.createElement('div');
-        secHead.className = 'pod-sec';
-        const secLbl = document.createElement('span');
-        secLbl.textContent = '往期';
-        secHead.append(secLbl);
-
-        const ul = document.createElement('ul');
-        ul.className = 'pod-archive';
-        for (let i = 1; i < episodes.length; i += 1) {
-          const ep = episodes[i];
-          const li = document.createElement('li');
-          const row = document.createElement('button');
-          row.type = 'button';
-          row.className = 'pod-archive-row';
-
-          const info = document.createElement('div');
-          info.className = 'pod-archive-main';
-          const t = document.createElement('strong');
-          t.className = 'pod-archive-title';
-          t.textContent = ep.title;
-          const m = document.createElement('small');
-          m.className = 'pod-archive-meta';
-          m.textContent = [ep.domain, formatCnDate(ep.date), formatDurationLabel(ep.durationSec)].filter(Boolean).join(' · ');
-          info.append(t, m);
-
-          const st = archiveStateText(ep);
-          const em = document.createElement('em');
-          em.className = `pod-archive-state${st.cls ? ` ${st.cls}` : ''}`;
-          em.textContent = st.text;
-
-          row.append(info, em);
-          row.addEventListener('click', () => selectEpisode(ep.id, { autoOpenDetail: true }).catch(() => {}));
-          li.append(row);
-          ul.append(li);
-        }
-        sec.append(secHead, ul);
-        leftCol.append(sec);
-      }
-    }
-
-    wrap.append(leftCol);
-
-    if (episodes.length && hasRight) {
-      const rightCol = document.createElement('div');
-      rightCol.className = 'pod-list-right';
-      const upSec = buildUpcomingSection();
-      if (upSec) rightCol.append(upSec);
-
-      if (audition?.items?.length) {
-        const bar = document.createElement('button');
-        bar.type = 'button';
-        bar.className = 'pod-audition-link';
-        const lbl = document.createElement('span');
-        lbl.textContent = audition.title || '第二主播试音';
-        const cnt = document.createElement('span');
-        cnt.className = 'pod-audition-count';
-        cnt.textContent = `${audition.items.length} 个候选 ›`;
-        bar.append(lbl, cnt);
-        bar.addEventListener('click', () => {
-          view = 'audition';
-          render();
+        const meta = document.createElement('span');
+        meta.className = 'pod-ep-meta';
+        meta.textContent = formatEpisodeListMeta(ep, {
+          isCurrent: isCur,
+          isPlaying: isCur && isPlaying(),
+          isNewerUnheard,
+          currentSec: pos,
         });
-        rightCol.append(bar);
-      }
 
-      if (!readOnly && lastFailure) {
-        rightCol.append(buildFailureNote());
-      }
-      wrap.append(rightCol);
-    } else if (!readOnly && lastFailure) {
-      leftCol.append(buildFailureNote());
+        info.append(t, meta);
+        row.append(dot, info);
+
+        // 规则 6：目录 / 期列表里点一期只是把它换上来，不自动开播
+        row.addEventListener('click', () => {
+          selectEpisode(ep.id, { autoPlay: false })
+            .then(() => closeSubview())
+            .catch((err) => {
+              loadingError = err?.message || '打不开这一期听讲';
+              closeSubview();
+              renderPrimary();
+            });
+        });
+
+        li.append(row);
+        ul.append(li);
+      });
+      wrap.append(ul);
     }
 
-    body.replaceChildren(wrap);
+    if (!readOnly && audition?.items?.length) {
+      const bar = document.createElement('button');
+      bar.type = 'button';
+      bar.className = 'pod-audition-link';
+      const lbl = document.createElement('span');
+      lbl.textContent = audition.title || '第二主播试音';
+      const cnt = document.createElement('span');
+      cnt.className = 'pod-audition-count';
+      cnt.textContent = `${audition.items.length} 个候选 ›`;
+      bar.append(lbl, cnt);
+      bar.addEventListener('click', () => {
+        subview = 'audition';
+        renderSubview();
+      });
+      wrap.append(bar);
+    }
+
+    if (!readOnly && lastFailure) {
+      wrap.append(buildFailureNote());
+    }
+
+    return wrap;
   }
 
   function buildGlossaryContent() {
@@ -1268,7 +1271,7 @@ export function initPodcasts({ readOnly = globalThis.claudioMode?.mode === 'publ
     return wrap;
   }
 
-  function buildSourcesContent({ onJump } = {}) {
+  function buildSourcesContent() {
     const wrap = document.createElement('div');
     wrap.className = 'pod-sub-wrap';
 
@@ -1372,7 +1375,7 @@ export function initPodcasts({ readOnly = globalThis.claudioMode?.mode === 'publ
         btnQ.addEventListener('click', () => {
           seekTo(q.startSec);
           playCurrent();
-          onJump?.();
+          closeSubview();
         });
         li.append(btnQ);
         qList.append(li);
@@ -1415,7 +1418,7 @@ export function initPodcasts({ readOnly = globalThis.claudioMode?.mode === 'publ
         b.addEventListener('click', () => {
           seekTo(note.startSec);
           playCurrent();
-          onJump?.();
+          closeSubview();
         });
         li.append(b);
         list.append(li);
@@ -1434,423 +1437,7 @@ export function initPodcasts({ readOnly = globalThis.claudioMode?.mode === 'publ
     return wrap;
   }
 
-  function buildChaptersBlock({ onOpenGlossary, onOpenSources } = {}) {
-    const frag = document.createDocumentFragment();
-    const list = document.createElement('ol');
-    list.className = 'pod-chapters';
-    for (const ch of current?.chapters || []) {
-      const li = document.createElement('li');
-      const b = document.createElement('button');
-      b.type = 'button';
-      b.className = 'pod-chap';
-
-      const time = document.createElement('time');
-      time.className = 'pod-chap-time num';
-      time.textContent = formatClock(ch.startSec);
-
-      const textCol = document.createElement('div');
-      textCol.className = 'pod-chap-body';
-      const strong = document.createElement('strong');
-      strong.textContent = ch.title;
-      textCol.append(strong);
-      if (ch.summary) {
-        const small = document.createElement('small');
-        small.textContent = ch.summary;
-        textCol.append(small);
-      }
-
-      b.append(time, textCol);
-      b.addEventListener('click', () => {
-        seekTo(ch.startSec);
-        playCurrent();
-      });
-      li.append(b);
-      list.append(li);
-    }
-    frag.append(list);
-
-    const glossaryCount = current?.glossary?.length || 0;
-    const sourceCount = current?.sources?.length || 0;
-    const quoteCount = current?.quotes?.length || 0;
-    if (glossaryCount || sourceCount || quoteCount) {
-      const foot = document.createElement('div');
-      foot.className = 'pod-detail-links';
-      if (glossaryCount) {
-        const gb = document.createElement('button');
-        gb.type = 'button';
-        gb.className = 'pod-link-entry';
-        gb.id = 'podOpenGlossary';
-        gb.textContent = `名词 ${glossaryCount}`;
-        gb.addEventListener('click', onOpenGlossary);
-        foot.append(gb);
-      } else {
-        foot.append(document.createElement('span'));
-      }
-      if (sourceCount || quoteCount) {
-        const sb = document.createElement('button');
-        sb.type = 'button';
-        sb.className = 'pod-link-entry right';
-        sb.id = 'podOpenSources';
-        const parts = [];
-        if (sourceCount) parts.push(`出处 ${sourceCount}`);
-        if (quoteCount) parts.push(`原文 ${quoteCount} 处`);
-        sb.textContent = `${parts.join(' · ')} ›`;
-        sb.addEventListener('click', onOpenSources);
-        foot.append(sb);
-      }
-      frag.append(foot);
-    }
-    return frag;
-  }
-
-  function buildFinishedCard() {
-    const isFinished = Boolean(current && (audio.ended || current.progress?.finished));
-    if (!isFinished) return null;
-    const card = document.createElement('section');
-    card.className = 'pod-finished-card';
-    card.id = 'podFinishedCard';
-
-    const lbl = document.createElement('div');
-    lbl.className = 'pod-meta';
-    lbl.textContent = '本期已听完';
-    card.append(lbl);
-
-    if (current.carry?.oneLine) {
-      const one = document.createElement('p');
-      one.className = 'pod-carry-one';
-      one.textContent = current.carry.oneLine;
-      card.append(one);
-    }
-    if (current.carry?.roadQuestion) {
-      const road = document.createElement('p');
-      road.className = 'pod-carry-road';
-      road.textContent = current.carry.roadQuestion;
-      card.append(road);
-    }
-
-    const replayBtn = document.createElement('button');
-    replayBtn.type = 'button';
-    replayBtn.className = 'pod-line-btn';
-    replayBtn.id = 'podReplayBtn';
-    replayBtn.textContent = '从头再听';
-    replayBtn.addEventListener('click', () => playCurrent({ fromStart: true }));
-    card.append(replayBtn);
-    return card;
-  }
-
-  function buildDock() {
-    const dock = document.createElement('div');
-    dock.className = 'pod-dock';
-    dock.id = 'podDock';
-
-    const statusWrap = document.createElement('div');
-    statusWrap.className = 'pod-status hidden';
-    statusWrap.id = 'podStatusWrap';
-    statusWrap.setAttribute('role', 'status');
-
-    const scrub = document.createElement('div');
-    scrub.className = 'pod-scrub';
-    scrub.id = 'podBar';
-    scrub.setAttribute('role', 'slider');
-    scrub.setAttribute('aria-label', '播放进度');
-    scrub.setAttribute('tabindex', '0');
-
-    const bubble = document.createElement('div');
-    bubble.className = 'pod-scrub-bubble hidden';
-    bubble.id = 'podScrubBubble';
-    bubble.setAttribute('aria-hidden', 'true');
-    const bTime = document.createElement('b');
-    bTime.className = 'num';
-    bTime.id = 'podBubbleTime';
-    const bChap = document.createElement('span');
-    bChap.id = 'podBubbleChap';
-    bubble.append(bTime, bChap);
-
-    const track = document.createElement('div');
-    track.className = 'pod-scrub-track';
-    const fill = document.createElement('div');
-    fill.className = 'pod-scrub-fill';
-    fill.id = 'podBarFill';
-
-    const ticks = document.createElement('div');
-    ticks.className = 'pod-scrub-ticks';
-    const totalSec = Number(current?.durationSec) || 0;
-    if (totalSec > 0 && Array.isArray(current?.chapters)) {
-      for (const ch of current.chapters) {
-        const s = Number(ch.startSec) || 0;
-        if (s <= 0 || s >= totalSec) continue;
-        const tk = document.createElement('i');
-        tk.style.left = `${((s / totalSec) * 100).toFixed(2)}%`;
-        ticks.append(tk);
-      }
-    }
-
-    const knob = document.createElement('span');
-    knob.className = 'pod-scrub-knob';
-    knob.id = 'podBarKnob';
-    track.append(fill, ticks, knob);
-    scrub.append(bubble, track);
-
-    const times = document.createElement('div');
-    times.className = 'pod-times num';
-    const curT = document.createElement('span');
-    curT.id = 'podCurTime';
-    curT.textContent = '00:00';
-    const remT = document.createElement('span');
-    remT.id = 'podRemTime';
-    remT.textContent = `−${formatClock(current?.durationSec || 0)}`;
-    times.append(curT, remT);
-
-    const ctl = document.createElement('div');
-    ctl.className = 'pod-ctl';
-    ctl.innerHTML = `
-      <button class="pod-side-btn num" id="podRateBtn" type="button" aria-label="倍速">${formatRateLabel(playbackRate)}</button>
-      <button class="pod-skip-btn" id="podBack15" type="button" aria-label="后退 15 秒">${skipIconSvg('back')}</button>
-      <button class="pod-play-btn" id="podPlayBtn" type="button" aria-label="播放">
-        <svg class="ico ico-play"><use href="#i-play"/></svg>
-        <svg class="ico ico-pause"><use href="#i-pause"/></svg>
-      </button>
-      <button class="pod-skip-btn" id="podFwd30" type="button" aria-label="前进 30 秒">${skipIconSvg('fwd')}</button>
-      <div class="pod-sleep-anchor">
-        <button class="pod-side-btn right" id="podSleepBtn" type="button" aria-label="睡眠定时">定时</button>
-      </div>
-    `;
-
-    dock.append(statusWrap, scrub, times, ctl);
-
-    dock.querySelector('#podPlayBtn').addEventListener('click', () => {
-      if (isPlaying()) pauseCurrent();
-      else playCurrent();
-    });
-    dock.querySelector('#podBack15').addEventListener('click', () => seekBy(-15));
-    dock.querySelector('#podFwd30').addEventListener('click', () => seekBy(30));
-    dock.querySelector('#podRateBtn').addEventListener('click', cycleRate);
-    dock.querySelector('#podSleepBtn').addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      toggleSleepMenu(ev.currentTarget);
-    });
-
-    const shell = root.querySelector('.pod-shell');
-    const paintBubble = (step) => {
-      const clampedLeft = Math.min(86, Math.max(14, step.frac * 100));
-      bubble.style.left = `${clampedLeft.toFixed(2)}%`;
-      bubble.classList.remove('hidden');
-      bubble.classList.toggle('cancelled', Boolean(step.cancelled));
-      if (step.cancelled) {
-        const cur = currentPlaybackSec();
-        bTime.textContent = formatClock(cur);
-        bChap.textContent = '松手取消';
-        paintTrackAt(cur);
-      } else {
-        bTime.textContent = formatClock(step.sec);
-        const chIdx = activeChapterIndex(current?.chapters, step.sec);
-        const chName = chIdx >= 0 ? (current.chapters[chIdx]?.title || '') : '';
-        const fineTag = step.precision === 'quarter' ? '超精细' : step.precision === 'half' ? '精细' : '';
-        bChap.textContent = [chName, fineTag].filter(Boolean).join(' · ');
-        paintTrackAt(step.sec);
-      }
-    };
-
-    scrubber?.destroy();
-    scrubber = attachScrubber(scrub, {
-      trackSelector: '.pod-scrub-track',
-      getDuration: currentDurationSec,
-      getCurrentTime: currentPlaybackSec,
-      getChapters: () => current?.chapters || [],
-      canSeek: () => Boolean(current && currentDurationSec() > 0),
-      onScrubStart(step) {
-        shell?.classList.add('is-scrubbing');
-        scrub.classList.add('scrubbing');
-        paintBubble(step);
-      },
-      onScrubMove(step) {
-        paintBubble(step);
-      },
-      onScrubEnd({ committed }) {
-        shell?.classList.remove('is-scrubbing');
-        scrub.classList.remove('scrubbing');
-        bubble.classList.add('hidden');
-        if (!committed) paintProgressUI();
-      },
-      onCommit(sec) {
-        seekTo(sec);
-      },
-    });
-
-    return dock;
-  }
-
-  function renderDetail(body) {
-    if (!current) { renderList(body); return; }
-    body.className = 'pod-body is-detail';
-    const backBtn = root.querySelector('#podBack');
-    backBtn.classList.remove('hidden');
-    root.querySelector('#podBackLabel').textContent = '听讲';
-    root.querySelector('#podHeadTitle').classList.add('hidden');
-
-    const epIdx = Math.max(0, episodes.findIndex((e) => e.id === current.id));
-    const epOrder = episodeOrderNumber(current, epIdx, Math.max(1, episodes.length));
-
-    const wrap = document.createElement('div');
-    wrap.className = 'pod-detail';
-
-    // 标题头块（单栏放在可滚主体顶部；双栏放在左栏顶部、播控坞沉在左栏底部）
-    const headBlock = document.createElement('div');
-    headBlock.className = 'pod-detail-head';
-
-    if (episodes.length > 1) {
-      const sw = document.createElement('div');
-      sw.className = 'pod-switcher';
-      for (const ep of episodes) {
-        const b = document.createElement('button');
-        b.type = 'button';
-        b.className = `pod-switch-item${ep.id === current.id ? ' on' : ''}`;
-        b.textContent = ep.title;
-        b.addEventListener('click', () => selectEpisode(ep.id, { autoOpenDetail: true }).catch(() => {}));
-        sw.append(b);
-      }
-      headBlock.append(sw);
-    }
-
-    const meta = document.createElement('div');
-    meta.className = 'pod-meta pod-detail-meta';
-    meta.textContent = [current.domain, `第 ${epOrder} 期`, formatDurationLabel(current.durationSec)].filter(Boolean).join(' · ');
-
-    const title = document.createElement('h2');
-    title.className = 'pod-title pod-detail-title';
-    title.id = 'podEpTitle';
-    title.textContent = current.title;
-
-    headBlock.append(meta, title);
-    if (current.summary) {
-      const sum = document.createElement('p');
-      sum.className = 'pod-detail-sum';
-      sum.textContent = current.summary;
-      headBlock.append(sum);
-    }
-
-    if (current.progress?.rescaledNotice || current.progress?.updatedNotice) {
-      const notice = document.createElement('div');
-      notice.className = 'pod-update-notice';
-      const txt = document.createElement('span');
-      txt.textContent = current.progress.updatedNotice
-        ? '音频已更新，建议从头听'
-        : '音频已更新，已换算到相近位置';
-      const restart = document.createElement('button');
-      restart.type = 'button';
-      restart.className = 'pod-text-action';
-      restart.textContent = '从头听';
-      restart.addEventListener('click', () => playCurrent({ fromStart: true }));
-      notice.append(txt, restart);
-      headBlock.append(notice);
-    }
-
-    const finishedCard = buildFinishedCard();
-    const dock = buildDock();
-
-    const openGlossary = () => {
-      if (isWideSplitViewport()) {
-        rightPane = 'glossary';
-        renderRightPane(rightCol);
-      } else {
-        view = 'glossary';
-        render();
-      }
-    };
-    const openSources = () => {
-      if (isWideSplitViewport()) {
-        rightPane = 'sources';
-        renderRightPane(rightCol);
-      } else {
-        view = 'sources';
-        render();
-      }
-    };
-
-    const leftCol = document.createElement('div');
-    leftCol.className = 'pod-col-left';
-    const leftTop = document.createElement('div');
-    leftTop.className = 'pod-left-top';
-    leftTop.append(headBlock);
-    if (finishedCard) leftTop.append(finishedCard);
-    leftCol.append(leftTop, dock);
-
-    const rightCol = document.createElement('div');
-    rightCol.className = 'pod-col-right';
-
-    function renderRightPane(target) {
-      if (rightPane === 'glossary') {
-        const backRow = document.createElement('button');
-        backRow.type = 'button';
-        backRow.className = 'pod-pane-back';
-        backRow.textContent = '‹ 章节';
-        backRow.addEventListener('click', () => {
-          rightPane = 'chapters';
-          renderRightPane(target);
-        });
-        target.replaceChildren(backRow, buildGlossaryContent());
-        return;
-      }
-      if (rightPane === 'sources') {
-        const backRow = document.createElement('button');
-        backRow.type = 'button';
-        backRow.className = 'pod-pane-back';
-        backRow.textContent = '‹ 章节';
-        backRow.addEventListener('click', () => {
-          rightPane = 'chapters';
-          renderRightPane(target);
-        });
-        target.replaceChildren(backRow, buildSourcesContent());
-        return;
-      }
-      target.replaceChildren(buildChaptersBlock({ onOpenGlossary: openGlossary, onOpenSources: openSources }));
-      paintProgressUI();
-    }
-
-    renderRightPane(rightCol);
-
-    // 单栏形态：内容区（标题 + 听完卡 + 章节 + 名词/出处入口）在上面独立滚动，播放坞固定在最底部。
-    // 双栏形态：CSS 用 grid 将 leftCol（标题 + 底部播放坞）与 rightCol（章节/子页）左右分栏。
-    const scrollArea = document.createElement('div');
-    scrollArea.className = 'pod-detail-scroll';
-    if (isWideSplitViewport()) {
-      wrap.append(leftCol, rightCol);
-    } else {
-      scrollArea.append(headBlock);
-      if (finishedCard) scrollArea.append(finishedCard);
-      scrollArea.append(buildChaptersBlock({ onOpenGlossary: openGlossary, onOpenSources: openSources }));
-      wrap.append(scrollArea, dock);
-    }
-
-    body.replaceChildren(wrap);
-    if (statusMsg) setStatus(statusMsg, { showRetry: hasAudioError });
-    paintPlayerState();
-  }
-
-  function renderSubpage(body, kind) {
-    if (!current) { view = 'list'; renderList(body); return; }
-    scrubber?.destroy();
-    scrubber = null;
-    body.className = 'pod-body is-subpage';
-    root.querySelector('#podBack').classList.remove('hidden');
-    root.querySelector('#podBackLabel').textContent = '返回';
-    root.querySelector('#podHeadTitle').classList.add('hidden');
-
-    const content = kind === 'glossary'
-      ? buildGlossaryContent()
-      : buildSourcesContent({ onJump: () => { view = 'detail'; render(); } });
-    body.replaceChildren(content);
-  }
-
-  function renderAudition(body) {
-    if (!audition?.items?.length) { view = 'list'; renderList(body); return; }
-    scrubber?.destroy();
-    scrubber = null;
-    body.className = 'pod-body is-audition';
-    root.querySelector('#podBack').classList.remove('hidden');
-    root.querySelector('#podBackLabel').textContent = '听讲';
-    root.querySelector('#podHeadTitle').classList.add('hidden');
-
+  function buildAuditionContent() {
     const wrap = document.createElement('div');
     wrap.className = 'pod-aud-wrap';
 
@@ -1913,88 +1500,172 @@ export function initPodcasts({ readOnly = globalThis.claudioMode?.mode === 'publ
       ul.append(li);
     }
     wrap.append(ul);
-    body.replaceChildren(wrap);
-    paintAuditionState();
+    return wrap;
   }
 
-  function render() {
-    if (!root) return;
-    const body = root.querySelector('#podBody');
-    if (!readOnly && view === 'audition' && audition?.items?.length) renderAudition(body);
-    else if (view === 'glossary' && current) renderSubpage(body, 'glossary');
-    else if (view === 'sources' && current) renderSubpage(body, 'sources');
-    else if (view === 'detail' && current) renderDetail(body);
-    else renderList(body);
-  }
+  function renderSubview() {
+    if (!subRoot || !subview) return;
+    const body = subRoot.querySelector('#podBody');
+    const backLbl = subRoot.querySelector('#podBackLabel');
+    const backBtn = subRoot.querySelector('#podBack');
 
-  async function open({ forceDetail = false, targetEpisodeId = '' } = {}) {
-    root ||= buildShell();
-    root.classList.remove('hidden');
-    paintMiniBar();
-    const body = root.querySelector('#podBody');
-    try {
-      await loadList();
-      if (targetEpisodeId) {
-        await selectEpisode(targetEpisodeId, { autoOpenDetail: true });
-        return;
-      }
-      // B2：只要本期没听完（无论是正在播放还是暂停状态），点「听讲」直接进播放页，不经过列表
-      if (current && (isPlaying() || forceDetail || !current.progress?.finished)) {
-        view = 'detail';
-        render();
-        return;
-      }
-      // 首次打开时，如果列表里有未听完的在听期数，直接进入它的播放页
-      const inProgress = episodes
-        .filter((e) => !e.progress?.finished && (e.progress?.positionSec || 0) >= 15)
-        .sort((a, b) => (Date.parse(b.progress?.updatedAt || '') || 0) - (Date.parse(a.progress?.updatedAt || '') || 0))[0];
-      if (inProgress && view !== 'audition') {
-        await selectEpisode(inProgress.id, { autoOpenDetail: true });
-        return;
-      }
-      if (view !== 'audition') view = 'list';
-      render();
-    } catch (error) {
-      renderErrorState(body, error?.message || '加载失败，请稍后重试', () => open({ forceDetail, targetEpisodeId }));
+    if (subview === 'audition' && !readOnly && audition?.items?.length) {
+      backLbl.textContent = '目录';
+      backBtn.setAttribute('aria-label', '返回目录');
+      body.className = 'pod-body is-audition';
+      body.replaceChildren(buildAuditionContent());
+      paintAuditionState();
+      return;
+    }
+
+    backLbl.textContent = '听讲';
+    backBtn.setAttribute('aria-label', '返回听讲');
+    if (subview === 'glossary' && current) {
+      body.className = 'pod-body is-subpage';
+      body.replaceChildren(buildGlossaryContent());
+    } else if (subview === 'sources' && current) {
+      body.className = 'pod-body is-subpage';
+      body.replaceChildren(buildSourcesContent());
+    } else {
+      subview = 'list';
+      body.className = 'pod-body is-list';
+      body.replaceChildren(buildListSubviewContent());
     }
   }
 
-  function close() {
-    closeSleepMenu();
-    root?.classList.add('hidden');
-    paintMiniBar();
+  function openSubview(kind) {
+    ensureSubShell();
+    subview = kind;
+    subRoot.classList.remove('hidden');
+    renderSubview();
+  }
+
+  async function openList() {
+    ensureSubShell();
+    subview = 'list';
+    subRoot.classList.remove('hidden');
+    if (!listLoaded) {
+      try { await loadList(); } catch { /* render whatever we have */ }
+      renderSubview();
+    } else {
+      renderSubview();
+      const prevSig = `${episodes.map((e) => e.id).join(',')}|${upcoming.map((u) => u.title).join(',')}`;
+      loadList().then(() => {
+        const nextSig = `${episodes.map((e) => e.id).join(',')}|${upcoming.map((u) => u.title).join(',')}`;
+        if (isSubviewOpen() && subview === 'list' && nextSig !== prevSig) renderSubview();
+      }).catch(() => {});
+    }
+    subRoot.querySelector('#podBack')?.focus?.();
+  }
+
+  async function activate({ targetEpisodeId = '', forceRefresh = false } = {}) {
+    if (globalThis.claudioShell?.getTab?.() !== 'talk') {
+      globalThis.claudioShell?.setTab?.('talk');
+    }
+    closeSubview();
+
+    if (current && !targetEpisodeId && !forceRefresh) {
+      renderPrimary();
+      paintPlayerState();
+      // 后台静默刷新列表以发现新一期（只在列表或新一期提示变化时重绘，不打断滚动和播放）
+      const prevSig = `${episodes.map((e) => e.id).join(',')}|${hasNewerUnheardEpisode(episodes, current.id)}`;
+      loadList().then(() => {
+        const nextSig = `${episodes.map((e) => e.id).join(',')}|${hasNewerUnheardEpisode(episodes, current?.id || '')}`;
+        if (isTalkTab() && nextSig !== prevSig) renderPrimary();
+      }).catch(() => {});
+      return;
+    }
+
+    if (!targetEpisodeId && !forceRefresh && activatePromise) {
+      return activatePromise;
+    }
+
+    if (!current) renderPrimary();
+    const job = (async () => {
+      try {
+        await loadList();
+        if (targetEpisodeId) {
+          await selectEpisode(targetEpisodeId, { autoPlay: false });
+          return;
+        }
+        const picked = pickDefaultPodcastEpisode(episodes, current?.id || '');
+        if (picked) {
+          await selectEpisode(picked.id, { autoPlay: false });
+        } else {
+          current = null;
+          renderPrimary();
+          notifyState();
+        }
+      } catch (error) {
+        loadingError = error?.message || '加载失败，请稍后重试';
+        renderPrimary();
+        notifyState();
+      }
+    })();
+    activatePromise = job;
+    try { await job; } finally {
+      if (activatePromise === job) activatePromise = null;
+    }
+  }
+
+  function close({ silentTab = false } = {}) {
+    closeSubview();
+    if (!silentTab) globalThis.claudioShell?.onPanelClose?.('talk');
   }
 
   audio.addEventListener('timeupdate', () => {
     const cur = currentPlaybackSec();
-    if (!scrubber?.isScrubbing()) paintProgressUI();
+    paintChapterHighlight(cur);
+    notifyState();
     if (isPlaying()) {
-      if (checkPodSleepOnTick(cur)) return;
+      if (globalThis.claudioSleep?.checkDue?.()) return;
       persistProgress();
+      window.dispatchEvent(new CustomEvent('claudio:long-tick'));
       syncPositionState();
+      if (readOnly && current?.id) {
+        const dur = currentDurationSec();
+        if (dur > 10) {
+          const frac = cur / dur;
+          if (frac >= 0.5) emitPublicBeacon(current.id, '50%');
+          if (frac >= 0.9) emitPublicBeacon(current.id, '90%');
+        }
+      }
     }
   });
   audio.addEventListener('loadedmetadata', () => {
-    paintProgressUI();
+    paintChapterHighlight();
     syncPositionState();
+    notifyState();
   });
-  audio.addEventListener('durationchange', syncPositionState);
+  audio.addEventListener('durationchange', () => {
+    syncPositionState();
+    notifyState();
+  });
   audio.addEventListener('play', () => {
+    if (isPriming(audio)) return;
     hasAudioError = false;
     setStatus('');
     installMediaSession();
     paintPlayerState();
+    if (readOnly && current?.id) emitPublicBeacon(current.id, 'play_start');
+  });
+  audio.addEventListener('playing', () => {
+    if (isPriming(audio)) return;
+    hasPlayedCurrent = true;
   });
   audio.addEventListener('pause', () => {
     paintPlayerState();
   });
   audio.addEventListener('ended', () => {
-    clearPodSleep();
+    if (isPriming(audio)) return;
+    if (readOnly && current?.id) emitPublicBeacon(current.id, '90%');
+    globalThis.claudioSleep?.onSourceEnded?.('talk');
     persistProgress({ force: true, finished: true });
+    renderPrimary();
     paintPlayerState();
-    if (view === 'detail' && isPanelOpen()) render();
   });
   audio.addEventListener('error', () => {
+    if (isPriming(audio)) return;
     hasAudioError = true;
     setStatus('音频加载出错', { showRetry: true });
     paintPlayerState();
@@ -2005,39 +1676,71 @@ export function initPodcasts({ readOnly = globalThis.claudioMode?.mode === 'publ
   audAudio.addEventListener('pause', () => { paintAuditionState(); syncGlobalPlayState(); });
   audAudio.addEventListener('ended', () => { activeAuditionId = ''; paintAuditionState(); syncGlobalPlayState(); });
 
-  window.addEventListener('claudio:dj-play', () => {
+  const stopForOtherAudio = () => {
+    playGen += 1;
     if (!audio.paused) pauseCurrent({ silent: true });
+    else syncGlobalPlayState();
     if (!audAudio.paused) stopAudition();
-  });
+    if (mediaSessionOwned) {
+      mediaSessionOwned = false;
+      clearMediaSession();
+    }
+  };
+  window.addEventListener('claudio:dj-play', stopForOtherAudio);
+  window.addEventListener('claudio:drama-play', stopForOtherAudio);
+  window.addEventListener('claudio:sound-elsewhere', stopForOtherAudio);
   window.addEventListener('pagehide', () => persistProgress({ force: true, beacon: true }));
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') persistProgress({ force: true });
   });
-  document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && isPanelOpen()) close();
-  });
-  // 折叠屏开合切换单栏/双栏时重排详情布局（不断播）
-  let lastWide = isWideSplitViewport();
-  window.addEventListener('resize', () => {
-    const nextWide = isWideSplitViewport();
-    if (nextWide !== lastWide) {
-      lastWide = nextWide;
-      if (isPanelOpen() && (view === 'detail' || view === 'glossary' || view === 'sources')) {
-        if (nextWide && (view === 'glossary' || view === 'sources')) {
-          rightPane = view;
-          view = 'detail';
-        }
-        render();
-      }
-    }
+  window.addEventListener('claudio:tab-change', (event) => {
+    if (event?.detail?.tab === 'talk') activate();
+    else closeSubview();
   });
 
-  btn.addEventListener('click', () => open());
-  paintMiniBar();
+  document.addEventListener('keydown', (event) => {
+    if (event.defaultPrevented || event.key !== 'Escape' || !isSubviewOpen()) return;
+    if (globalThis.claudioShell?.hasHigherOverlay?.()) return;
+    event.preventDefault();
+    if (subview === 'audition') {
+      stopAudition({ reset: true });
+      subview = 'list';
+      renderSubview();
+      return;
+    }
+    closeSubview();
+  });
+
+  // 如果 shell 在 podcasts 加载之前已经切到 talk，立刻激活
+  if (isTalkTab()) activate();
+
+  const controller = {
+    kind: 'talk',
+    play: (opts) => playCurrent(opts),
+    pause: (opts) => pauseCurrent(opts),
+    toggle: () => (isPlaying() ? pauseCurrent() : playCurrent()),
+    seek: (sec) => seekTo(sec),
+    skipBy: (deltaSec) => seekBy(deltaSec),
+    cycleSpeed: () => cycleRate(),
+    nextSection: () => jumpChapter(1),
+    prevSection: () => jumpChapter(-1),
+    setVolume: (v) => applyVolume(v),
+    getState: getControllerState,
+    setStatus,
+    subscribe(fn) {
+      if (typeof fn !== 'function') return () => {};
+      stateListeners.add(fn);
+      return () => stateListeners.delete(fn);
+    },
+  };
 
   return {
-    open,
+    open: activate,
+    activate,
     close,
+    openList,
+    openGlossary: () => openSubview('glossary'),
+    openSources: () => openSubview('sources'),
     selectEpisode,
     playCurrent,
     pauseCurrent,
@@ -2045,7 +1748,6 @@ export function initPodcasts({ readOnly = globalThis.claudioMode?.mode === 'publ
     seekTo,
     getCurrentSec: currentPlaybackSec,
     getDurationSec: currentDurationSec,
-    ownsHomeProgress,
-    syncHomeBar: syncHomeProgressBar,
+    controller,
   };
 }

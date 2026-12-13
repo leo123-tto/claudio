@@ -8,6 +8,23 @@ function clamp(v, min, max) {
   return Math.min(max, Math.max(min, v));
 }
 
+// 隔了一段时间再回来续播，自动往回退 10 秒让耳朵接上语境；刚暂停再播则留在原位（听讲与有声剧共用）。
+export function computeResumePosition(positionSec, updatedAt, {
+  now = Date.now(),
+  thresholdMs = 180_000,
+  rewindSec = 10,
+  minPosSec = 15,
+  durationSec = 0,
+} = {}) {
+  const pos = Math.max(0, Number(positionSec) || 0);
+  if (pos < minPosSec) return pos;
+  const clamped = durationSec > 0 ? Math.min(pos, Math.max(0, durationSec - 2)) : pos;
+  const ts = typeof updatedAt === 'number' ? updatedAt : Date.parse(String(updatedAt || ''));
+  const stale = !Number.isFinite(ts) || ts <= 0 || (now - ts) >= thresholdMs;
+  if (!stale) return clamped;
+  return Math.max(0, Math.round((clamped - rewindSec) * 10) / 10);
+}
+
 export function computeScrubSpeed(absDy, { fineScrub = true, cancelDistancePx = 240 } = {}) {
   if (absDy >= cancelDistancePx) {
     return { speed: 0, precision: 'cancel', cancelled: true };

@@ -38,13 +38,16 @@ const visualSource = [
   visualModule('handoff', 'deviceIdentity'),
   visualModule('lane-status', 'laneView, shortText'),
   visualModule('interruption', 'isSystemPause, planOnReturn, rewindTarget'),
+  visualModule('idle-sleep', 'IDLE_SLEEP_MS, createIdleSleepState, stepIdleSleep'),
+  visualModule('settings-model', 'THEME_STORAGE_KEY, PROVIDER_NAMES, VOICE_NAMES, normalizeThemePref, resolveEffectiveTheme, brainDotStatus, voiceDotStatus, formatLibSummary, isBrainDirty, isVoiceDirty, buildBrainPatch, buildBrainCredsPatch, buildVoicePatch, buildVoiceCredsPatch, resolveSettingsBack, createHomePatchQueue'),
 ].join('\n');
 const hooks = `
 globalThis.__engine = {
   chat, requestNext, startMusic, loadEpisode, pausePlayback, resumePlayback, startSayOverlay, failVoice,
   stopPlayback, fadeOutStop, favoriteCurrent, dislikeCurrent, handleWS, trackVol, nextPlayback, setMasterVolume,
   showSong, showSubtitle, displayedSongClock, musicElementForItem, refreshLyrics,
-  applyOutputResult, saveSettings, prefetchFiller, ensureFiller,
+  applyOutputResult, saveSettings, saveBrainSettings, saveVoiceSettings, patchHomeSetting, applyAudioQuality,
+  newGeneration, prefetchFiller, ensureFiller,
   setSettingsPayload(payload) { settingsPayload = payload; },
   get settingsPayload() { return settingsPayload; },
   get exclusiveClock() { return exclusiveClock; },
@@ -59,7 +62,7 @@ globalThis.__engine = {
   get idle() { return idle; },
   get voice() { return voice; },
   snapshot() {
-    return { queue, idx, started, stopped, paused, ducked, overlaying,
+    return { queue, idx, started, stopped, paused, startingHandoff, longPaused, ducked, overlaying,
       currentRequestId, activeEpisode, streamPending, claimId, pendingEpisode, voiceContext };
   },
 };`;
@@ -215,7 +218,7 @@ function createClock() {
   };
 }
 
-function createHarness({ ua = '' } = {}) {
+function createHarness({ ua = '', mediaSession = null } = {}) {
   const clock = createClock();
   const audios = [], calls = [], routes = [], frames = [];
   const elements = new Map(), storage = new Map();
@@ -313,7 +316,8 @@ function createHarness({ ua = '' } = {}) {
     Path2D: class { rect() {} moveTo() {} arc() {} },
     Image: class { set src(value) { this.onload?.(); } },
     Option: class extends FakeElement {},
-    navigator: ua ? { userAgent: ua } : {},
+    navigator: { ...(ua ? { userAgent: ua } : {}), ...(mediaSession ? { mediaSession } : {}) },
+    ...(mediaSession ? { MediaMetadata: class { constructor(init) { Object.assign(this, init); } } } : {}),
     fetch: async (url, init = {}) => {
       const call = { url: String(url), ...init };
       calls.push(call);
@@ -332,7 +336,7 @@ function createHarness({ ua = '' } = {}) {
   new vm.Script(`${transitionSource}\n${visualSource}\n${appSource}\n${hooks}`, { filename: 'player-engine.vm.js' })
     .runInContext(context, { timeout: 2000 });
   return {
-    engine: context.__engine, audios, calls, frames, element, clock, storage, document,
+    engine: context.__engine, context, audios, calls, frames, element, clock, storage, document,
     window, cancelledFrames,
     visible() { document.hidden = false; document.visibilityState = 'visible'; document.emit('visibilitychange'); },
     frame() {
@@ -1944,4 +1948,214 @@ test('点喜欢：弹一条 2.8 秒的浮条', async () => {
   const toast = h.engine.toasts.at(-1);
   assert.equal(toast.text, '已喜欢');
   assert.equal(toast.ms, 2800);
+});
+
+test('暂停持续满 10 分钟 POST 一次 /api/sleep；听讲在响时不算暂停', async () => {
+  const h = createHarness();
+  await playSong(h, '暂停测试曲');
+  const sleeps = () => h.calls.filter((call) => call.url === '/api/sleep' && call.method === 'POST');
+  assert.equal(sleeps().length, 0);
+
+  // 暂停 9 分 59 秒：还不发
+  h.engine.pausePlayback();
+  h.clock.jump(10 * 60 * 1000 - 1000); await h.clock.advance(0);
+  assert.equal(sleeps().length, 0);
+
+  // 满 10 分钟：发一次（带 reason: 'idle'）
+  h.clock.jump(1000); await h.clock.advance(0);
+  assert.equal(sleeps().length, 1);
+  assert.deepEqual(JSON.parse(sleeps()[0].body), { reason: 'idle' });
+
+  // 再等 15 分钟：不重复发
+  h.clock.jump(15 * 60 * 1000); await h.clock.advance(0);
+  assert.equal(sleeps().length, 1);
+
+  // 恢复后再暂停，期间听讲在响：不算暂停，不发 /api/sleep
+  h.engine.resumePlayback();
+  await flush();
+  let podPlaying = true;
+  h.context.claudioPodcast = { isPlaying: () => podPlaying };
+  h.engine.pausePlayback();
+  h.clock.jump(15 * 60 * 1000); await h.clock.advance(0);
+  assert.equal(sleeps().length, 1, '听讲在响时不发 /api/sleep');
+
+  // 听讲停了后再满 10 分钟：发第二次
+  podPlaying = false;
+  h.clock.jump(30 * 1000); await h.clock.advance(0);
+  h.clock.jump(10 * 60 * 1000); await h.clock.advance(0);
+  assert.equal(sleeps().length, 2);
+  assert.deepEqual(JSON.parse(sleeps()[1].body), { reason: 'idle' });
+});
+
+test('空闲休眠门控：未播放过的标签页与被别台接走（remoteOwner）的页面永不发 /api/sleep', async () => {
+  const h = createHarness();
+  const sleeps = () => h.calls.filter((call) => call.url === '/api/sleep' && call.method === 'POST');
+  h.clock.jump(30 * 60 * 1000); await h.clock.advance(0);
+  assert.equal(sleeps().length, 0, '只打开未播放过的标签页绝不发 /api/sleep');
+
+  await playSong(h, '接力前在放');
+  h.ws({ kind: 'handoff', deviceId: 'other-phone', deviceName: 'iPhone' });
+  await flush();
+  h.clock.jump(30 * 60 * 1000); await h.clock.advance(0);
+  assert.equal(sleeps().length, 0, 'remoteOwner 显示在另一台设备上放时不发 /api/sleep');
+});
+
+test('起播拉取接力（fetchHandoff）期间切去听讲，yieldToLongAudio 作废在途起播并记 longPaused', async () => {
+  const h = createHarness();
+  const pendingHandoff = deferred();
+  h.route((call) => call.url === '/api/playback' && !call.method, pendingHandoff.promise);
+  h.route('/api/playback/sound', response({ ok: true }));
+
+  h.engine.resumePlayback();
+  await flush();
+  assert.equal(h.engine.snapshot().startingHandoff, true);
+  assert.equal(h.context.claudioMusic.isPlaying(), true);
+
+  // 切去听讲：应推进代次作废本次起播
+  h.window.emit('claudio:podcast-play', { detail: { id: 'ep1' } });
+  await flush();
+  assert.equal(h.engine.snapshot().startingHandoff, false);
+  assert.equal(h.engine.snapshot().longPaused, true);
+  assert.equal(h.context.claudioMusic.isPlaying(), false);
+
+  // 随后 fetchHandoff 返回接力歌曲，也不得起播抢走听讲
+  pendingHandoff.resolve(response({ ok: true, state: {
+    deviceId: 'phone', deviceName: 'iPhone', playing: true, position: 30,
+    song: song('迟到接力歌'), queue: [],
+  } }));
+  await flush();
+  await h.clock.advance(3000);
+  assert.equal(h.audios.reduce((total, a) => total + a.playCalls, 0), 0, '被让路作废的起播不得出声');
+});
+
+test('找歌与开场口播阶段：claudioMusic.isPlaying 为真、按播放键能暂停、睡眠到点能停播、口播更新 Media Session', async () => {
+  const handlers = {};
+  let posState = 'unset';
+  const mediaSession = {
+    metadata: { title: '旧听讲' },
+    playbackState: 'paused',
+    setActionHandler(action, fn) { handlers[action] = fn; },
+    setPositionState(st) { posState = st; },
+  };
+  const h = createHarness({ mediaSession });
+  h.route('/api/playback/sound', response({ ok: true }));
+  // 模拟先播过听讲（释放了 djSessionInstalled）
+  h.window.emit('claudio:podcast-play', { detail: { id: 'ep1' } });
+  await flush();
+
+  // 1. 首启找歌期间（queue 为空）：isPlaying=true，点播放键即暂停（不会再次触发 resumePlayback）
+  h.route((call) => call.url === '/api/playback' && !call.method, response({ ok: true, state: null }));
+  h.route('/api/next', response({ ok: false, busy: true, epoch: 0 }, 202));
+  h.engine.resumePlayback();
+  await flush();
+  assert.equal(h.engine.snapshot().queue.length, 0);
+  assert.equal(h.context.claudioMusic.isPlaying(), true, '找歌阶段应视为在响');
+  assert.equal(h.context.claudioMusic.getState().playing, true);
+
+  h.element('playBtn').click();
+  await flush();
+  assert.equal(h.engine.snapshot().paused, true, '找歌阶段点播放键应暂停');
+  assert.equal(h.context.claudioMusic.isPlaying(), false);
+
+  // 2. 开场口播阶段（queue 仍空）：isPlaying=true、Media Session 切回电台、睡眠到点能停掉口播并不起歌
+  const h2 = createHarness({ mediaSession });
+  h2.route('/api/playback/sound', response({ ok: true }));
+  h2.window.emit('claudio:podcast-play', { detail: { id: 'ep1' } });
+  await flush();
+  const pendingSleepChat = deferred();
+  h2.route('/api/chat', pendingSleepChat.promise);
+  h2.route('/api/sleep', response({ ok: true }));
+  h2.context.claudioMusic.ensureStartedForSleep();
+  const chatReq = h2.calls.findLast((c) => c.url === '/api/chat');
+  assert.ok(chatReq);
+  assert.equal(h2.context.claudioMusic.isPlaying(), true, 'ensureStartedForSleep 启动 chat 阶段就应视为在响');
+  const reqId = JSON.parse(chatReq.body).requestId;
+  h2.ws({ kind: 'sayReady', origin: 'chat', requestId: reqId, url: '/tts/opening.mp3', say: '晚安开场' });
+  await flush();
+  h2.engine.voice.canplay();
+  await flush();
+  await h2.clock.advance(800);
+  h2.engine.voice.playing(); h2.engine.voice.resolvePlay();
+  await flush();
+  assert.equal(mediaSession.metadata?.artist, 'Vera 在说话', '开场口播时应将 Media Session 更新为电台');
+  assert.equal(posState, null, '口播时应清掉听讲残留的进度条状态');
+  assert.equal(typeof handlers.play, 'function');
+  assert.equal(h2.context.claudioMusic.isPlaying(), true);
+
+  // 模拟睡眠定时到点
+  h2.context.claudioMusic.sleepStop(300);
+  await h2.clock.advance(400);
+  assert.equal(h2.engine.snapshot().stopped, true);
+  assert.equal(h2.context.claudioMusic.isPlaying(), false);
+  assert.equal(h2.engine.voice.paused, true);
+  pendingSleepChat.resolve(response({ ok: true, requestId: reqId, episode: withVoice(episode('迟到开场歌')) }));
+  await flush();
+  assert.equal(h2.audios.filter((a) => a !== h2.engine.voice).reduce((s, a) => s + a.playCalls, 0), 0, '睡眠停播后迟到的歌不得再起播');
+});
+
+test('设置首页保存与音质/密钥修复：推荐与口播不掐断口播、音质走 /api/quality、newGeneration 清 thinking、密钥刷新 settingsPayload', async () => {
+  const h = createHarness();
+  const baseSettings = {
+    llm: { provider: 'local', local: { baseUrl: 'http://127.0.0.1:8001/v1' }, gateway: { baseUrl: '' }, models: { local: 'm1', claude: 'sonnet', deepseek: 'deepseek-flash', gateway: '' } },
+    tts: { provider: 'pc5090', pc5090: { baseUrl: 'http://127.0.0.1:18081', voice: 'claudio' }, fish: { model: 's1', referenceId: '' } },
+    recommendation: { mode: 'discovery' },
+    playback: { quality: 'exhigh' },
+    voice: { talk: 'normal', toneExtension: true },
+    credentials: { local: false, deepseek: false, fish: false },
+    options: { claudeModels: ['sonnet'], deepseekModels: ['deepseek-flash'], fishModels: ['s1'], audioQualities: ['exhigh', 'lossless'] },
+  };
+  h.engine.setSettingsPayload(structuredClone(baseSettings));
+
+  // 1. 正在念口播时改推荐模式与改音质，均不得掐断口播
+  await playSong(h, '正在放的歌');
+  const nextEp = withVoice(episode('下一期歌'));
+  h.engine.startSayOverlay('/tts/live.mp3', '正在念口播', () => nextEp);
+  await flush();
+  h.engine.voice.canplay();
+  await flush();
+  await h.clock.advance(800);
+  h.engine.voice.playing(); h.engine.voice.resolvePlay();
+  await flush();
+  assert.equal(h.engine.snapshot().voiceContext?.audible, true);
+
+  h.route('/api/settings', response({ ok: true, settings: { ...structuredClone(baseSettings), recommendation: { mode: 'balanced' } } }));
+  const okMode = await h.engine.patchHomeSetting('recommendation.mode', { recommendation: { mode: 'balanced' } }, () => {});
+  assert.equal(okMode, true);
+  assert.equal(h.engine.snapshot().voiceContext?.audible, true, '改推荐模式不得调用 newGeneration 掐断正在念的口播');
+  assert.equal(h.engine.voice.paused, false);
+
+  h.route('/api/quality', response({ ok: true, level: 'lossless' }));
+  const okQ = await h.engine.applyAudioQuality('lossless', { fromSettings: true });
+  assert.equal(okQ, true);
+  assert.equal(h.calls.some((c) => c.url === '/api/quality' && c.method === 'POST'), true, '改音质应走 POST /api/quality');
+  assert.equal(h.engine.snapshot().voiceContext?.audible, true, '改音质不得掐断正在念的口播');
+
+  // 2. chat 在途时 newGeneration 必须清掉 body.thinking
+  const pending = pendingChat(h, '随便放首');
+  assert.equal(h.document.body.classList.contains('thinking'), true);
+  h.engine.newGeneration({ preserveMusic: true });
+  assert.equal(h.document.body.classList.contains('thinking'), false, 'newGeneration 必须清掉残留的 thinking 态');
+  pending.resolve(response({ ok: true, requestId: pending.requestId, episode: episode('迟到歌') }));
+  await pending.done;
+
+  // 3. 大脑子页第一步密钥保存成功、第二步设置保存失败：settingsPayload 仍已刷新为密钥已配置
+  h.element('deepseekApiKey').value = 'sk-secret';
+  h.element('gatewayBaseUrl').value = 'bad-url';
+  const afterCreds = structuredClone(baseSettings);
+  afterCreds.credentials.deepseek = true;
+  h.route('/api/settings/credentials', response({ ok: true, settings: afterCreds }));
+  h.route('/api/settings', response({ ok: false, error: '网关地址不对' }, 400));
+  const savedBrain = await h.engine.saveBrainSettings();
+  assert.equal(savedBrain, false);
+  assert.equal(h.engine.settingsPayload.credentials.deepseek, true, '第一步密钥保存成功后应立即刷新 settingsPayload');
+});
+
+test('setMasterVolume 同步音量给听讲与有声剧控制器', () => {
+  const h = createHarness();
+  const vols = { pod: null, drama: null };
+  h.context.claudioPodcast = { controller: { setVolume(v) { vols.pod = v; } } };
+  h.context.claudioDrama = { controller: { setVolume(v) { vols.drama = v; } } };
+  h.engine.setMasterVolume(35);
+  assert.equal(vols.pod, 0.35);
+  assert.equal(vols.drama, 0.35);
 });
