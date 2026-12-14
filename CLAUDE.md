@@ -155,7 +155,7 @@ claudio/
 │  ├─ podcast-gemini.js      # Gemini 客户端：强制显式 GEMINI_API_KEY_FILE（不静默回退）、响应即入账、消化（2–4 核心概念）与四数组原句比对、说书式写稿（30 秒导语定坐标 + 熟悉场景开场 + 术语大白话 + 章末小结；v3 名词卡统一上限 `2–5` 并校验 `ttsText`）与局部定向删改、质量闸门（最多 2 次修改；仅 L8 比方超限先定向删减，仍不过降告警；事实/引文/来源硬检查与低温度事实复核绝不放宽）；云端 TTS 仅限试音 demo/参考音
 │  ├─ podcast-lint.js        # 听讲 v3 纯代码文稿检查（L1–L14：含 30 秒导语与领域点题、统计黑话拦截、统一 2–5 概念上限与 >4 软告警、非末章 chapter_wrap 小结；L8 主讲比方按轮次计数并附位置清单，支持定向修改清单与软约束降级告警）与外置扩展禁词 podcasts/lint-extra.txt
 │  ├─ podcast-prosody.js     # 送 Fish Drama 3 配音前的朗读断句与气口处理：去引号/中点/伤气口逗号与禁用 `<slow>`，仅在多字边界安全补逗（杜绝单字劈词），按意群均衡切分（默认 64 字、单句 ≤74 字不硬拆、不拆顿号不留残尾），可选低温度模型标注自然标点与稀疏 `[pause]` 并逐字严格校验（含数字串及两侧 `. : / - , 、` 保真）
-│  ├─ podcast-sound.js       # 听讲克制声音设计与自动混音（纯 Node + ffmpeg，参数对齐 docs/音频混音参数表.md）：读取仓外素材库（index.json，先查再复用），编排片头/转场/轻铺底/片尾与克制音效，静态响度定锚 + 人声口袋 EQ + 侧链自动闪避 + 双遍 EBU R128 母带（-16 LUFS / -1.5 dBTP），支持导出 1 分钟有无 BGM 对照
+│  ├─ podcast-sound.js       # 听讲克制声音设计与自动混音（纯 Node + ffmpeg，参数对齐 docs/音频混音参数表.md）：读取仓外素材库（index.json，先查再复用），人声去闷提亮 EQ + 1.8 s 精确偏移（停顿真安静不垫底噪），编排片头/转场/轻铺底（-17.5/-19.0 dB，淡出 3.0 s）/片尾与句前停顿对齐克制音效（-13~-15 dB，≤4 处），静态响度定锚 + 人声口袋 EQ + 浅缓侧链闪避（0.055/1.7/35ms/1000ms）+ 双遍 EBU R128 母带（-16 LUFS / -1.5 dBTP），支持导出 1 分钟有无 BGM 对照
 │  ├─ podcast-tts.js         # 听讲配音拼接：默认与成片强制走自建 Fish Drama 3（`enforceLocal5090` 禁成片走云端 TTS）、合成入口前统一校验 `ttsText` 不过回退 `text`、严格音色白名单、双声部采样参数、接入 podcast-prosody 意群切分与静音重试、五档停顿表（GAPS / gapAfter）、引文声开关、scriptSha256、DJ 让路、独立 runDir、可选接入 podcast-sound 混音（素材库/混音/对照导出各自兜底退回纯人声）并回填章节与逐轮时间戳
 │  ├─ podcast-budget.js      # 独立费用与配额护栏（加文件锁 budget.lock）：Deep Research 每周最多 2 次、月度上限、逐期写 podcasts/cost.log
 │  ├─ podcast-input.js       # 手动模式公开输入白名单（只收 podcasts/inbox/ 内 realpath 真实文件或经 DNS + 逐跳重定向私网 IP 校验的公开网址）

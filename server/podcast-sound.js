@@ -1,8 +1,8 @@
 // 「每周听讲」克制声音设计与自动混音引擎（纯 Node + ffmpeg，无 Python 依赖）。
-// 全部混音参数严格对齐 docs/音频混音参数表.md（基于 Apple Podcasts / AES TD1008 / EBU R128 / NPR / Transom / iZotope 公开规范）：
-// - 人声干轨先校准至 -16.0 LUFS 居中作为 0 dB 锚点；
-// - 音乐轨统一做 60 Hz 高通 + 12 kHz 低通 + 人声口袋 EQ（1500 Hz -3.5 dB、3000 Hz -2.0 dB）+ 侧链自动闪避（attack 20 ms / release 650 ms）；
-// - 音效严格克制（全期最多 4 处、间隔 ≥ 60 s、绝不压 B 轮原文声或章间转场）；
+// 全部混音参数严格对齐 docs/音频混音参数表.md（基于公开规范与商业参考实测调优）：
+// - 人声干轨：75 Hz 高通 + 轻度去闷提亮 EQ（250 Hz -1.5 dB / 3200 Hz +1.8 dB）+ -16.0 LUFS 居中锚点 + 1.8 s 片头先行偏移（停顿处保持真安静，不垫空气底噪）；
+// - 音乐轨：60 Hz 高通 + 12 kHz 低通 + 人声口袋 EQ（1500 Hz -3.5 dB、3000 Hz -2.0 dB）+ 温润铺底 -17.5 dB（律动型 -19.0 dB，淡出 3.0 s）+ 浅缓侧链闪避（threshold=0.055 / ratio=1.7 / attack=35 ms / release=1000 ms）；
+// - 音效严格克制（全期最多 4 处、间隔 ≥ 60 s、句前停顿 -0.18 s 对齐、动作音效 -13 ~ -15 dB、绝不压 B 轮原文声或章间转场）；
 // - 终混双遍 EBU R128 响度母带（-16.0 LUFS / True Peak ≤ -1.5 dBTP）。
 import fs from 'node:fs';
 import os from 'node:os';
@@ -18,41 +18,49 @@ export const DEFAULT_MIX_PARAMS = {
   sampleRate: 44100,
   outputBitrateKbps: 96,
   voiceHighpassHz: 75,
+  // 人声轻度去闷提亮 EQ（治克隆干声中低频偏厚、2.5–5 kHz 存在感偏暗，不加空气底噪）
+  voiceDeMudHz: 250,
+  voiceDeMudQ: 1.0,
+  voiceDeMudDb: -1.5,
+  voicePresenceHz: 3200,
+  voicePresenceQ: 1.2,
+  voicePresenceDb: 1.8,
   musicHighpassHz: 60,
   musicLowpassHz: 12000,
   musicPocketEq1Hz: 1500,
   musicPocketEq1Db: -3.5,
   musicPocketEq2Hz: 3000,
   musicPocketEq2Db: -2.0,
-  // 片头短乐：导语前先行 1.8 s（独奏约 -14.0 dB），主讲开口后自动闪避至约 -20 dB，10.5 s 处淡出
+  // 片头短乐：导语前先行 1.8 s（独奏约 -14.0 dB），主讲开口后柔和退让，10.5 s 处淡出
   introLeadSec: 1.8,
   introDurationSec: 10.5,
   introFadeInSec: 0.4,
   introFadeOutSec: 2.5,
   introGainDb: -14.0,
-  // 章节转场短乐：章间留白处轻抬（约 -15.5 dB），新章开口后自动闪避并 1.35 s 淡出
+  // 章节转场短乐：章间留白处轻抬（约 -15.5 dB），新章开口后柔和退让并 1.35 s 淡出
   transitionLeadSec: 0.5,
   transitionDurationSec: 3.4,
   transitionFadeInSec: 0.35,
   transitionFadeOutSec: 1.35,
   transitionGainDb: -15.5,
-  // 故事铺底轻音乐：停顿基准 -19.5 dB，经侧链闪避在说话时平滑压低约 5.5–6.5 dB 至人声下方约 -25 dB（温润轻托、绝不抢词）
-  bedGainDb: -19.5,
+  // 故事铺底轻音乐：温润型基准 -17.5 dB（律动型 -19.0 dB），浅缓侧链说话时仅柔压约 3–4 dB，稳托零抽吸
+  bedGainDb: -17.5,
   bedFadeInSec: 1.8,
-  bedFadeOutSec: 2.5,
-  // 片尾余韵：最后一章 takeaway/road 轻柔垫入（说话时约 -20.5 dB），最后一句结束后轻抬至 -14.5 dB 延续 3.8 s 并淡出
+  bedFadeOutSec: 3.0,
+  // 片尾余韵：最后一章 takeaway/road 轻柔垫入，最后一句结束后轻抬至 -14.5 dB 延续 3.8 s 并淡出
   outroTailSec: 3.8,
   outroFadeInSec: 2.0,
   outroFadeOutSec: 2.2,
   outroGainDb: -14.5,
-  // 侧链自动闪避参数（ffmpeg sidechaincompress：-16 LUFS 人声触发约 5.5–6.5 dB 平滑压低，避免抽吸感）
-  duckThreshold: 0.045, // 约 -27 dBFS
-  duckRatio: 2.4,
-  duckAttackMs: 25,
-  duckReleaseMs: 750,
-  // 点到为止的音效层级（相对 -16 LUFS 人声，经轻度中频让位不抢词）
-  sfxActionGainDb: -15.0,
+  // 浅缓侧链自动闪避参数（ffmpeg sidechaincompress：稳托不抽吸）
+  duckThreshold: 0.055,
+  duckRatio: 1.7,
+  duckAttackMs: 35,
+  duckReleaseMs: 1000,
+  // 点到为止的音效层级（对齐句前停顿 -0.18 s，动作音效 -13 ~ -15 dB，每期 ≤ 4 处）
+  sfxActionGainDb: -13.5,
   sfxAmbienceGainDb: -22.0,
+  sfxLeadSec: 0.18,
   sfxActionMaxDurSec: 2.0,
   sfxAmbienceDurSec: 4.8,
   sfxMinSpacingSec: 60,
@@ -67,7 +75,7 @@ const SFX_SCENE_RULES = [
     matchTags: ['键盘', '打字', '打字机', 'keyboard', 'typewriter'],
     subType: 'action',
     maxDurSec: 2.0,
-    gainDb: -15.5,
+    gainDb: -13.5,
   },
   {
     key: 'hospital',
@@ -83,7 +91,7 @@ const SFX_SCENE_RULES = [
     matchTags: ['翻纸', '翻页', '纸张', '案卷', 'paper', 'page'],
     subType: 'action',
     maxDurSec: 1.6,
-    gainDb: -15.0,
+    gainDb: -13.0,
   },
   {
     key: 'meeting',
@@ -91,7 +99,7 @@ const SFX_SCENE_RULES = [
     matchTags: ['会议室', '椅子', '办公室', '讨论', 'chair', 'meeting', 'office'],
     subType: 'action',
     maxDurSec: 2.0,
-    gainDb: -16.0,
+    gainDb: -14.0,
   },
   {
     key: 'pen',
@@ -99,7 +107,7 @@ const SFX_SCENE_RULES = [
     matchTags: ['写字', '钢笔', '铅笔', '笔记', 'pen', 'pencil'],
     subType: 'action',
     maxDurSec: 1.8,
-    gainDb: -15.5,
+    gainDb: -13.5,
   },
   {
     key: 'gavel',
@@ -107,7 +115,7 @@ const SFX_SCENE_RULES = [
     matchTags: ['法槌', '法庭', 'gavel', 'court'],
     subType: 'action',
     maxDurSec: 1.6,
-    gainDb: -17.0,
+    gainDb: -14.5,
   },
   {
     key: 'clock',
@@ -115,7 +123,7 @@ const SFX_SCENE_RULES = [
     matchTags: ['时钟', '钟表', 'clock'],
     subType: 'action',
     maxDurSec: 2.2,
-    gainDb: -18.0,
+    gainDb: -15.0,
   },
   {
     key: 'door',
@@ -123,7 +131,7 @@ const SFX_SCENE_RULES = [
     matchTags: ['敲门', '木门', 'door'],
     subType: 'action',
     maxDurSec: 1.5,
-    gainDb: -15.5,
+    gainDb: -13.5,
   },
   {
     key: 'teacup',
@@ -131,7 +139,7 @@ const SFX_SCENE_RULES = [
     matchTags: ['茶杯', '桌面', 'teacup'],
     subType: 'action',
     maxDurSec: 1.5,
-    gainDb: -15.5,
+    gainDb: -13.5,
   },
 ];
 
@@ -403,11 +411,13 @@ export function planEpisodeSoundDesign({
         const maxDur = rule.subType === 'ambience' ? cfg.sfxAmbienceDurSec : Math.min(cfg.sfxActionMaxDurSec, rule.maxDurSec);
         const dur = Math.min(asset.durationSec || maxDur, maxDur);
         const isAmb = asset.subType === 'ambience' || rule.subType === 'ambience';
+        const sfxLead = Math.max(0, Number(cfg.sfxLeadSec) || 0);
         sfxCues.push({
           role: `sfx_${rule.key}`,
           triggerText: text.slice(0, 28),
           asset,
-          startSec: Math.round((sec + 0.25) * 100) / 100,
+          // 对齐到触发句起播前的停顿处，不盖在首字话头上
+          startSec: Math.round(Math.max(introLeadSec + 10, sec - sfxLead) * 100) / 100,
           durationSec: Math.round(dur * 100) / 100,
           fadeInSec: isAmb ? 1.2 : 0.08,
           fadeOutSec: isAmb ? 1.5 : 0.28,
@@ -577,14 +587,19 @@ export function renderSoundDesignMix({
   const totalDur = Number(plan.totalDurationSec);
   const leadMs = Math.max(0, Math.round((Number(plan.introLeadSec) || 0) * 1000));
 
-  // 1. 人声干轨：高通 75 Hz + 归一化至 -16.0 LUFS + 居中立体声 + 按片头前置留白偏移
+  // 1. 人声干轨：高通 75 Hz + 轻度去闷提亮 EQ + 归一化至 -16.0 LUFS + 重采样居中立体声 + 按片头前置留白偏移
+  //    注意：禁止在 adelay 后直接接 atrim=0:...（atrim 按 PTS 截断会丢弃前置静音导致偏移归零与片尾截断），改用输出端 -t 限长；
+  //    停顿处保持真安静，不垫空气底噪。
   const voiceStem = path.join(mixDir, 'voice_stem.wav');
   const voiceFilters = [
     `highpass=f=${cfg.voiceHighpassHz}`,
+    cfg.voiceDeMudDb ? `equalizer=f=${cfg.voiceDeMudHz}:t=q:w=${cfg.voiceDeMudQ}:g=${cfg.voiceDeMudDb}` : null,
+    cfg.voicePresenceDb ? `equalizer=f=${cfg.voicePresenceHz}:t=q:w=${cfg.voicePresenceQ}:g=${cfg.voicePresenceDb}` : null,
     `loudnorm=I=${cfg.targetLufs}:TP=${cfg.truePeakDb}:LRA=${cfg.lra}`,
-    leadMs > 0 ? `adelay=${leadMs}|${leadMs}` : null,
+    `aresample=${sr}`,
+    'aformat=channel_layouts=stereo',
+    leadMs > 0 ? `adelay=${leadMs}:all=1` : null,
     `apad=whole_dur=${totalDur.toFixed(3)}`,
-    `atrim=0:${totalDur.toFixed(3)}`,
   ].filter(Boolean).join(',');
 
   execFileSync(ffmpegBin, [
@@ -592,6 +607,7 @@ export function renderSoundDesignMix({
     '-i', dryVoicePath,
     '-ar', String(sr), '-ac', '2',
     '-af', voiceFilters,
+    '-t', totalDur.toFixed(3),
     '-c:a', 'pcm_s16le',
     voiceStem,
   ], { stdio: 'pipe' });
@@ -705,6 +721,7 @@ export function renderSoundDesignMix({
         introGainDb: cfg.introGainDb,
         transitionGainDb: cfg.transitionGainDb,
         bedGainDb: cfg.bedGainDb,
+        bedFadeOutSec: cfg.bedFadeOutSec,
         outroGainDb: cfg.outroGainDb,
         duckThreshold: cfg.duckThreshold,
         duckRatio: cfg.duckRatio,
@@ -712,6 +729,8 @@ export function renderSoundDesignMix({
         duckReleaseMs: cfg.duckReleaseMs,
         sfxActionGainDb: cfg.sfxActionGainDb,
         sfxAmbienceGainDb: cfg.sfxAmbienceGainDb,
+        sfxLeadSec: cfg.sfxLeadSec,
+        voiceEq: `${cfg.voiceDeMudHz}Hz ${cfg.voiceDeMudDb}dB / ${cfg.voicePresenceHz}Hz +${cfg.voicePresenceDb}dB`,
         musicPocketEq: `${cfg.musicPocketEq1Hz}Hz ${cfg.musicPocketEq1Db}dB / ${cfg.musicPocketEq2Hz}Hz ${cfg.musicPocketEq2Db}dB`,
       },
       finalLoudness: finalMeasured ? {

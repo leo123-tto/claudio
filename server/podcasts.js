@@ -61,7 +61,7 @@ function spokenWeight(text) {
 function estimateGapSec(prevTurn, nextTurn) {
   if (prevTurn?.pause === 'long') return 1.3;
   if (prevTurn?.pause === 'beat') return 0.9;
-  if (nextTurn?.speaker === 'B' || prevTurn?.speaker === 'B') return 0.5;
+  if (nextTurn?.speaker === 'B' || prevTurn?.speaker === 'B') return 0.68;
   return 0.45;
 }
 
@@ -86,7 +86,7 @@ export function extractEpisodeAnnotations({ meta, script, brief }) {
       ? Number(metaChapters[ci + 1]?.startSec) || 0
       : totalDur;
     const chEnd = ci + 1 < metaChapters.length
-      ? Math.max(chStart, nextStart - 1.2)
+      ? Math.max(chStart, nextStart - 1.7)
       : Math.max(chStart, nextStart);
     const chSpan = Math.max(0, chEnd - chStart);
 

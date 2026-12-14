@@ -50,11 +50,11 @@ export const DEFAULT_SILENCE_ANOMALY_SEC = 1.35;
 export const DEFAULT_GEMINI_QUOTE_STYLE = 'calm, even, slightly slow, reading a document aloud';
 export const GAPS = {
   turn: 0.45,
-  quoteIn: 0.5,
-  quoteOut: 0.5,
+  quoteIn: 0.68,
+  quoteOut: 0.68,
   beat: 0.9,
   long: 1.3,
-  chapter: 1.2,
+  chapter: 1.7,
 };
 const LEGACY_GAPS = {
   turn: 0.28,

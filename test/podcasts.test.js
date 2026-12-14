@@ -72,6 +72,7 @@ import {
   validateProsodyText,
 } from '../server/podcast-prosody.js';
 import {
+  DEFAULT_MIX_PARAMS,
   exportBgmCompareClips,
   loadSoundLibrary,
   planEpisodeSoundDesign,
@@ -3884,6 +3885,246 @@ test('克制声音设计与混音管线（podcast-sound）：素材索引加载�
     });
     assert.ok(fs.existsSync(cmp.noBgmPath) && fs.statSync(cmp.noBgmPath).size > 5000);
     assert.ok(fs.existsSync(cmp.withBgmPath) && fs.statSync(cmp.withBgmPath).size > 5000);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('声音设计 P0 回归：修好 adelay+atrim 后跨相关偏移约 1.8s、片尾余韵约 3.8s、音效对齐触发词', () => {
+  const dir = tmp();
+  try {
+    const libDir = path.join(dir, 'sound-lib');
+    fs.mkdirSync(path.join(libDir, 'music'), { recursive: true });
+    fs.mkdirSync(path.join(libDir, 'sfx'), { recursive: true });
+
+    const mkTone = (out, durSec, freq, channels = 2) => {
+      execFileSync('ffmpeg', [
+        '-loglevel', 'error', '-y',
+        '-f', 'lavfi', '-t', String(durSec),
+        '-i', `sine=frequency=${freq}:sample_rate=44100`,
+        '-ar', '44100', '-ac', String(channels),
+        '-af', 'volume=0.18',
+        '-c:a', 'pcm_s16le', out,
+      ], { stdio: 'pipe' });
+    };
+    mkTone(path.join(libDir, 'music', 'intro.wav'), 12, 310);
+    mkTone(path.join(libDir, 'music', 'trans.wav'), 4, 440);
+    mkTone(path.join(libDir, 'music', 'bed_warm.wav'), 20, 210);
+    mkTone(path.join(libDir, 'music', 'outro.wav'), 15, 294);
+    mkTone(path.join(libDir, 'sfx', 'paper.wav'), 1.2, 3400);
+
+    fs.writeFileSync(path.join(libDir, 'index.json'), JSON.stringify({
+      version: 1,
+      items: [
+        { file: 'music/intro.wav', category: 'music', subType: 'intro', tags: { mood: ['温暖'], scene: ['片头'] }, durationSec: 12, source: { service: 'test', model: 'sine' }, prompt: '', createdAt: '2026-12-14', loopable: false },
+        { file: 'music/trans.wav', category: 'music', subType: 'transition', tags: { mood: ['克制'], scene: ['转场'] }, durationSec: 4, source: { service: 'test', model: 'sine' }, prompt: '', createdAt: '2026-12-14', loopable: false },
+        { file: 'music/bed_warm.wav', category: 'music', subType: 'bed', tags: { mood: ['温暖', '故事'], scene: ['故事铺底'] }, durationSec: 20, source: { service: 'test', model: 'sine' }, prompt: '', createdAt: '2026-12-14', loopable: true },
+        { file: 'music/outro.wav', category: 'music', subType: 'outro', tags: { mood: ['余韵'], scene: ['片尾'] }, durationSec: 15, source: { service: 'test', model: 'sine' }, prompt: '', createdAt: '2026-12-14', loopable: false },
+        { file: 'sfx/paper.wav', category: 'sfx', subType: 'action', tags: { mood: ['安静'], scene: ['翻纸', '报表'] }, durationSec: 1.2, source: { service: 'test', model: 'sine' }, prompt: '', createdAt: '2026-12-14', loopable: false },
+      ],
+    }, null, 2));
+
+    // 生成 45s 非周期单声道人声干轨夹具（与真实 voice-dry.wav 一致为 mono），在已知秒点放置脉冲段：
+    // 0.0-1.6s（开场导语）、6.0-8.5s、14.0-15.4s、22.0-25.5s（触发翻页音效的轮次）、33.0-36.0s、41.5-45.0s（末句）
+    const dryDurSec = 45;
+    const drySr = 44100;
+    const totalSamples = dryDurSec * drySr;
+    const pcm = Buffer.alloc(totalSamples * 2);
+    const bursts = [
+      [0.0, 1.6, 520],
+      [6.0, 8.5, 610],
+      [14.0, 15.4, 480],
+      [22.0, 25.5, 700],
+      [33.0, 36.0, 560],
+      [41.5, 45.0, 640],
+    ];
+    for (const [t0, t1, freq] of bursts) {
+      const i0 = Math.floor(t0 * drySr);
+      const i1 = Math.min(totalSamples, Math.floor(t1 * drySr));
+      for (let i = i0; i < i1; i += 1) {
+        const tt = i / drySr;
+        // 叠加双频调制确保跨相关包络尖锐唯一
+        const env = 0.7 + 0.3 * Math.sin(2 * Math.PI * 3.5 * (tt - t0));
+        const val = Math.round(0.28 * env * Math.sin(2 * Math.PI * freq * tt) * 32767);
+        pcm.writeInt16LE(val, i * 2);
+      }
+    }
+    const dryRaw = path.join(dir, 'dry.s16');
+    const dryWav = path.join(dir, 'dry.wav');
+    fs.writeFileSync(dryRaw, pcm);
+    execFileSync('ffmpeg', [
+      '-loglevel', 'error', '-y',
+      '-f', 's16le', '-ar', String(drySr), '-ac', '1', '-i', dryRaw,
+      '-c:a', 'pcm_s16le', dryWav,
+    ], { stdio: 'pipe' });
+
+    const lib = loadSoundLibrary(libDir);
+    const triggerTurnRawSec = 22.0;
+    const plan = planEpisodeSoundDesign({
+      chapters: [
+        {
+          title: '一',
+          turns: [
+            { speaker: 'A', text: '开场导语。', kind: 'intro' },
+            { speaker: 'A', text: '打开报表一看，数字不对劲。', kind: 'hook' },
+          ],
+        },
+        {
+          title: '二',
+          turns: [
+            { speaker: 'A', text: '展开机制。' },
+            { speaker: 'A', text: '带走一句话。', kind: 'takeaway' },
+          ],
+        },
+      ],
+      chapterTimestamps: [{ title: '一', startSec: 0 }, { title: '二', startSec: 32 }],
+      turnTimings: [[0, triggerTurnRawSec], [32, 39]],
+      durationSec: dryDurSec,
+      domain: '管理',
+      form: 'case',
+      library: lib,
+    });
+    assert.equal(plan.introLeadSec, 1.8);
+    assert.equal(plan.sfxCues.length, 1);
+    assert.equal(plan.sfxCues[0].role, 'sfx_paper');
+    // 新默认：音效对齐到触发句起播前停顿处（-0.18s），动作音效电平落在 -13 ~ -15 dB
+    assert.equal(plan.sfxCues[0].startSec, Number((triggerTurnRawSec + plan.introLeadSec - DEFAULT_MIX_PARAMS.sfxLeadSec).toFixed(2)));
+    assert.ok(plan.sfxCues[0].gainDb <= -13 && plan.sfxCues[0].gainDb >= -15, `动作音效电平应在 -13~-15 dB，实际 ${plan.sfxCues[0].gainDb}`);
+    // 新默认：铺底 -17.5 dB / 淡出 3.0s / 浅缓侧链 / 人声 EQ / 停顿放宽
+    assert.equal(DEFAULT_MIX_PARAMS.bedGainDb, -17.5);
+    assert.equal(DEFAULT_MIX_PARAMS.bedFadeOutSec, 3.0);
+    assert.equal(DEFAULT_MIX_PARAMS.duckThreshold, 0.055);
+    assert.equal(DEFAULT_MIX_PARAMS.duckRatio, 1.7);
+    assert.equal(DEFAULT_MIX_PARAMS.duckAttackMs, 35);
+    assert.equal(DEFAULT_MIX_PARAMS.duckReleaseMs, 1000);
+    assert.equal(DEFAULT_MIX_PARAMS.voiceDeMudDb, -1.5);
+    assert.equal(DEFAULT_MIX_PARAMS.voicePresenceDb, 1.8);
+    assert.ok(GAPS.quoteIn >= 0.65 && GAPS.quoteIn <= 0.7 && GAPS.quoteOut >= 0.65 && GAPS.quoteOut <= 0.7);
+    assert.ok(GAPS.chapter >= 1.6 && GAPS.chapter <= 1.8);
+
+    const outM4a = path.join(dir, 'mixed.m4a');
+    const rendered = renderSoundDesignMix({
+      dryVoicePath: dryWav,
+      outputPath: outM4a,
+      plan,
+      workDir: dir,
+      ffmpegBin: 'ffmpeg',
+      format: 'm4a',
+    });
+
+    // 解码为 8kHz 单声道 Float32 做快速包络跨相关与能量实测
+    const decodeMono8k = (filePath) => {
+      const buf = execFileSync('ffmpeg', [
+        '-loglevel', 'error', '-i', filePath,
+        '-ar', '8000', '-ac', '1', '-f', 'f32le', 'pipe:1',
+      ], { maxBuffer: 64 * 1024 * 1024 });
+      return new Float32Array(buf.buffer, buf.byteOffset, Math.floor(buf.byteLength / 4));
+    };
+    const env10ms = (samples) => {
+      const hop = 80; // 10ms @ 8kHz
+      const n = Math.floor(samples.length / hop);
+      const out = new Float32Array(n);
+      for (let i = 0; i < n; i += 1) {
+        let sum = 0;
+        const off = i * hop;
+        for (let j = 0; j < hop; j += 1) {
+          const v = samples[off + j];
+          sum += v * v;
+        }
+        out[i] = Math.sqrt(sum / hop);
+      }
+      return out;
+    };
+
+    const dryEnv = env10ms(decodeMono8k(dryWav));
+    const mixSamples = decodeMono8k(outM4a);
+    const mixEnv = env10ms(mixSamples);
+    const voiceEnv = env10ms(decodeMono8k(rendered.voiceStem));
+    const sfxEnv = env10ms(decodeMono8k(rendered.sfxStem));
+
+    // 1. 跨相关偏移实测（干声 vs 终混成品 .m4a）：必须在 1.8s ± 0.08s
+    let bestLag = 0;
+    let bestCorr = -Infinity;
+    for (let lag = 0; lag <= 350; lag += 1) {
+      const len = Math.min(dryEnv.length, mixEnv.length - lag);
+      if (len < 100) break;
+      let dot = 0;
+      let na = 0;
+      let nb = 0;
+      for (let i = 0; i < len; i += 1) {
+        const a = dryEnv[i];
+        const b = mixEnv[i + lag];
+        dot += a * b;
+        na += a * a;
+        nb += b * b;
+      }
+      const c = dot / (Math.sqrt(na * nb) + 1e-12);
+      if (c > bestCorr) {
+        bestCorr = c;
+        bestLag = lag;
+      }
+    }
+    const measuredShiftSec = bestLag * 0.01;
+    assert.ok(
+      Math.abs(measuredShiftSec - 1.8) <= 0.08 && bestCorr >= 0.85,
+      `终混成品相对干声的跨相关偏移应约 1.8s（实测 ${measuredShiftSec.toFixed(2)}s，corr=${bestCorr.toFixed(3)}）`,
+    );
+
+    // 2. 片尾余韵实测约 3.8s：总时长 = 45 + 1.8 + 3.8 = 50.6s，末句在 ~46.8s 结束，余韵段仍有片尾乐
+    const mixDurSec = mixSamples.length / 8000;
+    assert.ok(
+      Math.abs(mixDurSec - (dryDurSec + 1.8 + 3.8)) <= 0.25,
+      `成片总时长应含 1.8s 片头 + 3.8s 片尾余韵（预期 50.6s，实测 ${mixDurSec.toFixed(2)}s）`,
+    );
+    let lastVoiceFrame = -1;
+    for (let i = voiceEnv.length - 1; i >= 0; i -= 1) {
+      if (voiceEnv[i] > 0.015) {
+        lastVoiceFrame = i;
+        break;
+      }
+    }
+    const tailAfterVoiceSec = mixDurSec - (lastVoiceFrame * 0.01);
+    assert.ok(
+      Math.abs(tailAfterVoiceSec - 3.8) <= 0.25,
+      `人声末句后片尾余韵应约 3.8s（实测 ${tailAfterVoiceSec.toFixed(2)}s）`,
+    );
+    // 余韵段 [lastVoice + 0.4s .. mixDur - 0.6s] 应有明显片尾音乐电平（>-36 dBFS）
+    const tailStart = Math.min(mixEnv.length - 1, lastVoiceFrame + 40);
+    const tailEnd = Math.max(tailStart + 1, mixEnv.length - 60);
+    let tailSumSq = 0;
+    for (let i = tailStart; i < tailEnd; i += 1) tailSumSq += mixEnv[i] * mixEnv[i];
+    const tailDb = 20 * Math.log10(Math.sqrt(tailSumSq / (tailEnd - tailStart)) + 1e-12);
+    assert.ok(tailDb > -36, `片尾 3.8s 余韵段应有可听音乐（实测 ${tailDb.toFixed(1)} dBFS）`);
+
+    // 3. 音效对齐句前停顿实测：触发轮在 voiceStem 中起声点应约 22.0 + 1.8 = 23.8s，音效起声点应提前约 0.18s 落在句前停顿处
+    let triggerVoiceOnset = -1;
+    for (let i = 2000; i < Math.min(voiceEnv.length, 2600); i += 1) {
+      if (voiceEnv[i] > 0.015) {
+        triggerVoiceOnset = i * 0.01;
+        break;
+      }
+    }
+    let sfxOnset = -1;
+    for (let i = 0; i < sfxEnv.length; i += 1) {
+      if (sfxEnv[i] > 0.004) {
+        sfxOnset = i * 0.01;
+        break;
+      }
+    }
+    assert.ok(
+      Math.abs(triggerVoiceOnset - (triggerTurnRawSec + 1.8)) <= 0.1,
+      `触发轮在 voiceStem 中起声点应约 23.8s（实测 ${triggerVoiceOnset.toFixed(2)}s）`,
+    );
+    assert.ok(
+      Math.abs((triggerVoiceOnset - sfxOnset) - DEFAULT_MIX_PARAMS.sfxLeadSec) <= 0.12,
+      `音效起声应对齐句前停顿（提前约 ${DEFAULT_MIX_PARAMS.sfxLeadSec}s，实测 voice=${triggerVoiceOnset.toFixed(2)}s，sfx=${sfxOnset.toFixed(2)}s）`,
+    );
+    // 4. 停顿处保持真安静、不垫空气底噪：无 BGM 区间 [18.0s .. 21.0s] 内终混成品应保持静音（<-65 dBFS）
+    let quietSumSq = 0;
+    for (let i = 1800; i < 2100; i += 1) quietSumSq += mixEnv[i] * mixEnv[i];
+    const quietDb = 20 * Math.log10(Math.sqrt(quietSumSq / 300) + 1e-12);
+    assert.ok(quietDb < -65, `无音乐停顿处应保持真安静、不垫空气底噪（实测 ${quietDb.toFixed(1)} dBFS）`);
+    assert.equal(rendered.mixSummary.params.voiceEq, '250Hz -1.5dB / 3200Hz +1.8dB');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
