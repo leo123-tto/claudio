@@ -18,6 +18,18 @@ const PAUSE_TOKEN_PLACEHOLDER = '\uE000';
 const PAUSE_TAG_RE = /\[(?:pause|停顿|停一下)\]/gi;
 const CJK_RE = /[\u4e00-\u9fff\u3400-\u4dbf]/;
 const CHAR_CHECK_STRIP_RE = /[\s\u3000.,，。！？!?;；:：、'"“”‘’「」『』《》〈〉（）()[\]【】—–\-…·~～/\\|]+/g;
+const NUM_SEP_PROTECT_MAP = new Map([
+  ['.', '\uE010'],
+  [':', '\uE011'],
+  ['：', '\uE012'],
+  ['/', '\uE013'],
+  ['-', '\uE014'],
+  [',', '\uE015'],
+  ['，', '\uE016'],
+  ['、', '\uE017'],
+]);
+const NUM_SEP_RESTORE_MAP = new Map([...NUM_SEP_PROTECT_MAP.entries()].map(([k, v]) => [v, k]));
+const NUM_TOKEN_RE = /\d+(?:[.:：/\-,，、]\d+)*/g;
 
 export function spokenCharLen(text) {
   const clean = String(text || '').replace(PAUSE_TAG_RE, '');
@@ -35,16 +47,25 @@ function countCjk(text) {
   return m ? m.length : 0;
 }
 
-// 严格字面一致性基准：剥离所有标点、空白、[pause] 以及可能残留的尖括号标记，只留文字与数字/字母（大小写不敏感）。
+// 提取原文/候选文本中所有数字串（保留数字两侧的 . : ： / - , ， 、，且不剥空白与标记，防拆分合并数字）。
+export function extractNumericTokens(text) {
+  const cleaned = String(text || '').replace(/<\/?[A-Za-z][^>]*>/g, '');
+  return cleaned.match(NUM_TOKEN_RE) || [];
+}
+
+// 严格字面一致性基准：剥离一般标点、空白、[pause] 以及尖括号标记，但保留数字两侧的 . : ： / - , ， 、。
 export function canonicalSpeechChars(text) {
-  return String(text || '')
+  const protectedNums = String(text || '')
     .replace(/<\/?[A-Za-z][^>]*>/g, '')
     .replace(PAUSE_TAG_RE, '')
+    .replace(/(?<=\d)([.:：/\-,，、])(?=\d)/g, (_, sep) => NUM_SEP_PROTECT_MAP.get(sep) || sep);
+  return protectedNums
     .replace(CHAR_CHECK_STRIP_RE, '')
+    .replace(/[\uE010-\uE017]/g, (tok) => NUM_SEP_RESTORE_MAP.get(tok) || '')
     .toLowerCase();
 }
 
-// 校验模型产出的朗读断句稿 ttsText 与原台词 text 是否一字不差（只允许标点/空白/[pause] 变化）。
+// 校验模型产出的朗读断句稿 ttsText 与原台词 text 是否一字不差（只允许非数字内标点/空白/[pause] 变化，数字串必须逐个完全一致）。
 export function validateProsodyText(originalText, candidateText) {
   const orig = String(originalText || '').trim();
   const cand = String(candidateText || '').trim();
@@ -54,6 +75,11 @@ export function validateProsodyText(originalText, candidateText) {
   const strippedOtherBrackets = cand.replace(PAUSE_TAG_RE, '');
   if (/[[［【][^\]］】]*[\]］】]/.test(strippedOtherBrackets)) {
     return { ok: false, reason: 'disallowed_bracket_tag' };
+  }
+  const origNums = extractNumericTokens(orig);
+  const candNums = extractNumericTokens(cand);
+  if (origNums.length !== candNums.length || origNums.some((n, i) => n !== candNums[i])) {
+    return { ok: false, reason: 'number_mismatch' };
   }
   if (canonicalSpeechChars(orig) !== canonicalSpeechChars(cand)) {
     return { ok: false, reason: 'text_mismatch' };
@@ -83,9 +109,9 @@ function removeHarmfulBaCommas(text) {
   );
 }
 
-// 对超过 16 个汉字且完全没有内部标点的长分句，在安全意群边界补一个逗号（绝不在词中间切）。
-const SAFE_AFTER_BOUNDARY_RE = /(?:的时候|以后|之后|之前|之后呢|来说|而言|里面|当中|上面|下面|当中|时|里|后|前|上|下|中)/g;
-const SAFE_BEFORE_BOUNDARY_RE = /(?:但是|可是|然而|所以|因此|而是|并且|而且|然后|接着|反而|其实|因为|如果|只要|只有|不过|否则|结果|最后|其实|同时|另外|也就是说|换句话说)/g;
+// 对超过 16 个汉字且完全没有内部标点的长分句，只在明确的多字意群边界补一个逗号（绝不使用单字边界，避免把「上市 / 后来 / 下午班 / 中层 / 克里斯」等词从中间劈开）。
+const SAFE_AFTER_BOUNDARY_RE = /(?:的时候|以后|之后呢|之后|之前|来说|而言|里面|当中|上面|下面|以内|以外|期间)/g;
+const SAFE_BEFORE_BOUNDARY_RE = /(?:但是|可是|然而|所以|因此|而是|并且|而且|然后|接着|反而|其实|因为|如果|只要|只有|不过|否则|结果|最后|同时|另外|也就是说|换句话说)/g;
 
 function insertSenseCommaInLongClause(clause) {
   const cjkTotal = countCjk(clause);
@@ -114,12 +140,7 @@ function insertSenseCommaInLongClause(clause) {
     addCandidate(m.index, 3);
   }
   for (const m of clause.matchAll(SAFE_AFTER_BOUNDARY_RE)) {
-    const end = m.index + m[0].length;
-    // 「里/后/前/上/下/中/时」单字容易落在复合词内部，只匹配多字边界词，或后面不是「面/边/头/间/期/天/年/日/度/心/力/方/国/文」
-    if (m[0].length === 1 && /^[面边头间期天年日度心力方国文内外部]/.test(clause.slice(end))) {
-      continue;
-    }
-    addCandidate(end, m[0].length >= 2 ? 2.5 : 1.5);
+    addCandidate(m.index + m[0].length, 2.5);
   }
 
   if (!candidates.length) return clause;

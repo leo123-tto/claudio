@@ -10,6 +10,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import { config } from '../server/config.js';
 import { createPodcastStore } from '../server/podcasts.js';
@@ -42,7 +43,7 @@ import { computeChaptersSha256, parseGeminiVoiceSpec, synthesizeEpisodeAudio } f
 
 let currentStage = '初始化';
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   const args = {
     next: false,
     topicId: '',
@@ -58,6 +59,7 @@ function parseArgs(argv) {
     tts: 'pc5090',
     allowCloudTtsDemo: false,
     noProsody: false,
+    soundDesignExplicit: false,
     noSoundDesign: false,
     soundLibDir: '',
     exportCompareDir: '',
@@ -86,6 +88,7 @@ function parseArgs(argv) {
     else if (a === '--tts' && argv[i + 1]) args.tts = argv[++i];
     else if (a === '--allow-cloud-tts-demo') args.allowCloudTtsDemo = true;
     else if (a === '--no-prosody') args.noProsody = true;
+    else if (a === '--sound-design') args.soundDesignExplicit = true;
     else if (a === '--no-sound-design') args.noSoundDesign = true;
     else if (a === '--sound-lib' && argv[i + 1]) args.soundLibDir = argv[++i];
     else if (a === '--export-bgm-compare' && argv[i + 1]) args.exportCompareDir = argv[++i];
@@ -103,7 +106,7 @@ function parseArgs(argv) {
         '  node scripts/generate-podcast.mjs --topic-id <id> [--id <epId>] [--private] [--no-mark-topic] [--title-prefix "..."] [--sound-lib <dir>] [--export-bgm-compare <dir>] [--no-cache]',
         '  node scripts/generate-podcast.mjs --topic-id <id> --id <epId> --script <script.json> --brief <brief.json> [--dry-run] [--quote-voice voice|narrator]',
         '  node scripts/generate-podcast.mjs --input <podcasts/inbox/内文件|https://...> [--title "..."] [--tts pc5090]',
-        '  node scripts/generate-podcast.mjs --revoice <episodeId> [--quote-voice voice|narrator] [--sound-lib <dir>] [--no-sound-design] [--data-dir <dir>]',
+        '  node scripts/generate-podcast.mjs --revoice <episodeId> [--private] [--quote-voice voice|narrator] [--sound-design] [--sound-lib <dir>] [--no-sound-design] [--data-dir <dir>]',
         '  node scripts/generate-podcast.mjs --check <episodeId> [--data-dir <dir>]',
       ].join('\n'));
       process.exit(0);
@@ -128,9 +131,46 @@ function recordTtsFallbackAlert(episodeId, ttsRes) {
   log(`配音模型回退告警已写入：${alert.file} -> ${alert.line}`);
 }
 
-function applyPrePublishContentCheck({ episode, script, podcastsDir, writeAlert = true }) {
+export function resolvePublicPublishFlag({
+  privateOnly = false,
+  allowCloudTtsDemo = false,
+  existingPublicPublish = undefined,
+  isRevoice = false,
+} = {}) {
+  if (privateOnly || allowCloudTtsDemo) return false;
+  if (isRevoice) return existingPublicPublish === false ? false : true;
+  return true;
+}
+
+export function resolveRevoiceSoundDesign({ soundDesignExplicit = false, noSoundDesign = false } = {}) {
+  // --revoice 重配旧期默认关闭声音设计，避免改动既有上线期听感与章节时间戳；需要时显式传 --sound-design 开启
+  return Boolean(soundDesignExplicit && !noSoundDesign);
+}
+
+export function assertCloudDemoTargetSafe({
+  allowCloudTtsDemo = false,
+  isRevoice = false,
+  episodeId = '',
+  exists = false,
+} = {}) {
+  if (!allowCloudTtsDemo) return;
+  if (isRevoice) {
+    throw Object.assign(
+      new Error(`--allow-cloud-tts-demo 仅限新建私有试音 demo，禁止 --revoice 覆盖已有期数：${episodeId}`),
+      { code: 'PODCAST_CLOUD_DEMO_OVERWRITE' },
+    );
+  }
+  if (exists) {
+    throw Object.assign(
+      new Error(`--allow-cloud-tts-demo 仅限新建私有试音 demo，禁止覆盖已有期数：${episodeId}；请用 --id 指定新编号`),
+      { code: 'PODCAST_CLOUD_DEMO_OVERWRITE' },
+    );
+  }
+}
+
+export function applyPrePublishContentCheck({ episode, script, podcastsDir, writeAlert = true }) {
   const scan = scanPodcastContent({ episode, script, dir: podcastsDir });
-  episode.publicPublish = true;
+  // 只写 contentCheck，绝不覆盖调用方已定好的 episode.publicPublish（防止 --revoice 把私人期变成公开）
   episode.contentCheck = {
     passed: scan.passed,
     warnOnly: true,
@@ -292,42 +332,47 @@ async function main() {
   }
 
   const releaseLock = acquireRunLock(path.join(podcastsDir, '.generate.lock'));
-
-  const queue = createTopicQueue({ dir: podcastsDir });
-  const profile = loadPodcastProfile({ dir: podcastsDir });
-  const budget = createBudgetGuard({ dir: podcastsDir });
-  const quoteVoice = args.quoteVoice || (process.env.PODCAST_QUOTE_VOICE === 'narrator' ? 'narrator' : 'voice');
-  const effectiveVoiceA = process.env.PODCAST_VOICE_A || profile.voices?.voiceA || 'claudio';
-  const effectiveVoiceB = quoteVoice === 'narrator' ? '' : (process.env.PODCAST_VOICE_B || profile.voices?.voiceB || '');
-  const needsGeminiVoice = args.tts === 'gemini'
-    || Boolean(parseGeminiVoiceSpec(effectiveVoiceA))
-    || Boolean(parseGeminiVoiceSpec(effectiveVoiceB));
-  if (needsGeminiVoice && !args.allowCloudTtsDemo) {
-    throw Object.assign(
-      new Error(`听讲成片配音固定走 5090 Fish Drama 3（当前配置触发云端 TTS：tts=${args.tts}, voiceA=${effectiveVoiceA}, voiceB=${effectiveVoiceB}）；云端 TTS 仅限 demo/参考音，如需显式调试请加 --allow-cloud-tts-demo`),
-      { code: 'PODCAST_CLOUD_TTS_DISABLED' },
-    );
-  }
-  const enforceLocal5090 = !args.allowCloudTtsDemo;
-  const soundDesignEnabled = !args.noSoundDesign && process.env.PODCAST_SOUND_DESIGN !== '0';
-  const isManualScript = Boolean(args.scriptPath && args.briefPath);
-  const skipGeminiKey = (args.revoice && !needsGeminiVoice)
-    || (isManualScript && (args.dryRun || !needsGeminiVoice));
-  const apiKey = skipGeminiKey ? '' : readGeminiApiKey();
-
-  const today = beijingDateStr();
-  const isManualInput = Boolean(args.input);
-  const kind = isManualInput ? 'manual' : 'knowledge';
-
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claudio-podcast-'));
   let researchUsd = 0;
   let scriptUsd = 0;
   let ttsUsd = 0;
 
   try {
+    const queue = createTopicQueue({ dir: podcastsDir });
+    const profile = loadPodcastProfile({ dir: podcastsDir });
+    const budget = createBudgetGuard({ dir: podcastsDir });
+    const quoteVoice = args.quoteVoice || (process.env.PODCAST_QUOTE_VOICE === 'narrator' ? 'narrator' : 'voice');
+    const effectiveVoiceA = process.env.PODCAST_VOICE_A || profile.voices?.voiceA || 'claudio';
+    const effectiveVoiceB = quoteVoice === 'narrator' ? '' : (process.env.PODCAST_VOICE_B || profile.voices?.voiceB || '');
+    const needsGeminiVoice = args.tts === 'gemini'
+      || Boolean(parseGeminiVoiceSpec(effectiveVoiceA))
+      || Boolean(parseGeminiVoiceSpec(effectiveVoiceB));
+    if (needsGeminiVoice && !args.allowCloudTtsDemo) {
+      throw Object.assign(
+        new Error(`听讲成片配音固定走 5090 Fish Drama 3（当前配置触发云端 TTS：tts=${args.tts}, voiceA=${effectiveVoiceA}, voiceB=${effectiveVoiceB}）；云端 TTS 仅限 demo/参考音，如需显式调试请加 --allow-cloud-tts-demo`),
+        { code: 'PODCAST_CLOUD_TTS_DISABLED' },
+      );
+    }
+    const enforceLocal5090 = !args.allowCloudTtsDemo;
+    const soundDesignEnabled = !args.noSoundDesign && (args.soundDesignExplicit || process.env.PODCAST_SOUND_DESIGN !== '0');
+    const isManualScript = Boolean(args.scriptPath && args.briefPath);
+    const skipGeminiKey = (args.revoice && !needsGeminiVoice)
+      || (isManualScript && (args.dryRun || !needsGeminiVoice));
+    const apiKey = skipGeminiKey ? '' : readGeminiApiKey();
+
+    const today = beijingDateStr();
+    const isManualInput = Boolean(args.input);
+    const kind = isManualInput ? 'manual' : 'knowledge';
+
     // 已有期数重配音模式：直接读盘上 script.json + episode.json，不重写稿、不花写稿费
     if (args.revoice) {
       currentStage = '重配音频';
+      assertCloudDemoTargetSafe({
+        allowCloudTtsDemo: args.allowCloudTtsDemo,
+        isRevoice: true,
+        episodeId: args.revoice,
+        exists: true,
+      });
       const existing = store.get(args.revoice);
       if (!existing) throw new Error(`找不到要重配的听讲期数：${args.revoice}`);
       const scriptFile = path.join(podcastsDir, existing.id, existing.scriptFile || 'script.json');
@@ -341,8 +386,9 @@ async function main() {
       const scriptFormatVersion = Number(savedScript.formatVersion || existing.formatVersion || 0);
       const effectiveRevoiceQuote = args.quoteVoice || existing.quoteVoice || quoteVoice;
       const expectedSha = computeChaptersSha256(savedScript.chapters);
+      const revoiceSoundDesign = resolveRevoiceSoundDesign(args);
 
-      log(`重配模式：复用 ${existing.id}《${existing.title}》既有台词（${savedScript.chapters.length} 章，formatVersion=${scriptFormatVersion || 'legacy'}，quoteVoice=${effectiveRevoiceQuote}），不重写稿`);
+      log(`重配模式：复用 ${existing.id}《${existing.title}》既有台词（${savedScript.chapters.length} 章，formatVersion=${scriptFormatVersion || 'legacy'}，quoteVoice=${effectiveRevoiceQuote}，soundDesign=${revoiceSoundDesign}），不重写稿`);
       const finalAudioTmp = path.join(workDir, `episode.${String(process.env.PODCAST_AUDIO_FORMAT || 'm4a').toLowerCase() === 'mp3' ? 'mp3' : 'm4a'}`);
       const ttsRes = await synthesizeEpisodeAudio({
         chapters: savedScript.chapters,
@@ -353,7 +399,7 @@ async function main() {
         quoteVoice: effectiveRevoiceQuote,
         ttsMode: args.tts,
         enforceLocal5090,
-        soundDesign: soundDesignEnabled,
+        soundDesign: revoiceSoundDesign,
         soundLibDir: args.soundLibDir,
         domain: existing.domain || '',
         form: existing.form || '',
@@ -375,11 +421,23 @@ async function main() {
         progress: _omitProgress,
         quotes: _omitQuotes,
         hostNotes: _omitHostNotes,
+        soundDesign: _omitPrevSoundDesign,
         ...prevMeta
       } = existing;
+      const {
+        soundDesign: _omitPrevScriptSoundDesign,
+        ...prevScriptRest
+      } = savedScript;
+      const nextPublicPublish = resolvePublicPublishFlag({
+        privateOnly: args.privateOnly,
+        allowCloudTtsDemo: args.allowCloudTtsDemo,
+        existingPublicPublish: existing.publicPublish,
+        isRevoice: true,
+      });
       const updatedEpisode = {
         ...prevMeta,
         ...(scriptFormatVersion >= 3 ? { formatVersion: scriptFormatVersion, quoteVoice: effectiveRevoiceQuote, scriptSha256: expectedSha } : {}),
+        publicPublish: nextPublicPublish,
         durationSec: ttsRes.durationSec,
         ttsProvider: ttsRes.ttsProvider,
         voices: ttsRes.voices,
@@ -388,7 +446,7 @@ async function main() {
         revoicedAt: new Date().toISOString(),
       };
       const updatedScript = {
-        ...savedScript,
+        ...prevScriptRest,
         chapters: attachTurnTimings(savedScript.chapters, ttsRes.turnTimings).map((ch, idx) => ({
           ...ch,
           title: ttsRes.chapters[idx]?.title || ch.title,
@@ -399,6 +457,9 @@ async function main() {
         revoicedAt: updatedEpisode.revoicedAt,
       };
       applyPrePublishContentCheck({ episode: updatedEpisode, script: updatedScript, podcastsDir });
+      if (updatedEpisode.publicPublish === false) {
+        log('重配保留/启用私有标志（publicPublish=false），不对公用版暴露');
+      }
       const prevAudioFile = store.audioPath(existing.id);
       if (prevAudioFile && fs.existsSync(prevAudioFile)) {
         const archiveDir = path.join(podcastsDir, '_archive');
@@ -436,6 +497,12 @@ async function main() {
     if (isManualInput) {
       currentStage = '读取公开输入';
       const episodeId = args.id || `${today}-manual-${Date.now().toString(36).slice(-5)}`;
+      assertCloudDemoTargetSafe({
+        allowCloudTtsDemo: args.allowCloudTtsDemo,
+        isRevoice: false,
+        episodeId,
+        exists: Boolean(store.get(episodeId)),
+      });
       log(`步骤 1/4：读取公开输入（${args.input}）`);
       const loaded = await loadPublicInput(args.input, { inboxDir: path.join(podcastsDir, 'inbox') });
       const sourceText = loaded.sourceText;
@@ -498,6 +565,11 @@ async function main() {
         id: episodeId,
         date: existingPrev?.date || today,
         kind: 'manual',
+        publicPublish: resolvePublicPublishFlag({
+          privateOnly: args.privateOnly,
+          allowCloudTtsDemo: args.allowCloudTtsDemo,
+          isRevoice: false,
+        }),
         ...(args.domain ? { domain: args.domain } : {}),
         title: script.title,
         summary: script.summary,
@@ -562,6 +634,12 @@ async function main() {
     }
     const domain = topic.domain;
     const episodeId = args.id || `${today}-${topic.id}`;
+    assertCloudDemoTargetSafe({
+      allowCloudTtsDemo: args.allowCloudTtsDemo,
+      isRevoice: false,
+      episodeId,
+      exists: Boolean(store.get(episodeId)),
+    });
     const draftFile = path.join(podcastsDir, '.drafts', `topic-${topic.id}.script.json`);
     const extraBans = loadExtraLintBans({ dir: podcastsDir });
 
@@ -875,6 +953,11 @@ async function main() {
       topicId: topic.id,
       title: displayTitle,
       summary: script.summary,
+      publicPublish: resolvePublicPublishFlag({
+        privateOnly: args.privateOnly,
+        allowCloudTtsDemo: args.allowCloudTtsDemo,
+        isRevoice: false,
+      }),
       durationSec: ttsRes.durationSec,
       ttsProvider: ttsRes.ttsProvider,
       voices: ttsRes.voices,
@@ -918,9 +1001,10 @@ async function main() {
       script: fullScriptPayload,
       podcastsDir,
     });
-    if (args.privateOnly) {
-      episodePayload.publicPublish = false;
-      log('已启用 --private：本期仅个人版可见，不对公用版暴露');
+    if (episodePayload.publicPublish === false) {
+      log(args.allowCloudTtsDemo
+        ? '已启用 --allow-cloud-tts-demo：强制私有（publicPublish=false），不对公用版暴露且不改课程表'
+        : '已启用 --private：本期仅个人版可见，不对公用版暴露');
     }
     if (existingPrev) {
       archiveExistingEpisodeDir(podcastsDir, episodeId, 'pre-rewrite');
@@ -933,7 +1017,7 @@ async function main() {
     });
     if (existingPrev) store.resetProgressForUpdate(saved.id, saved.revoicedAt);
     fs.rmSync(draftFile, { force: true });
-    if (!args.noMarkTopic && !args.privateOnly) {
+    if (!args.noMarkTopic && !args.privateOnly && !args.allowCloudTtsDemo) {
       queue.markStatus(topic.id, 'done', { episodeId: saved.id });
     } else {
       log(`已跳过课程表状态改写（保留 ${topic.id} 原状态不变）`);
@@ -956,17 +1040,20 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  let rawKey = '';
-  try { rawKey = readGeminiApiKey(); } catch { /* ignore */ }
-  const msg = redactKey(error?.message || String(error), rawKey);
-  console.error(`[podcast error] [${currentStage}] ${msg}`);
-  // 任何生成或配音失败都在巡检日志写一行「问题」，主题用「听讲生成」并带失败所在步骤
-  try {
-    const alert = appendMorningAlert({ status: '问题', topic: '听讲生成', message: `[${currentStage}] ${msg}` });
-    console.error(`[podcast alert] ${alert.file}: ${alert.line}`);
-  } catch (alertErr) {
-    console.error(`[podcast alert-error] ${alertErr?.message || alertErr}`);
-  }
-  process.exit(1);
-});
+const isMain = Boolean(process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url));
+if (isMain) {
+  main().catch((error) => {
+    let rawKey = '';
+    try { rawKey = readGeminiApiKey(); } catch { /* ignore */ }
+    const msg = redactKey(error?.message || String(error), rawKey);
+    console.error(`[podcast error] [${currentStage}] ${msg}`);
+    // 任何生成或配音失败都在巡检日志写一行「问题」，主题用「听讲生成」并带失败所在步骤
+    try {
+      const alert = appendMorningAlert({ status: '问题', topic: '听讲生成', message: `[${currentStage}] ${msg}` });
+      console.error(`[podcast alert] ${alert.file}: ${alert.line}`);
+    } catch (alertErr) {
+      console.error(`[podcast alert-error] ${alertErr?.message || alertErr}`);
+    }
+    process.exit(1);
+  });
+}

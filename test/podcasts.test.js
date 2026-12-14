@@ -15,6 +15,8 @@ import {
   extractEpisodeAnnotations,
   mountPodcastRoutes,
   toPublicEpisode,
+  V3_GLOSSARY_MAX,
+  V3_GLOSSARY_MIN,
   validateEpisode,
 } from '../server/podcasts.js';
 import {
@@ -64,6 +66,7 @@ import {
 } from '../server/podcast-lint.js';
 import {
   annotateScriptProsody,
+  extractNumericTokens,
   prepareSpokenTextForDrama3,
   splitSpokenTextForDrama3,
   validateProsodyText,
@@ -116,11 +119,19 @@ import {
   parseGeminiVoiceSpec,
   resolvePc5090Lead,
   resolvePc5090Voices,
+  resolveValidatedSpokenText,
   splitTextForPc5090,
   synthesizeEpisodeAudio,
   waitForPc5090,
   yieldToDjIfBusy,
 } from '../server/podcast-tts.js';
+import {
+  applyPrePublishContentCheck,
+  assertCloudDemoTargetSafe,
+  parseArgs as parseGenerateArgs,
+  resolvePublicPublishFlag,
+  resolveRevoiceSoundDesign,
+} from '../scripts/generate-podcast.mjs';
 import { createPublicApp } from '../server/public/app.js';
 import { createMemberStore, parseVaultKey } from '../server/public/members.js';
 import {
@@ -3700,9 +3711,18 @@ test('听讲新版质量闸门（L5 统计行话 / L6 导语与领域点题 / L1
   sJargon.chapters[1].turns[1].text = '论文用回归模型跑了中介作用，结果显著正相关。';
   assert.ok(lintScript(sJargon, fx.brief, baseOpts).errors.some((e) => e.startsWith('L5') && e.includes('统计黑话')));
 
-  // 4. L11：名词卡超 4 个拦截
+  // 4. L11：名词卡统一上限（2–5 张，5 张给软告警、6 张硬拦截）
+  const sFiveTerms = clone();
+  sFiveTerms.glossary.push({ term: '阶段隔离', en: 'Stage Five', definition: '第五张名词卡。' });
+  const fiveRes = lintScript(sFiveTerms, fx.brief, baseOpts);
+  assert.equal(fiveRes.ok, true, `5 张名词卡应兼容通过，实际：${fiveRes.errors.join(' | ')}`);
+  assert.ok(fiveRes.warnings.some((w) => w.startsWith('L11')));
+
   const sTooManyTerms = clone();
-  sTooManyTerms.glossary.push({ term: '多余概念', en: 'Extra', definition: '超出上限。' });
+  sTooManyTerms.glossary.push(
+    { term: '多余概念一', en: 'Extra One', definition: '第五张。' },
+    { term: '多余概念二', en: 'Extra Two', definition: '超出统一上限。' },
+  );
   assert.ok(lintScript(sTooManyTerms, fx.brief, baseOpts).errors.some((e) => e.startsWith('L11')));
 
   // 5. L14：非末章缺 chapter_wrap 拦截
@@ -3864,6 +3884,321 @@ test('克制声音设计与混音管线（podcast-sound）：素材索引加载�
     });
     assert.ok(fs.existsSync(cmp.noBgmPath) && fs.statSync(cmp.noBgmPath).size > 5000);
     assert.ok(fs.existsSync(cmp.withBgmPath) && fs.statSync(cmp.withBgmPath).size > 5000);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('评审回归 1&3&4：单字边界不再劈词、数字串逐字保真、合成前统一校验 ttsText 回退', () => {
+  // 1. 必须改 #3：反例单测（绝不能在 上/后/下/中/时/里 等单字边界把词劈开）
+  const mustNotSplit = [
+    ['那位研究者在一家上市本地医院做了整整三年调查', '上，市'],
+    ['这个结论到后来被很多别的研究反复验证过好几次', '后，来'],
+    ['护士们在自己的下午班结束前发现了这个问题隐患', '下，午'],
+    ['这些团队的中层干部在会上根本不敢轻易开口表态', '中，层'],
+    ['他从很小很小时候就一直在默默观察周围人的反应', '时，候'],
+    ['商学院荣休教授克里斯·阿吉里斯更直接点破了关键', '克里，斯'],
+  ];
+  for (const [sentence, forbiddenSplit] of mustNotSplit) {
+    const out = prepareSpokenTextForDrama3(sentence);
+    assert.equal(out.includes(forbiddenSplit), false, `不应劈词「${forbiddenSplit}」，实际：${out}`);
+  }
+  // 合法多字边界仍正常补逗
+  const multiBoundary = prepareSpokenTextForDrama3('在这个团队里面大家其实都愿意把真实想法说出来');
+  assert.ok(multiBoundary.includes('，'), `多字边界应能补逗：${multiBoundary}`);
+
+  // 2. 必须改 #4：逐字校验保住数字两侧的 . : / - , 、，拦住任意改数字/拆合数字
+  assert.deepEqual(extractNumericTokens('比例从3.5%涨到12%，10:30开会，第1、2章'), ['3.5', '12', '10:30', '1、2']);
+  const badNumericPairs = [
+    ['比例从3.5%涨到12%', '比例从35%涨到12%'],
+    ['10:30开会', '1030开会'],
+    ['有12个人', '有1、2个人'],
+    ['比例是3/4', '比例是34'],
+    ['日期是2026-12-14', '日期是20261214'],
+    ['大约1,200人参加', '大约1200人参加'],
+    ['有12个人', '有1 2个人'],
+    ['有12个人', '有1[pause]2个人'],
+  ];
+  for (const [orig, cand] of badNumericPairs) {
+    const res = validateProsodyText(orig, cand);
+    assert.equal(res.ok, false, `改数字必须拦截：${orig} -> ${cand}`);
+    assert.equal(res.reason, 'number_mismatch');
+  }
+  // 合法标点与 [pause] 不改数字时正常通过
+  assert.equal(
+    validateProsodyText('比例从3.5%涨到12%。下午10:30开会。', '比例从3.5%涨到12%，[pause]下午10:30开会。').ok,
+    true,
+  );
+
+  // 3. 建议改 #1：resolveValidatedSpokenText 与 normalizeScriptPayload 统一拦截不合格 ttsText 并回退原 text
+  let fallbackReason = '';
+  assert.equal(
+    resolveValidatedSpokenText(
+      { text: '比例从3.5%涨到12%。', ttsText: '比例从35%涨到12%。' },
+      { onFallback: (r) => { fallbackReason = r; } },
+    ),
+    '比例从3.5%涨到12%。',
+  );
+  assert.equal(fallbackReason, 'number_mismatch');
+  assert.equal(
+    resolveValidatedSpokenText({ text: '比例从3.5%涨到12%。', ttsText: '比例从3.5%涨到12%，[pause]' }),
+    '比例从3.5%涨到12%，[pause]',
+  );
+
+  const norm = normalizeScriptPayload({
+    form: 'question',
+    title: '校验测试',
+    summary: '校验 ttsText 过滤。',
+    chapters: [{
+      title: '第一章',
+      turns: [
+        { speaker: 'A', text: '比例从3.5%涨到12%。', ttsText: '比例从35%涨到12%。' },
+        { speaker: 'A', text: '先停一下再说。', ttsText: '先停一下，[pause]再说。' },
+      ],
+    }],
+    glossary: [
+      { term: '概念一', en: 'Concept 1', definition: '解释一' },
+      { term: '概念二', en: 'Concept 2', definition: '解释二' },
+    ],
+  }, { kind: 'knowledge', formatVersion: 3 });
+  assert.equal('ttsText' in norm.chapters[0].turns[0], false, '改数字的 ttsText 必须在 normalize 阶段丢弃');
+  assert.equal(norm.chapters[0].turns[1].ttsText, '先停一下，[pause]再说。');
+});
+
+test('评审回归 2：混音/素材库/对照导出各自兜底退回纯人声，且合成入口校验 ttsText', async () => {
+  const dir = tmp();
+  try {
+    // 合成一段 4 秒本地正弦 MP3 当作 mock 5090 响应（4 轮合计 ≥ 16 秒，触发声音设计分支）
+    const mockMp3Path = path.join(dir, 'mock-turn.mp3');
+    execFileSync('ffmpeg', [
+      '-loglevel', 'error', '-y',
+      '-f', 'lavfi', '-t', '4.2',
+      '-i', 'sine=frequency=320:sample_rate=44100',
+      '-ar', '44100', '-ac', '1',
+      '-c:a', 'libmp3lame', '-b:a', '64k',
+      mockMp3Path,
+    ], { stdio: 'pipe' });
+    const mockMp3Buf = fs.readFileSync(mockMp3Path);
+
+    const chapters = [
+      {
+        title: '第一章',
+        turns: [
+          // 故意放一条改数字的非法 ttsText，验证合成前会被回退到原文 text
+          { speaker: 'A', text: '比例从3.5%涨到12%。', ttsText: '比例从35%涨到12%。', kind: 'intro' },
+          { speaker: 'A', text: '打开报表一看，数字不对劲。', kind: 'hook' },
+        ],
+      },
+      {
+        title: '第二章',
+        turns: [
+          { speaker: 'A', text: '大家在会议室里讨论原因。' },
+          { speaker: 'A', text: '最后带走一句话。', kind: 'takeaway' },
+        ],
+      },
+    ];
+
+    const sentTexts = [];
+    const mockFetch = async (url, init) => {
+      if (String(url).includes('/v1/tts')) {
+        const body = JSON.parse(String(init?.body || '{}'));
+        sentTexts.push(body.text || '');
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'audio/mpeg' }),
+          arrayBuffer: async () => mockMp3Buf.buffer.slice(mockMp3Buf.byteOffset, mockMp3Buf.byteOffset + mockMp3Buf.byteLength),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ reference_ids: ['pod-f3', 'pod-m6'] }) };
+    };
+    const readyWait = async () => ({ ready: true, voices: ['pod-f3', 'pod-m6'] });
+
+    // Case A：素材库 index.json 损坏（{bad）→ 不抛错，退回纯人声出片、无 soundDesign、时间戳未偏移
+    const badJsonLib = path.join(dir, 'lib-bad-json');
+    fs.mkdirSync(badJsonLib, { recursive: true });
+    fs.writeFileSync(path.join(badJsonLib, 'index.json'), '{bad');
+    const outA = path.join(dir, 'out-a.m4a');
+    const logsA = [];
+    const resA = await synthesizeEpisodeAudio({
+      chapters,
+      workDir: path.join(dir, 'work-a'),
+      dataDir: dir,
+      outputPath: outA,
+      formatVersion: 3,
+      ttsMode: 'pc5090',
+      soundDesign: true,
+      soundLibDir: badJsonLib,
+      voiceConfig: { voiceA: 'pod-f3', voiceB: 'pod-m6', exclude: ['demo_exclude'] },
+      djCheckFn: async () => ({ busy: false }),
+      occupancyCheckFn: async () => ({ busy: false }),
+      waitForPc5090Fn: readyWait,
+      fetchFn: mockFetch,
+      onProgress: (m) => logsA.push(m),
+    });
+    assert.ok(fs.existsSync(outA) && fs.statSync(outA).size > 10000);
+    assert.equal('soundDesign' in resA, false, '素材库损坏回退纯人声不应带 soundDesign');
+    assert.ok(logsA.some((m) => m.includes('素材库加载失败')));
+    assert.ok(sentTexts.some((t) => t.includes('3.5%')), '非法 ttsText 必须回退到含 3.5% 的原文');
+    assert.equal(sentTexts.some((t) => t.includes('35%')), false, '改数字的 35% 绝不能送给 5090');
+
+    // Case B：index.json 合法但音频文件损坏（写文本冒充 mp3）→ 混音失败自动退回纯人声、时间戳回退未偏移
+    const badAudioLib = path.join(dir, 'lib-bad-audio');
+    fs.mkdirSync(path.join(badAudioLib, 'music'), { recursive: true });
+    fs.writeFileSync(path.join(badAudioLib, 'music', 'intro.mp3'), 'not valid audio bytes');
+    fs.writeFileSync(path.join(badAudioLib, 'index.json'), JSON.stringify({
+      version: 1,
+      items: [{
+        file: 'music/intro.mp3',
+        category: 'music',
+        subType: 'intro',
+        tags: { mood: ['温暖'], scene: ['片头'] },
+        durationSec: 12,
+        source: { service: 'test', model: 'bad' },
+        prompt: '',
+        createdAt: '2026-12-14',
+        loopable: false,
+      }],
+    }));
+    const outB = path.join(dir, 'out-b.m4a');
+    const logsB = [];
+    const resB = await synthesizeEpisodeAudio({
+      chapters,
+      workDir: path.join(dir, 'work-b'),
+      dataDir: dir,
+      outputPath: outB,
+      formatVersion: 3,
+      ttsMode: 'pc5090',
+      soundDesign: true,
+      soundLibDir: badAudioLib,
+      voiceConfig: { voiceA: 'pod-f3', voiceB: 'pod-m6', exclude: ['demo_exclude'] },
+      djCheckFn: async () => ({ busy: false }),
+      occupancyCheckFn: async () => ({ busy: false }),
+      waitForPc5090Fn: readyWait,
+      fetchFn: mockFetch,
+      onProgress: (m) => logsB.push(m),
+    });
+    assert.ok(fs.existsSync(outB) && fs.statSync(outB).size > 10000);
+    assert.equal('soundDesign' in resB, false, '混音失败回退纯人声不应带 soundDesign');
+    assert.equal(resB.turnTimings[0][0], 0, '回退纯人声后首轮时间戳应还原为 0，不留 introLeadSec 偏移');
+    assert.ok(logsB.some((m) => m.includes('声音设计混音失败')));
+
+    // Case C：主混音成功但导出对照目录非法（落在普通文件之下）→ 只记日志，主混音仍正常返回
+    const goodLib = path.join(dir, 'lib-good');
+    fs.mkdirSync(path.join(goodLib, 'music'), { recursive: true });
+    fs.copyFileSync(mockMp3Path, path.join(goodLib, 'music', 'intro.mp3'));
+    fs.writeFileSync(path.join(goodLib, 'index.json'), JSON.stringify({
+      version: 1,
+      items: [{
+        file: 'music/intro.mp3',
+        category: 'music',
+        subType: 'intro',
+        tags: { mood: ['温暖'], scene: ['片头'] },
+        durationSec: 4.2,
+        source: { service: 'test', model: 'sine' },
+        prompt: '',
+        createdAt: '2026-12-14',
+        loopable: false,
+      }],
+    }));
+    const blockerFile = path.join(dir, 'not-a-dir');
+    fs.writeFileSync(blockerFile, 'file');
+    const outC = path.join(dir, 'out-c.m4a');
+    const logsC = [];
+    const resC = await synthesizeEpisodeAudio({
+      chapters,
+      workDir: path.join(dir, 'work-c'),
+      dataDir: dir,
+      outputPath: outC,
+      formatVersion: 3,
+      ttsMode: 'pc5090',
+      soundDesign: true,
+      soundLibDir: goodLib,
+      exportCompareDir: path.join(blockerFile, 'sub'),
+      voiceConfig: { voiceA: 'pod-f3', voiceB: 'pod-m6', exclude: ['demo_exclude'] },
+      djCheckFn: async () => ({ busy: false }),
+      occupancyCheckFn: async () => ({ busy: false }),
+      waitForPc5090Fn: readyWait,
+      fetchFn: mockFetch,
+      onProgress: (m) => logsC.push(m),
+    });
+    assert.ok(fs.existsSync(outC) && fs.statSync(outC).size > 10000);
+    assert.ok(resC.soundDesign, '对照导出失败不应抹掉已成功的主混音');
+    assert.equal('compareClips' in resC, false);
+    assert.ok(logsC.some((m) => m.includes('导出 1 分钟有无 BGM 对照音频失败')));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('评审回归 1&建议2/3/6：私有标志不被安全网覆盖、--allow-cloud-tts-demo 禁覆盖强制私有、revoice 默认关声音设计、名词卡上限三处统一', () => {
+  const dir = tmp();
+  try {
+    // 1. 必须改 #1：applyPrePublishContentCheck 绝不覆盖 episode.publicPublish
+    const privateEp = { id: '2026-12-14-demo-v2', title: '私有对比期', summary: '测试', publicPublish: false };
+    applyPrePublishContentCheck({
+      episode: privateEp,
+      script: { chapters: [{ title: '一', turns: [{ speaker: 'A', text: '干净台词。' }] }] },
+      podcastsDir: dir,
+      writeAlert: false,
+    });
+    assert.equal(privateEp.publicPublish, false, 'applyPrePublishContentCheck 不得把 false 改回 true');
+    assert.equal(privateEp.contentCheck?.passed, true);
+
+    // revoice 保留原值并支持 --private
+    assert.equal(resolvePublicPublishFlag({ isRevoice: true, existingPublicPublish: false }), false);
+    assert.equal(resolvePublicPublishFlag({ isRevoice: true, existingPublicPublish: true }), true);
+    assert.equal(resolvePublicPublishFlag({ isRevoice: true, existingPublicPublish: true, privateOnly: true }), false);
+    assert.equal(resolvePublicPublishFlag({ isRevoice: false, privateOnly: false }), true);
+    assert.equal(resolvePublicPublishFlag({ isRevoice: false, privateOnly: true }), false);
+
+    // 2. 建议改 #2：--allow-cloud-tts-demo 强制私有且不能覆盖已有期或用于 --revoice
+    assert.equal(resolvePublicPublishFlag({ isRevoice: false, allowCloudTtsDemo: true }), false);
+    assert.throws(
+      () => assertCloudDemoTargetSafe({ allowCloudTtsDemo: true, isRevoice: true, episodeId: '2026-12-14-ep1', exists: true }),
+      { code: 'PODCAST_CLOUD_DEMO_OVERWRITE' },
+    );
+    assert.throws(
+      () => assertCloudDemoTargetSafe({ allowCloudTtsDemo: true, isRevoice: false, episodeId: '2026-12-14-ep1', exists: true }),
+      { code: 'PODCAST_CLOUD_DEMO_OVERWRITE' },
+    );
+    assert.doesNotThrow(
+      () => assertCloudDemoTargetSafe({ allowCloudTtsDemo: true, isRevoice: false, episodeId: '2026-12-14-demo-new', exists: false }),
+    );
+
+    // 3. 建议改 #3：--revoice 旧期默认关闭声音设计，显式 --sound-design 才开启
+    assert.equal(resolveRevoiceSoundDesign(parseGenerateArgs(['--revoice', '2026-12-09-ai-01'])), false);
+    assert.equal(resolveRevoiceSoundDesign(parseGenerateArgs(['--revoice', '2026-12-09-ai-01', '--sound-design'])), true);
+    assert.equal(resolveRevoiceSoundDesign(parseGenerateArgs(['--revoice', '2026-12-09-ai-01', '--sound-design', '--no-sound-design'])), false);
+    assert.equal(parseGenerateArgs(['--revoice', '2026-12-09-ai-01', '--private']).privateOnly, true);
+
+    // 4. 建议改 #6：名词卡上下限三处统一（V3_GLOSSARY_MIN=2, V3_GLOSSARY_MAX=5，兼容旧期 5 张、拒绝 6 张）
+    assert.equal(V3_GLOSSARY_MIN, 2);
+    assert.equal(V3_GLOSSARY_MAX, 5);
+    const makeEp = (n) => ({
+      id: '2026-12-14-glossary-test',
+      date: '2026-12-14',
+      kind: 'knowledge',
+      formatVersion: 3,
+      title: '名词卡上限测试',
+      summary: '测试三处统一上限。',
+      durationSec: 600,
+      chapters: [{ title: '第一章', startSec: 0 }],
+      glossary: Array.from({ length: n }, (_, i) => ({ term: `词${i}`, en: `Term ${i}`, definition: '解释' })),
+      sources: [{ title: '来源', url: 'https://example.org/s1' }],
+    });
+    assert.equal(validateEpisode(makeEp(5), { strictKnowledge: true }).ok, true);
+    assert.equal(validateEpisode(makeEp(6), { strictKnowledge: true }).ok, false);
+    assert.equal(validateEpisode(makeEp(1), { strictKnowledge: true }).ok, false);
+
+    const normSix = normalizeScriptPayload({
+      form: 'question',
+      title: '名词卡截断',
+      summary: '测试截断到统一上限。',
+      chapters: [{ title: '一', turns: [{ speaker: 'A', text: '测试。' }] }],
+      glossary: Array.from({ length: 7 }, (_, i) => ({ term: `词${i}`, en: `T${i}`, definition: '解释' })),
+    }, { kind: 'knowledge', formatVersion: 3 });
+    assert.equal(normSix.glossary.length, V3_GLOSSARY_MAX);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

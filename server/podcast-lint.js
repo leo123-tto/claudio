@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { config } from './config.js';
+import { V3_GLOSSARY_MAX, V3_GLOSSARY_MIN } from './podcasts.js';
 
 const CJK_RE = /[\u4e00-\u9fff]/g;
 const SENTENCE_SPLIT_RE = /[。！？!?；;…\n]+/;
@@ -91,8 +92,8 @@ export function lintScript(script, brief = {}, opts = {}) {
     maxChars = 3800,
     minChapters = 4,
     maxChapters = 6,
-    minGlossary = 2,
-    maxGlossary = 4,
+    minGlossary = V3_GLOSSARY_MIN,
+    maxGlossary = V3_GLOSSARY_MAX,
     minIntroChars = minChars < 1500 ? 35 : 55,
     maxIntroChars = 240,
   } = opts;
@@ -418,10 +419,12 @@ export function lintScript(script, brief = {}, opts = {}) {
     }
   }
 
-  // L11 名词卡与新概念数量控制（2–4 张，推荐 2–3 个核心概念，且每个词必须在正文里讲到）
+  // L11 名词卡与新概念数量控制（统一上限 2–5 张，推荐 2–4 个核心概念，且每个词必须在正文里讲到）
   const glossary = Array.isArray(script?.glossary) ? script.glossary : [];
   if (glossary.length < minGlossary || glossary.length > maxGlossary || glossary.some((x) => !String(x?.en || '').trim())) {
     errors.push(`L11 名词卡需 ${minGlossary}–${maxGlossary} 张且都有英文（当前 ${glossary.length} 张）`);
+  } else if (glossary.length > 4) {
+    warnings.push(`L11 名词卡 ${glossary.length} 张偏多（建议控制在 2–4 个核心概念）`);
   }
   const allSpokenText = turns.map(({ turn }) => String(turn.text || '')).join('\n');
   for (const item of glossary) {

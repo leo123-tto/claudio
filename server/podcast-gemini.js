@@ -17,7 +17,8 @@ import {
   CONSERVATIVE_DR_PRECHARGE_USD,
   estimateCost,
 } from './podcast-budget.js';
-import { isValidHttpUrl } from './podcasts.js';
+import { isValidHttpUrl, V3_GLOSSARY_MAX, V3_GLOSSARY_MIN } from './podcasts.js';
+import { validateProsodyText } from './podcast-prosody.js';
 import {
   downgradeSoftLintErrors,
   formatLintFeedback,
@@ -1170,7 +1171,9 @@ export function normalizeScriptPayload(raw, {
       const pause = String(turn?.pause || '').trim();
       if (pause === 'beat' || pause === 'long') item.pause = pause;
       const ttsText = String(turn?.ttsText || '').replace(/\s+/g, ' ').trim();
-      if (ttsText && ttsText !== text) item.ttsText = ttsText;
+      if (ttsText && ttsText !== text && validateProsodyText(text, ttsText).ok) {
+        item.ttsText = ttsText;
+      }
       turns.push(item);
     }
     if (!chTitle || turns.length === 0) continue;
@@ -1197,9 +1200,9 @@ export function normalizeScriptPayload(raw, {
   const warnings = [];
   let finalGlossary;
   if (isV3) {
-    finalGlossary = glossary.slice(0, 6);
-    if (finalGlossary.length < 2) {
-      warnings.push(`听讲 v3 名词卡少于 2 张（实际 ${finalGlossary.length} 张）`);
+    finalGlossary = glossary.slice(0, V3_GLOSSARY_MAX);
+    if (finalGlossary.length < V3_GLOSSARY_MIN) {
+      warnings.push(`听讲 v3 名词卡少于 ${V3_GLOSSARY_MIN} 张（实际 ${finalGlossary.length} 张）`);
     }
   } else {
     finalGlossary = glossary.slice(0, 20);

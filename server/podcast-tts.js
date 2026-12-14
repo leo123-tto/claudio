@@ -24,6 +24,7 @@ import {
   prepareSpokenTextForDrama3,
   splitSpokenTextForDrama3,
   spokenCharLen,
+  validateProsodyText,
 } from './podcast-prosody.js';
 import {
   exportBgmCompareClips,
@@ -107,6 +108,32 @@ function parseMaxCharsParam(value, envKey, fallback) {
   const num = Number(raw);
   if (!Number.isFinite(num) || num < 0) return fallback;
   return Math.floor(num);
+}
+
+// 合成入口前统一校验 turn.ttsText 与 turn.text 是否逐字一致（含数字串）；不通过时一律回退原台词 turn.text。
+export function resolveValidatedSpokenText(turn, { onFallback } = {}) {
+  const baseText = String(turn?.text || '').trim();
+  const ttsText = String(turn?.ttsText || '').trim();
+  if (!ttsText || ttsText === baseText) return baseText;
+  const check = validateProsodyText(baseText, ttsText);
+  if (check.ok) return ttsText;
+  onFallback?.(check.reason, baseText, ttsText);
+  return baseText;
+}
+
+function rescaleTimestamps(chapterTimestamps, turnTimings, fromSec, toSec) {
+  if (!(fromSec > 0 && toSec > 0 && Math.abs(toSec - fromSec) > 1.5)) return;
+  const ratio = toSec / fromSec;
+  for (const ch of chapterTimestamps) {
+    ch.startSec = Math.round(ch.startSec * ratio);
+  }
+  for (let ci = 0; ci < turnTimings.length; ci += 1) {
+    for (let ti = 0; ti < turnTimings[ci].length; ti += 1) {
+      if (Number.isFinite(turnTimings[ci][ti])) {
+        turnTimings[ci][ti] = Math.round(turnTimings[ci][ti] * ratio * 10) / 10;
+      }
+    }
+  }
 }
 
 // Drama 3 标点规范：剥离内联演出标记，把句末弱标点（逗号/冒号/分号/破折号等）收成句号，防止 EOS 卡死拖音。
@@ -979,7 +1006,11 @@ export async function synthesizeEpisodeAudio({
           const turnTemp = isQuoteRole ? effectiveTempB : effectiveTempA;
           const turnTopP = isQuoteRole ? effectiveTopPB : effectiveTopPA;
           const usePc5090Loudnorm = isHybrid || isV3 || !pcVoices.singleHost;
-          const rawSpoken = String(turn.ttsText || turn.text || '').trim();
+          const rawSpoken = resolveValidatedSpokenText(turn, {
+            onFallback: (reason) => {
+              onProgress(`第 ${ci + 1}.${ti + 1} 轮 ttsText 校验未通过（${reason}），已自动回退原文 text 合成`);
+            },
+          });
           const allowPauseTag = !isQuoteRole;
           const pieces = splitTextForPc5090(rawSpoken, effectivePc5090MaxChars, { allowPauseTag });
           const effectivePieces = pieces.length ? pieces : [rawSpoken];
@@ -1117,7 +1148,7 @@ export async function synthesizeEpisodeAudio({
     }
   }
 
-  // 检测是否启用克制声音设计（仅在显式找到素材库且干声时长 ≥ 15 s 时启用，不干扰短单测）
+  // 检测是否启用克制声音设计（仅在显式找到素材库且干声时长 ≥ 15 s 时启用，不干扰短单测；任一环节失败均自动退回纯人声出片）
   const fallbackHome = Boolean(soundLibDir || process.env.PODCAST_SOUND_LIB_DIR || path.resolve(dataDir) === path.resolve(config.paths.dataRoot));
   const resolvedSoundDir = soundDesign
     ? resolveSoundLibraryDir({
@@ -1127,93 +1158,102 @@ export async function synthesizeEpisodeAudio({
     : '';
   const allowResolvedDir = resolvedSoundDir
     && (fallbackHome || resolvedSoundDir.startsWith(path.resolve(dataDir) + path.sep));
-  const soundLibrary = allowResolvedDir ? loadSoundLibrary(resolvedSoundDir) : null;
+  let soundLibrary = null;
+  if (allowResolvedDir) {
+    try {
+      soundLibrary = loadSoundLibrary(resolvedSoundDir);
+    } catch (err) {
+      onProgress(`声音素材库加载失败（${resolvedSoundDir}），自动退回纯人声出片：${err?.message || err}`);
+      soundLibrary = null;
+    }
+  }
 
   let soundDesignSummary = null;
   let compareClips = null;
   let finalRawSec = 0;
+  let mixSucceeded = false;
 
   if (soundLibrary && cursorSec >= 15) {
+    // 混音前备份未偏移的纯人声时间戳，混音失败回退纯人声时可无损还原重算
+    const preMixChapters = chapterTimestamps.map((ch) => ({ ...ch }));
+    const preMixTurnTimings = turnTimings.map((arr) => [...arr]);
     const dryVoiceWav = path.join(runDir, 'voice-dry.wav');
-    concatFinalAudio(segmentFiles, dryVoiceWav, ffmpegBin, runDir, { format: 'wav' });
-    const dryRealSec = probeDurationSec(dryVoiceWav, { ffprobeBin }) || cursorSec;
-    if (cursorSec > 0 && dryRealSec > 0 && Math.abs(dryRealSec - cursorSec) > 1.5) {
-      const ratio = dryRealSec / cursorSec;
-      for (const ch of chapterTimestamps) {
-        ch.startSec = Math.round(ch.startSec * ratio);
-      }
-      for (let ci = 0; ci < turnTimings.length; ci += 1) {
-        for (let ti = 0; ti < turnTimings[ci].length; ti += 1) {
-          if (Number.isFinite(turnTimings[ci][ti])) {
-            turnTimings[ci][ti] = Math.round(turnTimings[ci][ti] * ratio * 10) / 10;
-          }
-        }
-      }
-    }
-    const plan = planEpisodeSoundDesign({
-      chapters,
-      chapterTimestamps,
-      turnTimings,
-      durationSec: dryRealSec,
-      domain,
-      form,
-      library: soundLibrary,
-    });
-    if (plan) {
-      const mixRes = renderSoundDesignMix({
-        dryVoicePath: dryVoiceWav,
-        outputPath,
-        plan,
-        workDir: runDir,
-        ffmpegBin,
-        onProgress,
+    try {
+      concatFinalAudio(segmentFiles, dryVoiceWav, ffmpegBin, runDir, { format: 'wav' });
+      const dryRealSec = probeDurationSec(dryVoiceWav, { ffprobeBin }) || cursorSec;
+      rescaleTimestamps(chapterTimestamps, turnTimings, cursorSec, dryRealSec);
+      const plan = planEpisodeSoundDesign({
+        chapters,
+        chapterTimestamps,
+        turnTimings,
+        durationSec: dryRealSec,
+        domain,
+        form,
+        library: soundLibrary,
       });
-      soundDesignSummary = mixRes.mixSummary;
-      // 章节与轮次时间戳加上片头音乐先行偏移（第 1 章起始仍为 0，便于从片头完整起播）
-      if (plan.introLeadSec > 0) {
-        for (let ci = 1; ci < chapterTimestamps.length; ci += 1) {
-          chapterTimestamps[ci].startSec = Math.round(chapterTimestamps[ci].startSec + plan.introLeadSec);
-        }
-        for (let ci = 0; ci < turnTimings.length; ci += 1) {
-          for (let ti = 0; ti < turnTimings[ci].length; ti += 1) {
-            if (Number.isFinite(turnTimings[ci][ti])) {
-              turnTimings[ci][ti] = Math.round((turnTimings[ci][ti] + plan.introLeadSec) * 10) / 10;
+      if (plan) {
+        const mixRes = renderSoundDesignMix({
+          dryVoicePath: dryVoiceWav,
+          outputPath,
+          plan,
+          workDir: runDir,
+          ffmpegBin,
+          onProgress,
+        });
+        soundDesignSummary = mixRes.mixSummary;
+        // 章节与轮次时间戳加上片头音乐先行偏移（第 1 章起始仍为 0，便于从片头完整起播）
+        if (plan.introLeadSec > 0) {
+          for (let ci = 1; ci < chapterTimestamps.length; ci += 1) {
+            chapterTimestamps[ci].startSec = Math.round(chapterTimestamps[ci].startSec + plan.introLeadSec);
+          }
+          for (let ci = 0; ci < turnTimings.length; ci += 1) {
+            for (let ti = 0; ti < turnTimings[ci].length; ti += 1) {
+              if (Number.isFinite(turnTimings[ci][ti])) {
+                turnTimings[ci][ti] = Math.round((turnTimings[ci][ti] + plan.introLeadSec) * 10) / 10;
+              }
             }
           }
         }
-      }
-      if (exportCompareDir) {
-        compareClips = exportBgmCompareClips({
-          dryVoicePath: dryVoiceWav,
-          mixedPath: outputPath,
-          outDir: exportCompareDir,
-          introLeadSec: plan.introLeadSec,
-          durationSec: 65,
-          ffmpegBin,
-          format: /\.mp3$/i.test(String(outputPath || '')) ? 'mp3' : 'm4a',
-        });
-      }
-      finalRawSec = probeDurationSec(outputPath, { ffprobeBin }) || plan.totalDurationSec;
-    } else {
-      concatFinalAudio(segmentFiles, outputPath, ffmpegBin, runDir);
-      finalRawSec = probeDurationSec(outputPath, { ffprobeBin }) || cursorSec;
-    }
-  } else {
-    concatFinalAudio(segmentFiles, outputPath, ffmpegBin, runDir);
-    finalRawSec = probeDurationSec(outputPath, { ffprobeBin }) || cursorSec;
-    if (cursorSec > 0 && finalRawSec > 0 && Math.abs(finalRawSec - cursorSec) > 1.5) {
-      const ratio = finalRawSec / cursorSec;
-      for (const ch of chapterTimestamps) {
-        ch.startSec = Math.round(ch.startSec * ratio);
-      }
-      for (let ci = 0; ci < turnTimings.length; ci += 1) {
-        for (let ti = 0; ti < turnTimings[ci].length; ti += 1) {
-          if (Number.isFinite(turnTimings[ci][ti])) {
-            turnTimings[ci][ti] = Math.round(turnTimings[ci][ti] * ratio * 10) / 10;
+        finalRawSec = probeDurationSec(outputPath, { ffprobeBin }) || plan.totalDurationSec;
+        mixSucceeded = true;
+
+        // 对照音频导出独立兜底：失败只记日志，不影响已成功混音的主音频入库
+        if (exportCompareDir) {
+          try {
+            compareClips = exportBgmCompareClips({
+              dryVoicePath: dryVoiceWav,
+              mixedPath: outputPath,
+              outDir: exportCompareDir,
+              introLeadSec: plan.introLeadSec,
+              durationSec: 65,
+              ffmpegBin,
+              format: /\.mp3$/i.test(String(outputPath || '')) ? 'mp3' : 'm4a',
+            });
+          } catch (cmpErr) {
+            onProgress(`导出 1 分钟有无 BGM 对照音频失败（不影响主音频入库）：${cmpErr?.message || cmpErr}`);
+            compareClips = null;
           }
         }
       }
+    } catch (mixErr) {
+      onProgress(`声音设计混音失败，自动退回纯人声出片：${mixErr?.message || mixErr}`);
+      soundDesignSummary = null;
+      compareClips = null;
+      mixSucceeded = false;
+      fs.rmSync(outputPath, { force: true });
+      for (let ci = 0; ci < chapterTimestamps.length; ci += 1) {
+        chapterTimestamps[ci].startSec = preMixChapters[ci].startSec;
+      }
+      for (let ci = 0; ci < turnTimings.length; ci += 1) {
+        turnTimings[ci] = [...preMixTurnTimings[ci]];
+      }
     }
+  }
+
+  if (!mixSucceeded) {
+    concatFinalAudio(segmentFiles, outputPath, ffmpegBin, runDir);
+    finalRawSec = probeDurationSec(outputPath, { ffprobeBin }) || cursorSec;
+    rescaleTimestamps(chapterTimestamps, turnTimings, cursorSec, finalRawSec);
   }
   const realDurationSec = Math.max(1, Math.round(finalRawSec));
 
