@@ -11,6 +11,15 @@ const CLAIM_RE = /(?:论文|报告|自传|证词)(?:里|中)?(?:说|写|给|把|
 const OWN_METAPHOR_RE = /打个比方|好比|就像|像是/g;
 const OWN_METAPHOR_TAG_RE = /打个比方|好比/;
 const INFERENCE_MARK_RE = /推论|我替你想|不是论文|论文里没写|我的话/;
+const STAT_JARGON_RE = /回归模型|中介作用|中介效应|组内相关系数|趋同度|信度偏低|区分度不够|显著正相关|显著负相关|混合支持|子样本/;
+const DOMAIN_MENTION_RE = {
+  AI: /AI|人工智能/i,
+  心理: /心理/,
+  管理: /管理/,
+  金融: /金融/,
+};
+const INTRO_TOPIC_RE = /今天|这期|这一期|聊|讲|说的是|围绕|主题|方向|问题/;
+const INTRO_VALUE_RE = /带走|弄清|看清|明白|搞懂|学会|用得上|判断|怎么|有关|遇到|面对|工作|团队|决策|复盘|项目|日常|避开|少踩/;
 
 export const DEFAULT_LINT_BANS = [
   { name: '开场套话', re: /大家好|欢迎收听|各位听众|本期节目|今天我们来聊|我是你的/ },
@@ -77,10 +86,15 @@ export function lintScript(script, brief = {}, opts = {}) {
     hasPrevCarry = Boolean(opts.prevCarry),
     profileTerms = [],
     extraBans = [],
+    domain = String(script?.domain || '').trim(),
     minChars = 2800,
     maxChars = 3800,
     minChapters = 4,
     maxChapters = 6,
+    minGlossary = 2,
+    maxGlossary = 4,
+    minIntroChars = minChars < 1500 ? 35 : 55,
+    maxIntroChars = 240,
   } = opts;
 
   const cleanTerms = (Array.isArray(profileTerms) ? profileTerms : [])
@@ -142,8 +156,8 @@ export function lintScript(script, brief = {}, opts = {}) {
   if (long25.length > Math.max(3, allS.length * 0.05)) {
     errors.push(`L2 超过 25 字的句子 ${long25.length} 句，超过上限`);
   }
-  if (avg > 16) {
-    errors.push(`L2 平均句长 ${avg.toFixed(1)} > 16`);
+  if (avg > 18) {
+    errors.push(`L2 平均句长 ${avg.toFixed(1)} > 18`);
   }
 
   // L3 轮次长度
@@ -210,12 +224,21 @@ export function lintScript(script, brief = {}, opts = {}) {
     }
   }
 
-  // L5 禁用内容（只查主讲）
+  // L5 禁用内容与学术统计黑话（只查主讲）
+  const briefTermNames = new Set(
+    (Array.isArray(brief?.terms) ? brief.terms : [])
+      .map((t) => String(t?.term || '').trim())
+      .filter(Boolean),
+  );
   for (const { ci, ti, turn } of A) {
     const text = String(turn.text || '');
     for (const { name, re } of DEFAULT_LINT_BANS) {
       const m = text.match(re);
       if (m) errors.push(`L5 ${name}：${m[0]}（${ci + 1}.${ti + 1}）`);
+    }
+    const jargonHit = text.match(STAT_JARGON_RE);
+    if (jargonHit && !briefTermNames.has(jargonHit[0])) {
+      errors.push(`L5 论文统计黑话未翻成大白话：${jargonHit[0]}（${ci + 1}.${ti + 1}）`);
     }
     if (/[A-Za-z]{13,}/.test(text)) {
       errors.push(`L5 过长英文（${ci + 1}.${ti + 1}）`);
@@ -226,22 +249,58 @@ export function lintScript(script, brief = {}, opts = {}) {
     }
   }
 
-  // L6 开头
-  const first = turns[0]?.turn;
-  if (!first || first.speaker !== 'A' || first.kind !== 'hook') {
-    errors.push('L6 第一句必须是主讲的冷开场（kind=hook）');
+  // L6 开头导语（约 30 秒定坐标：分类点题 + 为什么有关 + 带走什么）与故事开场
+  const ch0Turns = Array.isArray(chapters[0]?.turns) ? chapters[0].turns : [];
+  const first = ch0Turns[0];
+  if (!first || first.speaker !== 'A' || first.kind !== 'intro') {
+    errors.push('L6 第一章开头必须是主讲的开头导语（kind=intro），先用约 30 秒说清今天讲什么、属于哪类、为什么有关、能带走什么');
   }
+  const introTurns = A.filter(({ turn }) => turn.kind === 'intro');
+  if (introTurns.some(({ ci }) => ci !== 0)) {
+    errors.push('L6 kind=intro 只能出现在第一章最开头');
+  }
+  let leadingIntroCount = 0;
+  for (const t of ch0Turns) {
+    if (t?.speaker === 'A' && t?.kind === 'intro') leadingIntroCount += 1;
+    else break;
+  }
+  const ch0IntroTurns = ch0Turns.slice(0, leadingIntroCount);
+  if (introTurns.length > leadingIntroCount) {
+    errors.push('L6 kind=intro 必须连续放在第一章最开头，不能插到故事中段');
+  }
+  if (ch0IntroTurns.length > 0) {
+    const introText = ch0IntroTurns.map((t) => String(t.text || '')).join('');
+    const introCjk = countCjk(introText);
+    if (introCjk < minIntroChars || introCjk > maxIntroChars) {
+      errors.push(`L6 开头导语 ${introCjk} 字不在 ${minIntroChars}–${maxIntroChars} 字（目标约 30 秒 / 90–140 字）`);
+    }
+    const domainRe = DOMAIN_MENTION_RE[domain];
+    if (domainRe && !domainRe.test(introText)) {
+      errors.push(`L6 开头导语未点明本期所属方向（${domain}）`);
+    }
+    if (!INTRO_TOPIC_RE.test(introText)) {
+      errors.push('L6 开头导语未一句话点清今天讲什么');
+    }
+    if (!INTRO_VALUE_RE.test(introText)) {
+      errors.push('L6 开头导语未说明为什么跟听众有关或听完能带走什么');
+    }
+  }
+  const ch0Hooks = ch0Turns.slice(leadingIntroCount).filter((t) => t?.speaker === 'A' && t?.kind === 'hook');
+  if (ch0Hooks.length < 1) {
+    errors.push('L6 开头导语之后缺少具体场景/反常事实开场（第一章需有 kind=hook）');
+  }
+
   let head = '';
   let headEndIdx = 0;
   for (let i = 0; i < turns.length; i += 1) {
     head += String(turns[i].turn.text || '');
     headEndIdx = i;
-    if (countCjk(head) >= 350) break;
+    if (countCjk(head) >= 550) break;
   }
   const hasQuestionInHead = /[？?]/.test(head)
-    || turns.slice(0, Math.max(headEndIdx + 1, 14)).some(({ turn }) => turn.kind === 'question');
+    || turns.slice(0, Math.max(headEndIdx + 1, 16)).some(({ turn }) => turn.kind === 'question');
   if (!hasQuestionInHead) {
-    errors.push('L6 前 350 字内没有抛出问题');
+    errors.push('L6 前 550 字内没有抛出问题');
   }
   const questionCount = A.filter(({ turn }) => turn.kind === 'question').length;
   if (questionCount !== 1) {
@@ -258,7 +317,7 @@ export function lintScript(script, brief = {}, opts = {}) {
   }
   if (cleanTerms.length > 0) {
     for (const { ci, ti, turn } of A) {
-      if (['profile', 'road', 'metaphor', 'guess'].includes(turn.kind)) continue;
+      if (['intro', 'hook', 'profile', 'road', 'metaphor', 'guess'].includes(turn.kind)) continue;
       for (const s of splitSentences(turn.text)) {
         if (s.includes('你') && cleanTerms.some((k) => s.includes(k))) {
           errors.push(`L7 非 profile 轮次出现个人信息句：${s.slice(0, 18)}…（${ci + 1}.${ti + 1}）`);
@@ -274,7 +333,7 @@ export function lintScript(script, brief = {}, opts = {}) {
       for (const m of String(turn.text || '').matchAll(NUM_RE)) seenNums.add(m[0]);
     }
   }
-  const numExemptKinds = new Set(['inference', 'limits', 'metaphor', 'guess', 'takeaway', 'road', 'recap', 'profile', 'question']);
+  const numExemptKinds = new Set(['intro', 'hook', 'inference', 'limits', 'metaphor', 'guess', 'chapter_wrap', 'takeaway', 'road', 'recap', 'profile', 'question']);
   for (let i = 0; i < turns.length; i += 1) {
     const { ci, ti, turn } = turns[i];
     if (turn.speaker !== 'A') continue;
@@ -359,10 +418,17 @@ export function lintScript(script, brief = {}, opts = {}) {
     }
   }
 
-  // L11 名词卡
+  // L11 名词卡与新概念数量控制（2–4 张，推荐 2–3 个核心概念，且每个词必须在正文里讲到）
   const glossary = Array.isArray(script?.glossary) ? script.glossary : [];
-  if (glossary.length < 3 || glossary.length > 6 || glossary.some((x) => !String(x?.en || '').trim())) {
-    errors.push(`L11 名词卡需 3–6 张且都有英文（当前 ${glossary.length} 张）`);
+  if (glossary.length < minGlossary || glossary.length > maxGlossary || glossary.some((x) => !String(x?.en || '').trim())) {
+    errors.push(`L11 名词卡需 ${minGlossary}–${maxGlossary} 张且都有英文（当前 ${glossary.length} 张）`);
+  }
+  const allSpokenText = turns.map(({ turn }) => String(turn.text || '')).join('\n');
+  for (const item of glossary) {
+    const term = String(item?.term || '').trim();
+    if (term && !allSpokenText.includes(term)) {
+      warnings.push(`L11 名词卡「${term}」未在口播正文中出现，确认是否漏讲大白话解释`);
+    }
   }
 
   // L12 停顿
@@ -381,6 +447,23 @@ export function lintScript(script, brief = {}, opts = {}) {
     errors.push('L13 carry 四项不全');
   }
 
+  // L14 每章结尾一句话收住「这一章说明了什么」（除最后一章外）
+  let chapterWraps = 0;
+  for (let ci = 0; ci < Math.max(0, chapters.length - 1); ci += 1) {
+    const chTurns = Array.isArray(chapters[ci]?.turns) ? chapters[ci].turns : [];
+    const tailStart = Math.max(0, chTurns.length - 2);
+    const wrapIdx = chTurns.findIndex((t, idx) => idx >= tailStart && t?.speaker === 'A' && t?.kind === 'chapter_wrap');
+    if (wrapIdx < 0) {
+      errors.push(`L14 第 ${ci + 1} 章结尾缺少一句话小结（最后 2 轮内需有 kind=chapter_wrap 说明这一章讲清了什么）`);
+    } else {
+      chapterWraps += 1;
+      const wrapLen = countCjk(chTurns[wrapIdx].text);
+      if (wrapLen > 95) {
+        errors.push(`L14 第 ${ci + 1} 章小结过长（${wrapLen} 字 > 95，请用一两句短话收住）`);
+      }
+    }
+  }
+
   return {
     ok: errors.length === 0,
     errors,
@@ -397,6 +480,9 @@ export function lintScript(script, brief = {}, opts = {}) {
       quoteShare: total > 0 ? `${((bchars / total) * 100).toFixed(1)}%` : '0.0%',
       beats,
       longs,
+      introCjk: ch0IntroTurns.reduce((n, t) => n + countCjk(t.text), 0),
+      chapterWraps,
+      glossaryCount: glossary.length,
       ownMetaphors: ownMetaphorHits.length,
       estMinutes: `${(total / 250).toFixed(1)}–${(total / 215).toFixed(1)}`,
     },

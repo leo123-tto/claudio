@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
+import { execFileSync } from 'node:child_process';
 import express from 'express';
 
 import {
@@ -61,6 +62,18 @@ import {
   isOnlySoftLintErrors,
   lintScript,
 } from '../server/podcast-lint.js';
+import {
+  annotateScriptProsody,
+  prepareSpokenTextForDrama3,
+  splitSpokenTextForDrama3,
+  validateProsodyText,
+} from '../server/podcast-prosody.js';
+import {
+  exportBgmCompareClips,
+  loadSoundLibrary,
+  planEpisodeSoundDesign,
+  renderSoundDesignMix,
+} from '../server/podcast-sound.js';
 import {
   assertPublicFilePath,
   assertPublicUrl,
@@ -2206,8 +2219,8 @@ test('v3 normalizeScriptPayload：保留 v3 轮次元数据、滤非法 kind、4
   assert.equal(v3.sources.length, 1);
   assert.equal(v3.sources[0].kind, 'background');
 
-  // 少于 3 张名词卡只给 warnings 不抛错
-  const fewV3 = normalizeScriptPayload({ ...raw, glossary: raw.glossary.slice(0, 2) }, { kind: 'knowledge', formatVersion: 3 });
+  // 少于 2 张名词卡只给 warnings 不抛错
+  const fewV3 = normalizeScriptPayload({ ...raw, glossary: raw.glossary.slice(0, 1) }, { kind: 'knowledge', formatVersion: 3 });
   assert.ok(Array.isArray(fewV3.warnings) && fewV3.warnings.length > 0);
 
   // formatVersion 缺省时保持旧行为：少于 10 张名词卡抛错，且轮次只留 speaker + text
@@ -2233,22 +2246,22 @@ test('v3 文稿检查（lintScript）：中性合成短稿 0 错误、逐条拦�
   // 7. 逐条拦
   // L2: 40 字长句
   const sL2 = clone();
-  sL2.chapters[0].turns[1].text = '这是一个故意写得很长很长而且中间没有任何标点断句用来专门触发三十二字长句红线拦截规则的示例句子。';
+  sL2.chapters[0].turns[2].text = '这是一个故意写得很长很长而且中间没有任何标点断句用来专门触发三十二字长句红线拦截规则的示例句子。';
   assert.ok(lintScript(sL2, fx.brief, baseOpts).errors.some((e) => e.startsWith('L2')));
 
   // L4a: B 轮改一个字
   const sL4a = clone();
-  sL4a.chapters[0].turns[5].text = '把提取和表达分开，能减少错误在各阶段之间传播。';
+  sL4a.chapters[0].turns[6].text = '把提取和表达分开，能减少错误在各阶段之间传播。';
   assert.ok(lintScript(sL4a, fx.brief, baseOpts).errors.some((e) => e.startsWith('L4')));
 
   // L4b: B 轮没有 quoteId
   const sL4b = clone();
-  delete sL4b.chapters[0].turns[5].quoteId;
+  delete sL4b.chapters[0].turns[6].quoteId;
   assert.ok(lintScript(sL4b, fx.brief, baseOpts).errors.some((e) => e.startsWith('L4')));
 
   // L4c: 两条 B 相邻
   const sL4c = clone();
-  sL4c.chapters[0].turns.push({ speaker: 'B', text: fx.brief.quotes[1].zh, quoteId: 'q2' });
+  sL4c.chapters[0].turns.splice(7, 0, { speaker: 'B', text: fx.brief.quotes[1].zh, quoteId: 'q2' });
   assert.ok(lintScript(sL4c, fx.brief, baseOpts).errors.some((e) => e.includes('相邻')));
 
   // L5: 大家好 / 下一期 / 你最近
@@ -2414,7 +2427,7 @@ test('v3 质量闸门 L8 比方超限定向删减、仍不过降告警、重写�
   // 2. 造一份仅 L8 主讲比方 3 处超限的稿（其余全部合格）
   const makeThreeMetaphors = () => {
     const s = clone();
-    s.chapters[0].turns[1].text = '表面上看，一口气写完省时省力。这就像抄近路，结果却拉开了差距。';
+    s.chapters[0].turns[2].text = '表面上看，一口气写完省时省力。这就像抄近路，结果却拉开了差距。';
     s.chapters[2].turns[2].text = '任务越长，拆开核对的优势越明显。看起来像是多了一步，其实当场拦住了错。';
     return s;
   };
@@ -2423,11 +2436,11 @@ test('v3 质量闸门 L8 比方超限定向删减、仍不过降告警、重写�
   assert.equal(softLint.ok, false);
   assert.equal(softLint.errors.length, 1);
   assert.match(softLint.errors[0], /L8 主讲自己的比方 3 处 > 2/);
-  assert.match(softLint.errors[0], /1\.2.*2\.4.*3\.3/);
+  assert.match(softLint.errors[0], /1\.3.*2\.4.*3\.3/);
   assert.equal(isOnlySoftLintErrors(softLint), true);
   const targetedFb = formatTargetedLintFeedback(softLint);
   assert.match(targetedFb, /定向修改清单/);
-  assert.match(targetedFb, /\[1\.2\]/);
+  assert.match(targetedFb, /\[1\.3\]/);
   assert.match(targetedFb, /\[2\.4\]/);
   assert.match(targetedFb, /\[3\.3\]/);
 
@@ -2439,7 +2452,7 @@ test('v3 质量闸门 L8 比方超限定向删减、仍不过降告警、重写�
   assert.equal(downgradeSoftLintErrors(mixedFactLint).ok, false);
 
   const mixedQuoteErr = makeThreeMetaphors();
-  mixedQuoteErr.chapters[0].turns[5].text = '把提取和表达分开，能减少错误在各阶段传播。';
+  mixedQuoteErr.chapters[0].turns[6].text = '把提取和表达分开，能减少错误在各阶段传播。';
   const mixedQuoteLint = lintScript(mixedQuoteErr, fx.brief, lintOpts);
   assert.equal(isOnlySoftLintErrors(mixedQuoteLint), false);
   assert.equal(downgradeSoftLintErrors(mixedQuoteLint).ok, false);
@@ -3342,10 +3355,12 @@ test('C1 拦截未核对出处声明（L5 禁词 + L10 移除通行的说法/没
       {
         title: '第一章',
         turns: [
+          { speaker: 'A', text: '今天聊一堂 AI 基础课，讲清模型出错后怎么自己调准。平时用模型时，我们常好奇它怎么越学越准。听完这一期，你能带走看懂训练机制的实用直觉。', kind: 'intro', pause: 'beat' },
           { speaker: 'A', text: '开头有个反常现象，为什么会这样？', kind: 'hook', pause: 'beat' },
           { speaker: 'A', text: '今天只追这一个问题：它怎么知道该改哪儿？', kind: 'question', pause: 'beat' },
           { speaker: 'B', text: '原文一。', quoteId: 'q1' },
           ...Array.from({ length: 18 }, () => ({ speaker: 'A', text: fillerA })),
+          { speaker: 'A', text: '这一章先说清：模型不是瞎改，背后有一套往回找错的办法。', kind: 'chapter_wrap' },
         ],
       },
       {
@@ -3354,6 +3369,7 @@ test('C1 拦截未核对出处声明（L5 禁词 + L10 移除通行的说法/没
           { speaker: 'A', text: '顺带交个底，这几篇我都没读到原文，今天不讲它们的内容。', kind: 'scope', pause: 'beat' },
           { speaker: 'B', text: '原文二。', quoteId: 'q2' },
           ...Array.from({ length: 18 }, () => ({ speaker: 'A', text: fillerA })),
+          { speaker: 'A', text: '这一章讲清了：每一步调多少，要靠误差往回一层层传。', kind: 'chapter_wrap' },
         ],
       },
       {
@@ -3362,6 +3378,7 @@ test('C1 拦截未核对出处声明（L5 禁词 + L10 移除通行的说法/没
           { speaker: 'A', text: '还有一条边界得说清。', kind: 'limits', pause: 'beat' },
           { speaker: 'A', text: turnText, kind, factIds: ['f1'] },
           ...Array.from({ length: 18 }, () => ({ speaker: 'A', text: fillerA })),
+          { speaker: 'A', text: '这一章收住一件事：边界必须看清，不能夸大结论。', kind: 'chapter_wrap' },
         ],
       },
       {
@@ -3587,6 +3604,266 @@ test('B6/B7/B9 期刊出处与原文时间戳提取、重配进度按比例换�
     });
     assert.equal(est.quotes.length, 1);
     assert.ok(est.quotes[0].startSec > 20 && est.quotes[0].startSec < 100);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('朗读断句与气口处理（podcast-prosody）：去引号中点、不拆顿号不留残段、保留[pause]剔<slow>、严格逐字校验', async () => {
+  // 1. 清洗引号、外文人名中点、拆错的「把」字逗号、非法标签 <slow>，并保留合法 [pause]
+  const raw = '丹尼尔·卡尼曼发现，很多人怕“被拉去受审”，就把用药错误，悄悄瞒在心里。<slow>别急</slow>，[pause]先听完这个例子。';
+  const cleaned = prepareSpokenTextForDrama3(raw);
+  assert.equal(/[“”"「」『』·<>]/.test(cleaned), false, `不应残留引号/中点/非法标签：${cleaned}`);
+  assert.ok(cleaned.includes('丹尼尔卡尼曼'), cleaned);
+  assert.ok(cleaned.includes('怕被拉去受审'), cleaned);
+  assert.ok(cleaned.includes('把用药错误悄悄瞒在心里'), cleaned);
+  assert.ok(cleaned.includes('[pause]'), cleaned);
+  assert.equal(validateProsodyText(raw, cleaned).ok, true);
+
+  // 2. 单句 ≤74 字（含顿号列举）整句不硬切，绝不在顿号处断开变句号
+  const single57 = '在这个团队里，如果我把一个失误摊开来说，或者提一个不成熟的疑问，大家会不会让我难堪、排斥我或者惩罚我。';
+  const chunks57 = splitSpokenTextForDrama3(single57);
+  assert.equal(chunks57.length, 1, `57 字单句应整句送检，实际：${JSON.stringify(chunks57)}`);
+  assert.ok(chunks57[0].includes('难堪、排斥我或者惩罚我'), chunks57[0]);
+
+  // 3. 多句超 64 字时只在句末均衡切分，不留 10 字以内残段
+  const multi = '第一句话把背景交代清楚，让听众知道这件事发生在医院病房里。第二句话解释为什么报表上的错反而更多，因为大家敢报了。第三句话收住这一段的重点。';
+  const multiChunks = splitSpokenTextForDrama3(multi, { maxChars: 64 });
+  assert.equal(multiChunks.length, 2, `应均衡拆成 2 段，实际：${JSON.stringify(multiChunks)}`);
+  assert.ok(multiChunks.every((c) => c.length >= 20), `不应留短残段：${JSON.stringify(multiChunks)}`);
+
+  // 4. 逐字校验拦住任意改字/漏字/加字，允许标点调整与 [pause]
+  assert.equal(validateProsodyText('假如你带团队。碰上有人报错。', '假如你带团队，[pause]碰上有人报错。').ok, true);
+  assert.equal(validateProsodyText('假如你带团队。', '假如你带着团队。').ok, false);
+  assert.equal(validateProsodyText('假如你带团队。', '假如带团队。').ok, false);
+
+  // 5. 模型辅助标注：逐字一致的采用模型结果，改字的一律回退确定性规则
+  const script = {
+    chapters: [{
+      title: '一',
+      turns: [
+        { speaker: 'A', text: '假如你带团队。碰上有人报错。' },
+        { speaker: 'A', text: '把用药错误，悄悄瞒在心里。' },
+        { speaker: 'B', text: '原文不改。', quoteId: 'q1' },
+      ],
+    }],
+  };
+  const annotated = await annotateScriptProsody({
+    apiKey: 'test-key',
+    chapters: script.chapters,
+    fetchFn: async () => ({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({
+        candidates: [{
+          content: {
+            parts: [{
+              text: JSON.stringify({
+                items: [
+                  { id: '0.0', ttsText: '假如你带团队，[pause]碰上有人报错。' },
+                  { id: '0.1', ttsText: '把用药失误悄悄瞒在心里。' }, // 擅改「错误」为「失误」，必须回退
+                ],
+              }),
+            }],
+          },
+        }],
+        usageMetadata: { promptTokenCount: 500, candidatesTokenCount: 100 },
+      }),
+    }),
+  });
+  assert.equal(annotated.chapters[0].turns[0].ttsText, '假如你带团队， [pause] 碰上有人报错。');
+  assert.equal(annotated.chapters[0].turns[1].ttsText, '把用药错误悄悄瞒在心里。');
+  assert.equal(annotated.chapters[0].turns[2].ttsText, undefined);
+  assert.equal(annotated.stats.modelAccepted, 1);
+  assert.equal(annotated.stats.modelRejected, 1);
+});
+
+test('听讲新版质量闸门（L5 统计行话 / L6 导语与领域点题 / L11 概念上限 / L14 章末小结）与 5090 本地配音强制分工', async () => {
+  const fx = JSON.parse(fs.readFileSync(path.resolve(import.meta.dirname, 'fixtures/podcast-v3-fixture.json'), 'utf8'));
+  const clone = () => JSON.parse(JSON.stringify(fx.script));
+  const baseOpts = { minChars: 500, maxChars: 900, domain: 'AI', profileTerms: ['示例职业'] };
+
+  // 1. 合法新版夹具含 domain='AI' 0 错误通过
+  const okRes = lintScript(fx.script, fx.brief, baseOpts);
+  assert.equal(okRes.ok, true, `应 0 错误，实际：${okRes.errors.join(' | ')}`);
+
+  // 2. L6：缺少 intro、或 intro 漏点领域大类、或缺少 hook 均拦截
+  const sNoIntro = clone();
+  sNoIntro.chapters[0].turns.shift();
+  assert.ok(lintScript(sNoIntro, fx.brief, baseOpts).errors.some((e) => e.startsWith('L6')));
+
+  const sWrongDomain = clone();
+  assert.ok(lintScript(sWrongDomain, fx.brief, { ...baseOpts, domain: '管理' }).errors.some((e) => e.startsWith('L6') && e.includes('管理')));
+
+  // 3. L5：未翻译的统计学术行话拦截
+  const sJargon = clone();
+  sJargon.chapters[1].turns[1].text = '论文用回归模型跑了中介作用，结果显著正相关。';
+  assert.ok(lintScript(sJargon, fx.brief, baseOpts).errors.some((e) => e.startsWith('L5') && e.includes('统计黑话')));
+
+  // 4. L11：名词卡超 4 个拦截
+  const sTooManyTerms = clone();
+  sTooManyTerms.glossary.push({ term: '多余概念', en: 'Extra', definition: '超出上限。' });
+  assert.ok(lintScript(sTooManyTerms, fx.brief, baseOpts).errors.some((e) => e.startsWith('L11')));
+
+  // 5. L14：非末章缺 chapter_wrap 拦截
+  const sNoWrap = clone();
+  sNoWrap.chapters[1].turns.pop();
+  assert.ok(lintScript(sNoWrap, fx.brief, baseOpts).errors.some((e) => e.startsWith('L14') && e.includes('第 2 章')));
+
+  // 6. enforceLocal5090=true 严格禁止成片走云端 Gemini TTS
+  const dir = tmp();
+  try {
+    await assert.rejects(() => synthesizeEpisodeAudio({
+      chapters: fx.script.chapters,
+      workDir: dir,
+      outputPath: path.join(dir, 'out.m4a'),
+      ttsMode: 'gemini',
+      voiceConfig: { voiceA: 'pod-f3', voiceB: 'pod-m6', exclude: ['demo_exclude'] },
+      enforceLocal5090: true,
+    }), { code: 'PODCAST_CLOUD_TTS_DISABLED' });
+
+    await assert.rejects(() => synthesizeEpisodeAudio({
+      chapters: fx.script.chapters,
+      workDir: dir,
+      outputPath: path.join(dir, 'out2.m4a'),
+      ttsMode: 'pc5090',
+      voiceConfig: { voiceA: 'pod-f3', voiceB: 'gemini:Orus', exclude: ['demo_exclude'] },
+      enforceLocal5090: true,
+    }), { code: 'PODCAST_CLOUD_TTS_DISABLED' });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('克制声音设计与混音管线（podcast-sound）：素材索引加载、时间线规划、自动闪避混音与 1 分钟对照导出', () => {
+  const dir = tmp();
+  try {
+    const libDir = path.join(dir, 'sound-lib');
+    fs.mkdirSync(path.join(libDir, 'music'), { recursive: true });
+    fs.mkdirSync(path.join(libDir, 'sfx'), { recursive: true });
+
+    // 生成极短纯合成正弦/粉噪 WAV 夹具（完全本地合成，不引任何真实素材）
+    const mkTone = (out, durSec, freq) => {
+      execFileSync('ffmpeg', [
+        '-loglevel', 'error', '-y',
+        '-f', 'lavfi', '-t', String(durSec),
+        '-i', `sine=frequency=${freq}:sample_rate=44100`,
+        '-ar', '44100', '-ac', '2',
+        '-af', 'volume=0.18',
+        '-c:a', 'pcm_s16le', out,
+      ], { stdio: 'pipe' });
+    };
+    const introFile = path.join(libDir, 'music', 'intro.wav');
+    const transFile = path.join(libDir, 'music', 'trans.wav');
+    const bedFile = path.join(libDir, 'music', 'bed_warm.wav');
+    const outroFile = path.join(libDir, 'music', 'outro.wav');
+    const sfxPaper = path.join(libDir, 'sfx', 'paper.wav');
+    const sfxMeeting = path.join(libDir, 'sfx', 'meeting.wav');
+    mkTone(introFile, 12, 330);
+    mkTone(transFile, 4, 440);
+    mkTone(bedFile, 20, 220);
+    mkTone(outroFile, 12, 294);
+    mkTone(sfxPaper, 1.5, 880);
+    mkTone(sfxMeeting, 4.0, 180);
+
+    fs.writeFileSync(path.join(libDir, 'index.json'), JSON.stringify({
+      version: 1,
+      items: [
+        { file: 'music/intro.wav', category: 'music', subType: 'intro', tags: { mood: ['温暖'], scene: ['片头'] }, durationSec: 12, source: { service: 'test', model: 'sine' }, prompt: '', createdAt: '2026-12-14', loopable: false },
+        { file: 'music/trans.wav', category: 'music', subType: 'transition', tags: { mood: ['克制'], scene: ['转场'] }, durationSec: 4, source: { service: 'test', model: 'sine' }, prompt: '', createdAt: '2026-12-14', loopable: false },
+        { file: 'music/bed_warm.wav', category: 'music', subType: 'bed', tags: { mood: ['温暖', '故事'], scene: ['故事铺底'] }, durationSec: 20, source: { service: 'test', model: 'sine' }, prompt: '', createdAt: '2026-12-14', loopable: true },
+        { file: 'music/outro.wav', category: 'music', subType: 'outro', tags: { mood: ['余韵'], scene: ['片尾'] }, durationSec: 12, source: { service: 'test', model: 'sine' }, prompt: '', createdAt: '2026-12-14', loopable: false },
+        { file: 'sfx/paper.wav', category: 'sfx', subType: 'action', tags: { mood: ['安静'], scene: ['翻纸', '报表'] }, durationSec: 1.5, source: { service: 'test', model: 'sine' }, prompt: '', createdAt: '2026-12-14', loopable: false },
+        { file: 'sfx/meeting.wav', category: 'sfx', subType: 'action', tags: { mood: ['临场'], scene: ['会议室', '办公室'] }, durationSec: 4.0, source: { service: 'test', model: 'sine' }, prompt: '', createdAt: '2026-12-14', loopable: false },
+      ],
+    }, null, 2));
+
+    const lib = loadSoundLibrary(libDir);
+    assert.equal(lib.music.length, 4);
+    assert.equal(lib.sfx.length, 2);
+
+    const chapters = [
+      {
+        title: '一',
+        turns: [
+          { speaker: 'A', text: '开场导语。', kind: 'intro' },
+          { speaker: 'A', text: '打开报表一看，数字不对劲。', kind: 'hook' },
+          { speaker: 'B', text: '报表原话不该叠音效。', quoteId: 'q1' },
+        ],
+      },
+      {
+        title: '二',
+        turns: [
+          { speaker: 'A', text: '会议室里没人说话。' },
+          { speaker: 'A', text: '带走一句话。', kind: 'takeaway' },
+        ],
+      },
+    ];
+    const chapterTimestamps = [
+      { title: '一', startSec: 0 },
+      { title: '二', startSec: 85 },
+    ];
+    const turnTimings = [
+      [0, 25, 55],
+      [85, 115],
+    ];
+    const plan = planEpisodeSoundDesign({
+      chapters,
+      chapterTimestamps,
+      turnTimings,
+      durationSec: 130,
+      domain: '管理',
+      form: 'case',
+      library: lib,
+    });
+    assert.ok(plan);
+    assert.ok(plan.introLeadSec > 0);
+    assert.ok(plan.musicCues.some((c) => c.role === 'intro'));
+    assert.ok(plan.musicCues.some((c) => c.role === 'transition_ch2'));
+    assert.ok(plan.musicCues.some((c) => c.role === 'outro'));
+    assert.ok(plan.musicCues.some((c) => c.role.startsWith('bed_')));
+    assert.ok(plan.sfxCues.length >= 1 && plan.sfxCues.length <= 4);
+    assert.equal(plan.sfxCues.some((c) => c.triggerText.includes('原话')), false, 'B 轮原文声绝不叠加音效');
+
+    // 用短干声（32 秒）实测完整 ffmpeg 混音 + 1 分钟（截短 15 秒）对照导出
+    const dryWav = path.join(dir, 'dry.wav');
+    mkTone(dryWav, 32, 260);
+    const shortPlan = planEpisodeSoundDesign({
+      chapters: [
+        { title: '一', turns: [{ speaker: 'A', text: '导语。', kind: 'intro' }, { speaker: 'A', text: '翻开报表。', kind: 'hook' }] },
+        { title: '二', turns: [{ speaker: 'A', text: '会议室里。' }, { speaker: 'A', text: '带走。', kind: 'takeaway' }] },
+      ],
+      chapterTimestamps: [{ title: '一', startSec: 0 }, { title: '二', startSec: 18 }],
+      turnTimings: [[0, 6], [18, 26]],
+      durationSec: 32,
+      library: lib,
+    });
+    const outM4a = path.join(dir, 'mixed.m4a');
+    const rendered = renderSoundDesignMix({
+      dryVoicePath: dryWav,
+      outputPath: outM4a,
+      plan: shortPlan,
+      workDir: dir,
+      ffmpegBin: 'ffmpeg',
+      format: 'm4a',
+    });
+    assert.ok(fs.existsSync(outM4a) && fs.statSync(outM4a).size > 10000);
+    assert.ok(rendered.mixSummary.finalLoudness);
+    assert.ok(rendered.mixSummary.finalLoudness.integratedLufs <= -14 && rendered.mixSummary.finalLoudness.integratedLufs >= -18);
+    assert.ok(rendered.mixSummary.finalLoudness.truePeakDb <= -1.0);
+
+    const cmpDir = path.join(dir, 'compare');
+    const cmp = exportBgmCompareClips({
+      dryVoicePath: dryWav,
+      mixedPath: outM4a,
+      outDir: cmpDir,
+      introLeadSec: shortPlan.introLeadSec,
+      durationSec: 12,
+      ffmpegBin: 'ffmpeg',
+      format: 'm4a',
+    });
+    assert.ok(fs.existsSync(cmp.noBgmPath) && fs.statSync(cmp.noBgmPath).size > 5000);
+    assert.ok(fs.existsSync(cmp.withBgmPath) && fs.statSync(cmp.withBgmPath).size > 5000);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

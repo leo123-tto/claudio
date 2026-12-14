@@ -19,6 +19,19 @@ import {
   runGpuctlEnsure,
 } from './tts/pc5090.js';
 import { DEFAULT_TTS_MODEL, isGeminiQuotaError, synthesizeGeminiMultiSpeaker } from './podcast-gemini.js';
+import {
+  DEFAULT_DRAMA3_MAX_CHARS,
+  prepareSpokenTextForDrama3,
+  splitSpokenTextForDrama3,
+  spokenCharLen,
+} from './podcast-prosody.js';
+import {
+  exportBgmCompareClips,
+  loadSoundLibrary,
+  planEpisodeSoundDesign,
+  renderSoundDesignMix,
+  resolveSoundLibraryDir,
+} from './podcast-sound.js';
 import { stripTags } from './tts/tags.js';
 
 export const DEFAULT_PC5090_WAIT_MS = Number(process.env.PODCAST_PC5090_WAIT_MS) || 60 * 60_000;
@@ -30,8 +43,9 @@ export const DEFAULT_PC5090_TEMPERATURE = 0.78;
 export const DEFAULT_PC5090_TOP_P = 0.85;
 export const DEFAULT_PC5090_QUOTE_TEMPERATURE = 0.74;
 export const DEFAULT_PC5090_QUOTE_TOP_P = 0.83;
-export const DEFAULT_PC5090_MAX_CHARS = 48;
+export const DEFAULT_PC5090_MAX_CHARS = DEFAULT_DRAMA3_MAX_CHARS;
 const SUBTURN_GAP_SEC = 0.16;
+export const DEFAULT_SILENCE_ANOMALY_SEC = 1.35;
 export const DEFAULT_GEMINI_QUOTE_STYLE = 'calm, even, slightly slow, reading a document aloud';
 export const GAPS = {
   turn: 0.45,
@@ -102,65 +116,13 @@ export function normalizePc5090Text(text) {
   return stripped.replace(/[,，:：;；、—–-]+(?=[”」』）》\]"']*$)/, '。');
 }
 
-function spokenCharLen(text) {
-  let n = 0;
-  for (const ch of String(text || '')) {
-    if (/[\u4e00-\u9fff\u3400-\u4dbf]/.test(ch)) n += 1;
-    else if (/[A-Za-z0-9]/.test(ch)) n += 0.5;
-    else if (/\S/.test(ch)) n += 0.35;
-  }
-  return n;
-}
-
-function splitKeepingDelim(str, re) {
-  const raw = str.split(re);
-  const out = [];
-  for (let i = 0; i < raw.length; i += 2) {
-    const piece = `${raw[i] || ''}${raw[i + 1] || ''}`.trim();
-    if (piece) out.push(piece);
-  }
-  return out;
-}
-
-// Drama 3 防长段塌缩：单轮超出 maxChars 等效字数时按句末标点切分，单句仍超长再按子句切分。
-export function splitTextForPc5090(text, maxChars = DEFAULT_PC5090_MAX_CHARS) {
-  const clean = normalizePc5090Text(text);
-  if (!clean) return [];
-  if (!maxChars || maxChars <= 0 || spokenCharLen(clean) <= maxChars) return [clean];
-
-  const sentences = splitKeepingDelim(clean, /([。！？!?；;]+[”」』）》\]"']*)/);
-  const units = [];
-  for (const sent of sentences) {
-    if (spokenCharLen(sent) <= maxChars) {
-      units.push(sent);
-    } else {
-      units.push(...splitKeepingDelim(sent, /([，,、：:——]+[”」』）》\]"']*)/));
-    }
-  }
-
-  const chunks = [];
-  let cur = '';
-  for (const u of units) {
-    if (!cur) {
-      cur = u;
-    } else if (spokenCharLen(cur + u) <= maxChars) {
-      cur += u;
-    } else {
-      chunks.push(normalizePc5090Text(cur));
-      cur = u;
-    }
-  }
-  if (cur) chunks.push(normalizePc5090Text(cur));
-
-  if (chunks.length >= 2 && spokenCharLen(chunks[chunks.length - 1]) < 4) {
-    const tail = chunks.pop();
-    if (spokenCharLen(chunks[chunks.length - 1] + tail) <= maxChars + 6) {
-      chunks[chunks.length - 1] = normalizePc5090Text(`${chunks[chunks.length - 1]}${tail}`);
-    } else {
-      chunks.push(tail);
-    }
-  }
-  return chunks.filter(Boolean);
+// Drama 3 防长段塌缩与断句保护：默认上限 64 等效字（单句放宽至 74 字，不把单句/原文声从中间劈开），
+// 仅在句末或逗号意群边界均衡切分，绝不在顿号或词中间切分，保留唯一实测有效的 [pause]。
+export function splitTextForPc5090(text, maxChars = DEFAULT_PC5090_MAX_CHARS, opts = {}) {
+  return splitSpokenTextForDrama3(text, {
+    maxChars,
+    ...opts,
+  });
 }
 
 export function findBinary(name, envKey = '') {
@@ -262,10 +224,12 @@ export function concatFinalAudio(fileList, outPath, ffmpegBin, workDir, { format
   const listFile = path.join(workDir, 'concat.txt');
   const content = fileList.map((f) => `file '${String(f).replace(/'/g, "'\\''")}'`).join('\n');
   fs.writeFileSync(listFile, `${content}\n`, 'utf8');
-  const targetFormat = String(format || (/\.m4a$/i.test(String(outPath || '')) ? 'm4a' : 'mp3')).toLowerCase();
-  const codecArgs = targetFormat === 'm4a'
-    ? ['-c:a', 'aac', '-b:a', '64k', '-movflags', '+faststart']
-    : ['-c:a', 'libmp3lame', '-b:a', '128k', '-write_xing', '1'];
+  const targetFormat = String(format || (/\.wav$/i.test(String(outPath || '')) ? 'wav' : (/\.m4a$/i.test(String(outPath || '')) ? 'm4a' : 'mp3'))).toLowerCase();
+  const codecArgs = targetFormat === 'wav'
+    ? ['-c:a', 'pcm_s16le']
+    : (targetFormat === 'm4a'
+      ? ['-c:a', 'aac', '-b:a', '64k', '-movflags', '+faststart']
+      : ['-c:a', 'libmp3lame', '-b:a', '128k', '-write_xing', '1']);
   execFileSync(ffmpegBin, [
     '-loglevel', 'error', '-y',
     '-f', 'concat', '-safe', '0', '-i', listFile,
@@ -574,6 +538,7 @@ export async function resolvePc5090Voices({
 async function synthTurnPc5090(text, voice, {
   baseUrl,
   lead = resolvePc5090Lead(),
+  allowPauseTag = true,
   temperature = parseSamplingParam(undefined, 'PODCAST_PC5090_TEMPERATURE', DEFAULT_PC5090_TEMPERATURE),
   topP = parseSamplingParam(undefined, 'PODCAST_PC5090_TOP_P', DEFAULT_PC5090_TOP_P, { min: 0.1, max: 1 }),
   fetchFn = fetch,
@@ -583,7 +548,7 @@ async function synthTurnPc5090(text, voice, {
   waitForLaneFn = null,
   onProgress = () => {},
 }) {
-  const cleanText = normalizePc5090Text(text);
+  const cleanText = prepareSpokenTextForDrama3(text, { allowPauseTag });
   const cleanLead = resolvePc5090Lead(lead);
   const promptText = cleanLead ? `${cleanLead} ${cleanText}` : cleanText;
   let lastError = null;
@@ -769,7 +734,13 @@ export async function synthesizeEpisodeAudio({
   pc5090QuoteTopP = undefined,
   pc5090MaxChars = undefined,
   geminiQuoteStyle = DEFAULT_GEMINI_QUOTE_STYLE,
-  ttsMode = 'auto', // 'auto' | 'pc5090' | 'gemini'
+  ttsMode = 'pc5090', // 默认固定本地 5090 Drama 3；'gemini' 仅作 demo/测试用途
+  enforceLocal5090 = false,
+  soundDesign = process.env.PODCAST_SOUND_DESIGN !== '0',
+  soundLibDir = '',
+  domain = '',
+  form = '',
+  exportCompareDir = '',
   pc5090Cfg = currentPc5090Config(),
   pc5090WaitMs = DEFAULT_PC5090_WAIT_MS,
   voiceConfig = null,
@@ -818,6 +789,13 @@ export async function synthesizeEpisodeAudio({
   const geminiVoiceA = parseGeminiVoiceSpec(configuredVoiceA);
   const geminiVoiceB = parseGeminiVoiceSpec(configuredVoiceB);
   const needsGeminiKey = ttsMode === 'gemini' || Boolean(geminiVoiceA) || (!effectiveSingleHost && Boolean(geminiVoiceB));
+
+  if (enforceLocal5090 && needsGeminiKey) {
+    throw Object.assign(
+      new Error('听讲成片配音固定走 5090 Fish Drama 3（云端 Gemini TTS 仅限 demo/参考音，禁止用于整期配音）'),
+      { code: 'PODCAST_CLOUD_TTS_DISABLED' },
+    );
+  }
 
   if (needsGeminiKey) {
     if (!geminiApiKey) {
@@ -1001,8 +979,10 @@ export async function synthesizeEpisodeAudio({
           const turnTemp = isQuoteRole ? effectiveTempB : effectiveTempA;
           const turnTopP = isQuoteRole ? effectiveTopPB : effectiveTopPA;
           const usePc5090Loudnorm = isHybrid || isV3 || !pcVoices.singleHost;
-          const pieces = splitTextForPc5090(turn.text, effectivePc5090MaxChars);
-          const effectivePieces = pieces.length ? pieces : [String(turn.text || '').trim()];
+          const rawSpoken = String(turn.ttsText || turn.text || '').trim();
+          const allowPauseTag = !isQuoteRole;
+          const pieces = splitTextForPc5090(rawSpoken, effectivePc5090MaxChars, { allowPauseTag });
+          const effectivePieces = pieces.length ? pieces : [rawSpoken];
           for (const [pi, pieceText] of effectivePieces.entries()) {
             if (pi > 0) {
               const subGap = getSilence(SUBTURN_GAP_SEC);
@@ -1020,6 +1000,7 @@ export async function synthesizeEpisodeAudio({
               const rawMp3 = await synthTurnPc5090(pieceText, voice, {
                 baseUrl: pc5090Cfg.baseUrl,
                 lead: effectivePc5090Lead,
+                allowPauseTag,
                 temperature: turnTemp,
                 topP: turnTopP,
                 fetchFn,
@@ -1033,7 +1014,7 @@ export async function synthesizeEpisodeAudio({
               normalizeToMp3(rawFile, candNorm, ffmpegBin, { loudnorm: usePc5090Loudnorm });
               fs.rmSync(rawFile, { force: true });
               const candDur = probeDurationSec(candNorm, { ffprobeBin });
-              const candClean = candDur <= maxPieceSec && !hasLongSilence(candNorm, ffmpegBin, 1.6);
+              const candClean = candDur <= maxPieceSec && !hasLongSilence(candNorm, ffmpegBin, DEFAULT_SILENCE_ANOMALY_SEC);
               const better = (!bestFile)
                 || (candClean && !bestClean)
                 || (candClean === bestClean && candDur < bestDur);
@@ -1136,17 +1117,100 @@ export async function synthesizeEpisodeAudio({
     }
   }
 
-  concatFinalAudio(segmentFiles, outputPath, ffmpegBin, runDir);
-  const finalRawSec = probeDurationSec(outputPath, { ffprobeBin }) || cursorSec;
-  if (cursorSec > 0 && finalRawSec > 0 && Math.abs(finalRawSec - cursorSec) > 1.5) {
-    const ratio = finalRawSec / cursorSec;
-    for (const ch of chapterTimestamps) {
-      ch.startSec = Math.round(ch.startSec * ratio);
+  // 检测是否启用克制声音设计（仅在显式找到素材库且干声时长 ≥ 15 s 时启用，不干扰短单测）
+  const fallbackHome = Boolean(soundLibDir || process.env.PODCAST_SOUND_LIB_DIR || path.resolve(dataDir) === path.resolve(config.paths.dataRoot));
+  const resolvedSoundDir = soundDesign
+    ? resolveSoundLibraryDir({
+      soundLibDir,
+      dataDir,
+    })
+    : '';
+  const allowResolvedDir = resolvedSoundDir
+    && (fallbackHome || resolvedSoundDir.startsWith(path.resolve(dataDir) + path.sep));
+  const soundLibrary = allowResolvedDir ? loadSoundLibrary(resolvedSoundDir) : null;
+
+  let soundDesignSummary = null;
+  let compareClips = null;
+  let finalRawSec = 0;
+
+  if (soundLibrary && cursorSec >= 15) {
+    const dryVoiceWav = path.join(runDir, 'voice-dry.wav');
+    concatFinalAudio(segmentFiles, dryVoiceWav, ffmpegBin, runDir, { format: 'wav' });
+    const dryRealSec = probeDurationSec(dryVoiceWav, { ffprobeBin }) || cursorSec;
+    if (cursorSec > 0 && dryRealSec > 0 && Math.abs(dryRealSec - cursorSec) > 1.5) {
+      const ratio = dryRealSec / cursorSec;
+      for (const ch of chapterTimestamps) {
+        ch.startSec = Math.round(ch.startSec * ratio);
+      }
+      for (let ci = 0; ci < turnTimings.length; ci += 1) {
+        for (let ti = 0; ti < turnTimings[ci].length; ti += 1) {
+          if (Number.isFinite(turnTimings[ci][ti])) {
+            turnTimings[ci][ti] = Math.round(turnTimings[ci][ti] * ratio * 10) / 10;
+          }
+        }
+      }
     }
-    for (let ci = 0; ci < turnTimings.length; ci += 1) {
-      for (let ti = 0; ti < turnTimings[ci].length; ti += 1) {
-        if (Number.isFinite(turnTimings[ci][ti])) {
-          turnTimings[ci][ti] = Math.round(turnTimings[ci][ti] * ratio * 10) / 10;
+    const plan = planEpisodeSoundDesign({
+      chapters,
+      chapterTimestamps,
+      turnTimings,
+      durationSec: dryRealSec,
+      domain,
+      form,
+      library: soundLibrary,
+    });
+    if (plan) {
+      const mixRes = renderSoundDesignMix({
+        dryVoicePath: dryVoiceWav,
+        outputPath,
+        plan,
+        workDir: runDir,
+        ffmpegBin,
+        onProgress,
+      });
+      soundDesignSummary = mixRes.mixSummary;
+      // 章节与轮次时间戳加上片头音乐先行偏移（第 1 章起始仍为 0，便于从片头完整起播）
+      if (plan.introLeadSec > 0) {
+        for (let ci = 1; ci < chapterTimestamps.length; ci += 1) {
+          chapterTimestamps[ci].startSec = Math.round(chapterTimestamps[ci].startSec + plan.introLeadSec);
+        }
+        for (let ci = 0; ci < turnTimings.length; ci += 1) {
+          for (let ti = 0; ti < turnTimings[ci].length; ti += 1) {
+            if (Number.isFinite(turnTimings[ci][ti])) {
+              turnTimings[ci][ti] = Math.round((turnTimings[ci][ti] + plan.introLeadSec) * 10) / 10;
+            }
+          }
+        }
+      }
+      if (exportCompareDir) {
+        compareClips = exportBgmCompareClips({
+          dryVoicePath: dryVoiceWav,
+          mixedPath: outputPath,
+          outDir: exportCompareDir,
+          introLeadSec: plan.introLeadSec,
+          durationSec: 65,
+          ffmpegBin,
+          format: /\.mp3$/i.test(String(outputPath || '')) ? 'mp3' : 'm4a',
+        });
+      }
+      finalRawSec = probeDurationSec(outputPath, { ffprobeBin }) || plan.totalDurationSec;
+    } else {
+      concatFinalAudio(segmentFiles, outputPath, ffmpegBin, runDir);
+      finalRawSec = probeDurationSec(outputPath, { ffprobeBin }) || cursorSec;
+    }
+  } else {
+    concatFinalAudio(segmentFiles, outputPath, ffmpegBin, runDir);
+    finalRawSec = probeDurationSec(outputPath, { ffprobeBin }) || cursorSec;
+    if (cursorSec > 0 && finalRawSec > 0 && Math.abs(finalRawSec - cursorSec) > 1.5) {
+      const ratio = finalRawSec / cursorSec;
+      for (const ch of chapterTimestamps) {
+        ch.startSec = Math.round(ch.startSec * ratio);
+      }
+      for (let ci = 0; ci < turnTimings.length; ci += 1) {
+        for (let ti = 0; ti < turnTimings[ci].length; ti += 1) {
+          if (Number.isFinite(turnTimings[ci][ti])) {
+            turnTimings[ci][ti] = Math.round(turnTimings[ci][ti] * ratio * 10) / 10;
+          }
         }
       }
     }
@@ -1164,5 +1228,7 @@ export async function synthesizeEpisodeAudio({
     runDir,
     scriptSha256,
     ttsFallback,
+    ...(soundDesignSummary ? { soundDesign: soundDesignSummary } : {}),
+    ...(compareClips ? { compareClips } : {}),
   };
 }

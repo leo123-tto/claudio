@@ -89,6 +89,7 @@ claudio/
 │  ├─ architecture.md        # 四层架构详解
 │  ├─ 上手指南.md            # 本地跑起来、代码地图、加按钮的例子、手机调试、常见坑
 │  ├─ 自部署.md              # 自己部署个人版 / 公用版
+│  ├─ 音频混音参数表.md       # 有声剧与听讲公开混音参数表（7 维出处 + 执行参数）及仓外可复用声音素材库（~/Documents/声音素材库/）规范
 │  └─ hub-api.md             # 公用版需要的 hub 接口契约（hub 不在本仓库）
 ├─ server/
 │  ├─ index.js               # Express + WS 入口（:8080）· finalizeEpisode 组队列 · /proxy 音频代理
@@ -151,9 +152,11 @@ claudio/
 │  ├─ podcast-content-guard.js # 每周听讲轻量安全网检查（只盯客户案件与具体案号 + 外置 podcasts/content-blocklist.txt，不进仓库）：命中时写告警日志但不阻断发布，亦支持扫描 brief.json 与预告
 │  ├─ podcast-topics.js      # 听讲课程表队列（podcasts/topics.json，含 importSeason / nextAfter / 钉住来源）与外置听众画像（profile.json / listener.md）
 │  ├─ podcast-papers.js      # 免费学术库检索（OpenAlex / Semantic Scholar / arXiv）与钉住来源抓取（PDF + 网页）：奠基论文硬校验、三档 readScope（fulltext / abstract_only / metadata_only）、摘录 60k 与全文不截断 searchableText
-│  ├─ podcast-gemini.js      # Gemini 客户端：强制显式 GEMINI_API_KEY_FILE（不静默回退）、响应即入账、消化与四数组原句比对、说书式写稿与局部定向删改、质量闸门（最多 2 次修改；仅 L8 比方超限先定向删减，仍不过降告警；事实/引文/来源硬检查与低温度事实复核绝不放宽）与备选配音
-│  ├─ podcast-lint.js        # 听讲 v3 纯代码文稿检查（L1–L13；L8 主讲比方按轮次计数并附位置清单，支持定向修改清单与软约束降级告警）与外置扩展禁词 podcasts/lint-extra.txt
-│  ├─ podcast-tts.js         # 听讲配音拼接：严格音色白名单（不自动替换、排除名单为空拒绝运行）、Drama 3 本地双声部采样参数（0.78/0.85 与 0.74/0.83、默认从容说书 lead、标点归一、长轮切分与统一响度）、五档停顿表（GAPS / gapAfter）、引文声开关（quoteVoice）、scriptSha256、DJ 让路、独立 runDir、ffmpeg 拼单一 64k AAC `.m4a`（`+faststart`，兼容 `.mp3`）并回填章节与逐轮时间戳
+│  ├─ podcast-gemini.js      # Gemini 客户端：强制显式 GEMINI_API_KEY_FILE（不静默回退）、响应即入账、消化（2–4 核心概念）与四数组原句比对、说书式写稿（30 秒导语定坐标 + 熟悉场景开场 + 术语大白话 + 章末小结）与局部定向删改、质量闸门（最多 2 次修改；仅 L8 比方超限先定向删减，仍不过降告警；事实/引文/来源硬检查与低温度事实复核绝不放宽）；云端 TTS 仅限试音 demo/参考音
+│  ├─ podcast-lint.js        # 听讲 v3 纯代码文稿检查（L1–L14：含 30 秒导语与领域点题、统计黑话拦截、2–4 概念上限、非末章 chapter_wrap 小结；L8 主讲比方按轮次计数并附位置清单，支持定向修改清单与软约束降级告警）与外置扩展禁词 podcasts/lint-extra.txt
+│  ├─ podcast-prosody.js     # 送 Fish Drama 3 配音前的朗读断句与气口处理：去引号/中点/伤气口逗号与禁用 `<slow>`，按意群均衡切分（默认 64 字、单句 ≤74 字不硬拆、不拆顿号不留残尾），可选低温度模型标注自然标点与稀疏 `[pause]` 并逐字严格校验
+│  ├─ podcast-sound.js       # 听讲克制声音设计与自动混音（纯 Node + ffmpeg，参数对齐 docs/音频混音参数表.md）：读取仓外素材库（index.json，先查再复用），编排片头/转场/轻铺底/片尾与克制音效，静态响度定锚 + 人声口袋 EQ + 侧链自动闪避 + 双遍 EBU R128 母带（-16 LUFS / -1.5 dBTP），支持导出 1 分钟有无 BGM 对照
+│  ├─ podcast-tts.js         # 听讲配音拼接：默认与成片强制走自建 Fish Drama 3（`enforceLocal5090` 禁成片走云端 TTS）、严格音色白名单、双声部采样参数、接入 podcast-prosody 意群切分与静音重试、五档停顿表（GAPS / gapAfter）、引文声开关、scriptSha256、DJ 让路、独立 runDir、可选接入 podcast-sound 混音并回填章节与逐轮时间戳
 │  ├─ podcast-budget.js      # 独立费用与配额护栏（加文件锁 budget.lock）：Deep Research 每周最多 2 次、月度上限、逐期写 podcasts/cost.log
 │  ├─ podcast-input.js       # 手动模式公开输入白名单（只收 podcasts/inbox/ 内 realpath 真实文件或经 DNS + 逐跳重定向私网 IP 校验的公开网址）
 │  ├─ dramas.js              # 有声剧：数据目录 dramas/ 读取（按「宇宙 → 作品 → 章节」分层，不进仓库）、路径安全与 manifest 校验、防剧透内容分层、Range 206 + 4 倍码率限速（威慑级防下载，并发默认个人版 8 / 公用版 4）与访问审计、进度持久化；个人版依赖内网/反代访问边界（`CLAUDIO_DRAMA_ONLY=1` 仅界面预览，不做路由隔离），非个人版未传 `authorize` 默认拒绝挂载，公用版未授权及 `drama_only` 成员访问电台/听讲/默认音源一律 404「不存在」
@@ -179,7 +182,7 @@ claudio/
 │  ├─ gen-favorites.mjs      # 歌单 → user/favorites.md 曲库
 │  ├─ fix-notebook-kinds.mjs # 一次性：笔记本里错归进「事」的口味条目改回「歌」（默认 dry-run，--apply 先备份）
 │  ├─ stamp-version.mjs      # 部署前跑：写 server/version.json（git 短号 + 时间，不进仓库），容器里没有 .git，页面靠它显示版本
-│  ├─ generate-podcast.mjs   # 每周听讲生成脚本（v3 六步流程；支持 --next / --topic-id / --script --brief / --dry-run / --quote-voice / --revoice / --check / --input）
+│  ├─ generate-podcast.mjs   # 每周听讲生成脚本（v3 六步流程；成片默认走自建 Drama 3 禁云端 TTS；支持 --next / --topic-id / --private / --no-mark-topic / --title-prefix / --sound-lib / --no-sound-design / --export-bgm-compare / --no-prosody / --script --brief / --dry-run / --quote-voice / --revoice / --check / --input）
 │  ├─ podcast-topics.mjs     # 课程表管理命令（init / list / add [--front] / skip / import / show）
 │  ├─ gen-voice-pack.mjs     # 离线在自建 TTS 服务预合成通用短句包到 web/voice-pack/（音频文件不进仓库）
 │  └─ ncm-login.mjs          # 网易云扫码登录拿 cookie

@@ -31,6 +31,7 @@ import {
 import { loadPublicInput } from '../server/podcast-input.js';
 import { lintScript, loadExtraLintBans } from '../server/podcast-lint.js';
 import { buildSourceRecords, formatSourceRecordsForPrompt, gatherTopicPapers } from '../server/podcast-papers.js';
+import { annotateScriptProsody } from '../server/podcast-prosody.js';
 import {
   appendNextHook,
   createTopicQueue,
@@ -54,7 +55,15 @@ function parseArgs(argv) {
     briefPath: '',
     dryRun: false,
     quoteVoice: '',
-    tts: 'auto',
+    tts: 'pc5090',
+    allowCloudTtsDemo: false,
+    noProsody: false,
+    noSoundDesign: false,
+    soundLibDir: '',
+    exportCompareDir: '',
+    privateOnly: false,
+    noMarkTopic: false,
+    titlePrefix: '',
     research: 'auto', // 'auto' | 'force' | 'off'
     noCache: false,
     dataDir: '',
@@ -69,11 +78,19 @@ function parseArgs(argv) {
     else if (a === '--domain' && argv[i + 1]) args.domain = argv[++i];
     else if (a === '--input' && argv[i + 1]) args.input = argv[++i];
     else if (a === '--title' && argv[i + 1]) args.title = argv[++i];
+    else if (a === '--title-prefix' && argv[i + 1]) args.titlePrefix = argv[++i];
     else if (a === '--script' && argv[i + 1]) args.scriptPath = argv[++i];
     else if (a === '--brief' && argv[i + 1]) args.briefPath = argv[++i];
     else if (a === '--dry-run') args.dryRun = true;
     else if (a === '--quote-voice' && argv[i + 1]) args.quoteVoice = argv[++i];
     else if (a === '--tts' && argv[i + 1]) args.tts = argv[++i];
+    else if (a === '--allow-cloud-tts-demo') args.allowCloudTtsDemo = true;
+    else if (a === '--no-prosody') args.noProsody = true;
+    else if (a === '--no-sound-design') args.noSoundDesign = true;
+    else if (a === '--sound-lib' && argv[i + 1]) args.soundLibDir = argv[++i];
+    else if (a === '--export-bgm-compare' && argv[i + 1]) args.exportCompareDir = argv[++i];
+    else if (a === '--private') args.privateOnly = true;
+    else if (a === '--no-mark-topic') args.noMarkTopic = true;
     else if (a === '--with-research') args.research = 'force';
     else if (a === '--no-research') args.research = 'off';
     else if (a === '--no-cache') args.noCache = true;
@@ -83,10 +100,10 @@ function parseArgs(argv) {
       console.log([
         '用法：',
         '  node scripts/generate-podcast.mjs --next [--domain AI|心理|管理|金融] [--dry-run] [--quote-voice voice|narrator] [--data-dir <dir>]',
-        '  node scripts/generate-podcast.mjs --topic-id <id> [--dry-run] [--quote-voice voice|narrator] [--no-cache]',
+        '  node scripts/generate-podcast.mjs --topic-id <id> [--id <epId>] [--private] [--no-mark-topic] [--title-prefix "..."] [--sound-lib <dir>] [--export-bgm-compare <dir>] [--no-cache]',
         '  node scripts/generate-podcast.mjs --topic-id <id> --id <epId> --script <script.json> --brief <brief.json> [--dry-run] [--quote-voice voice|narrator]',
-        '  node scripts/generate-podcast.mjs --input <podcasts/inbox/内文件|https://...> [--title "..."] [--tts auto|pc5090|gemini]',
-        '  node scripts/generate-podcast.mjs --revoice <episodeId> [--quote-voice voice|narrator] [--tts auto|pc5090|gemini] [--data-dir <dir>]',
+        '  node scripts/generate-podcast.mjs --input <podcasts/inbox/内文件|https://...> [--title "..."] [--tts pc5090]',
+        '  node scripts/generate-podcast.mjs --revoice <episodeId> [--quote-voice voice|narrator] [--sound-lib <dir>] [--no-sound-design] [--data-dir <dir>]',
         '  node scripts/generate-podcast.mjs --check <episodeId> [--data-dir <dir>]',
       ].join('\n'));
       process.exit(0);
@@ -285,6 +302,14 @@ async function main() {
   const needsGeminiVoice = args.tts === 'gemini'
     || Boolean(parseGeminiVoiceSpec(effectiveVoiceA))
     || Boolean(parseGeminiVoiceSpec(effectiveVoiceB));
+  if (needsGeminiVoice && !args.allowCloudTtsDemo) {
+    throw Object.assign(
+      new Error(`听讲成片配音固定走 5090 Fish Drama 3（当前配置触发云端 TTS：tts=${args.tts}, voiceA=${effectiveVoiceA}, voiceB=${effectiveVoiceB}）；云端 TTS 仅限 demo/参考音，如需显式调试请加 --allow-cloud-tts-demo`),
+      { code: 'PODCAST_CLOUD_TTS_DISABLED' },
+    );
+  }
+  const enforceLocal5090 = !args.allowCloudTtsDemo;
+  const soundDesignEnabled = !args.noSoundDesign && process.env.PODCAST_SOUND_DESIGN !== '0';
   const isManualScript = Boolean(args.scriptPath && args.briefPath);
   const skipGeminiKey = (args.revoice && !needsGeminiVoice)
     || (isManualScript && (args.dryRun || !needsGeminiVoice));
@@ -327,6 +352,12 @@ async function main() {
         formatVersion: scriptFormatVersion,
         quoteVoice: effectiveRevoiceQuote,
         ttsMode: args.tts,
+        enforceLocal5090,
+        soundDesign: soundDesignEnabled,
+        soundLibDir: args.soundLibDir,
+        domain: existing.domain || '',
+        form: existing.form || '',
+        exportCompareDir: args.exportCompareDir,
         voiceConfig: profile.voices,
         geminiApiKey: apiKey,
         budget,
@@ -353,6 +384,7 @@ async function main() {
         ttsProvider: ttsRes.ttsProvider,
         voices: ttsRes.voices,
         chapters: ttsRes.chapters,
+        ...(ttsRes.soundDesign ? { soundDesign: ttsRes.soundDesign } : {}),
         revoicedAt: new Date().toISOString(),
       };
       const updatedScript = {
@@ -363,6 +395,7 @@ async function main() {
           startSec: ttsRes.chapters[idx]?.startSec ?? ch.startSec ?? 0,
         })),
         ...(scriptFormatVersion >= 3 ? { scriptSha256: expectedSha } : {}),
+        ...(ttsRes.soundDesign ? { soundDesign: ttsRes.soundDesign } : {}),
         revoicedAt: updatedEpisode.revoicedAt,
       };
       applyPrePublishContentCheck({ episode: updatedEpisode, script: updatedScript, podcastsDir });
@@ -444,6 +477,11 @@ async function main() {
         workDir: path.join(workDir, 'segs'),
         dataDir,
         ttsMode: args.tts,
+        enforceLocal5090,
+        soundDesign: soundDesignEnabled,
+        soundLibDir: args.soundLibDir,
+        domain: args.domain || '',
+        exportCompareDir: args.exportCompareDir,
         voiceConfig: profile.voices,
         geminiApiKey: apiKey,
         budget,
@@ -593,6 +631,7 @@ async function main() {
       const lint = lintScript(script, brief, {
         quoteMode: quoteVoice,
         hasPrevCarry: false,
+        domain,
         profileTerms: profile.profileTerms,
         extraBans,
       });
@@ -705,6 +744,7 @@ async function main() {
         lintOpts: {
           quoteMode: quoteVoice,
           hasPrevCarry: Boolean(prevCarry),
+          domain,
           profileTerms: profile.profileTerms,
           extraBans,
         },
@@ -737,7 +777,21 @@ async function main() {
       }
       log(`写稿与质量闸门通过（写稿 ${gateRes.attempts} 次，花费 $${gateRes.cost.totalUsd.toFixed(4)}）：《${script.title}》，${JSON.stringify(gateRes.lint.stats)}`);
 
-      currentStage = '4/6 接下期预告与落草稿';
+      currentStage = '4/6 朗读断句、接下期预告与落草稿';
+      if (!args.noProsody) {
+        try {
+          const prosodyRes = await annotateScriptProsody({
+            apiKey,
+            chapters: script.chapters,
+            budget,
+            onProgress: log,
+          });
+          script = { ...script, chapters: prosodyRes.chapters };
+          scriptUsd = Math.round((scriptUsd + (Number(prosodyRes.cost?.usd) || 0)) * 10000) / 10000;
+        } catch (err) {
+          log(`朗读断句模型调用失败，回退确定性意群规则（不阻断出片）：${redactKey(err.message, apiKey)}`);
+        }
+      }
       const nextTopic = queue.nextAfter(topic.id);
       if (nextTopic?.hook) {
         script = appendNextHook(script, nextTopic.hook);
@@ -778,6 +832,12 @@ async function main() {
       formatVersion: 3,
       quoteVoice,
       ttsMode: args.tts,
+      enforceLocal5090,
+      soundDesign: soundDesignEnabled,
+      soundLibDir: args.soundLibDir,
+      domain,
+      form: brief?.form || script.form || topic.form || 'question',
+      exportCompareDir: args.exportCompareDir,
       voiceConfig: profile.voices,
       geminiApiKey: apiKey,
       budget,
@@ -801,6 +861,9 @@ async function main() {
     const effectiveForm = brief?.form || script.form || topic.form || 'question';
     const carry = script.carry || brief?.carry || {};
 
+    const displayTitle = args.titlePrefix
+      ? `${args.titlePrefix}${script.title}`.slice(0, 80)
+      : script.title;
     const episodePayload = {
       id: episodeId,
       date: existingPrev?.date || today,
@@ -810,7 +873,7 @@ async function main() {
       quoteVoice,
       domain,
       topicId: topic.id,
-      title: script.title,
+      title: displayTitle,
       summary: script.summary,
       durationSec: ttsRes.durationSec,
       ttsProvider: ttsRes.ttsProvider,
@@ -820,6 +883,7 @@ async function main() {
       sources: mergedSources,
       carry,
       scriptSha256,
+      ...(ttsRes.soundDesign ? { soundDesign: ttsRes.soundDesign } : {}),
       cost: {
         currency: 'USD',
         totalUsd,
@@ -832,7 +896,7 @@ async function main() {
       id: episodeId,
       formatVersion: 3,
       form: effectiveForm,
-      title: script.title,
+      title: displayTitle,
       domain,
       chapters: attachTurnTimings(script.chapters, ttsRes.turnTimings).map((ch, idx) => ({
         title: ttsRes.chapters[idx]?.title || ch.title,
@@ -844,6 +908,7 @@ async function main() {
       sources: mergedSources,
       carry,
       scriptSha256,
+      ...(ttsRes.soundDesign ? { soundDesign: ttsRes.soundDesign } : {}),
       generatedAt: nowIso,
       ...(existingPrev ? { revoicedAt: nowIso } : {}),
     };
@@ -853,6 +918,10 @@ async function main() {
       script: fullScriptPayload,
       podcastsDir,
     });
+    if (args.privateOnly) {
+      episodePayload.publicPublish = false;
+      log('已启用 --private：本期仅个人版可见，不对公用版暴露');
+    }
     if (existingPrev) {
       archiveExistingEpisodeDir(podcastsDir, episodeId, 'pre-rewrite');
     }
@@ -864,7 +933,11 @@ async function main() {
     });
     if (existingPrev) store.resetProgressForUpdate(saved.id, saved.revoicedAt);
     fs.rmSync(draftFile, { force: true });
-    queue.markStatus(topic.id, 'done', { episodeId: saved.id });
+    if (!args.noMarkTopic && !args.privateOnly) {
+      queue.markStatus(topic.id, 'done', { episodeId: saved.id });
+    } else {
+      log(`已跳过课程表状态改写（保留 ${topic.id} 原状态不变）`);
+    }
     const costLine = budget.appendCostLog({
       episodeId: saved.id,
       kind,

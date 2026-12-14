@@ -293,7 +293,7 @@ export function validateEpisode(episode, { strictKnowledge = false, strictWeekly
     errors.push('glossary 必须是数组');
   } else {
     const isV3 = Number(episode.formatVersion) >= 3;
-    const min = isV3 ? 3 : (strict ? 10 : 1);
+    const min = isV3 ? 2 : (strict ? 10 : 1);
     const max = isV3 ? 8 : (strict ? 20 : 30);
     if (episode.glossary.length < min || episode.glossary.length > max) {
       errors.push(`glossary 数量需在 ${min}–${max} 之间（当前 ${episode.glossary.length}）`);

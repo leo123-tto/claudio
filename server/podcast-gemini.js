@@ -36,8 +36,8 @@ export const DEFAULT_TTS_MODEL = 'gemini-3.8-flash-tts';
 export const DEFAULT_LISTENER_BLOCK = '听众是一位不写代码的专业人士，下面用「你」称呼。除此之外对他一无所知，不要写任何关于他个人的话。';
 
 export const ALLOWED_V3_TURN_KINDS = new Set([
-  'hook', 'profile', 'recap', 'question', 'guess', 'metaphor',
-  'midrecap', 'limits', 'scope', 'inference', 'takeaway', 'road', 'next',
+  'intro', 'hook', 'profile', 'recap', 'question', 'guess', 'metaphor',
+  'chapter_wrap', 'midrecap', 'limits', 'scope', 'inference', 'takeaway', 'road', 'next',
 ]);
 
 export const FORM_SKELETONS = {
@@ -413,7 +413,7 @@ export function buildDigestPrompt({
     'E. 值得原样念出来的原话（quotes）：2 到 6 条。挑的标准：听的人会想知道「原话到底怎么说的」。每条给出原文 quote 和忠实的中文翻译 zh（不超过 70 个汉字，为听而译，但不改意思、不加词、不合并两句）。',
     'F. 边界（limits）：这个结论管不到哪儿、样本和方法的局限、作者自己的保留措辞、有没有复现争议。每条附 quote。心理学题目必须写这一项；材料里没提复现情况，就在 gaps 里写「材料未涉及复现情况」。',
     'G. 可以给出的推论（inferences）：从机制顺着推到听众工作里的 1 到 3 条。它们不是材料的结论，单独放，不附 quote，每条写明是从哪几条事实推出来的。金融题目不得包含任何投资建议。',
-    'H. 术语（terms）：这一期绕不开的 3 到 6 个词。中文、英文原名、一句大白话解释。解释里的内容也必须在 facts 里有依据。',
+    'H. 术语（terms）：这一期真正绕不开的 2 到 4 个核心概念（优先只留 2 到 3 个，宁少勿多；回归模型、中介作用、信度、组内相关系数这类统计方法词不要放进 terms）。给出中文、英文原名、一句大白话解释。解释里的内容也必须在 facts 里有依据。',
     'I. 四样留给下一期的东西（carry）：oneLine（带走的一句话，40 字内）、recapQuestion（两周后回问用的问题）、recapAnswer（一两句的答案）、roadQuestion（留给听的人路上想的问题，要能用他自己的经历回答，没有标准答案）。',
     '',
     '【输出：严格的 JSON，不要任何额外文字】',
@@ -740,7 +740,7 @@ export function buildFactCheckPrompt({
   script,
   listenerBlock = '',
 } = {}) {
-  const selfDeclaredKinds = new Set(['inference', 'metaphor', 'guess', 'road']);
+  const selfDeclaredKinds = new Set(['intro', 'hook', 'inference', 'metaphor', 'guess', 'chapter_wrap', 'road']);
   const scriptLines = [];
   for (const [ci, ch] of (script?.chapters || []).entries()) {
     scriptLines.push(`【第 ${ci + 1} 章：${ch.title}】`);
@@ -770,7 +770,7 @@ export function buildFactCheckPrompt({
     '7. listener_invention：对听众说的话里，出现了下面【听众画像】没有写明的个人情况，或者把他没做的事说成在做、已做。',
     '8. hook_unanswered：某一段结尾提出的问题，在后文没有被回答。',
     '',
-    '注意：标了 [kind=inference]、[kind=metaphor]、[kind=guess]、[kind=road] 的轮次，如果是对底稿事实的合理推演或比方，复核时不按「无出处事实」报错；但如果借 inference 塞进底稿外未核实的外部事实、所谓「通行的说法」，或自称「没核对出处 / 未核实 / 没查证」，仍必须标为 severity="error"（unsupported_fact）。',
+    '注意：标了 [kind=intro] 的开头导语，以及第一章 [kind=hook] 中明确用「假如 / 想象一下」引出的听众日常假设场景，属于开场定坐标与情境代入，不按论文外无出处事实报错（但仍必须严守【听众画像】，不得编造真实人物、案件、数字或替听众宣布现状）；标了 [kind=inference]、[kind=metaphor]、[kind=guess]、[kind=chapter_wrap]、[kind=road] 的轮次，如果是对底稿事实的合理推演、比方或章节收口，复核时不按「无出处事实」报错；但如果借 inference 塞进底稿外未核实的外部事实、所谓「通行的说法」，或自称「没核对出处 / 未核实 / 没查证」，仍必须标为 severity="error"（unsupported_fact）。',
     ...(listenerText ? ['', '【听众画像】', listenerText] : []),
     '',
     '【严格输出以下 JSON（不要额外文字）】',
@@ -1169,6 +1169,8 @@ export function normalizeScriptPayload(raw, {
       if (quoteId) item.quoteId = quoteId;
       const pause = String(turn?.pause || '').trim();
       if (pause === 'beat' || pause === 'long') item.pause = pause;
+      const ttsText = String(turn?.ttsText || '').replace(/\s+/g, ' ').trim();
+      if (ttsText && ttsText !== text) item.ttsText = ttsText;
       turns.push(item);
     }
     if (!chTitle || turns.length === 0) continue;
@@ -1195,9 +1197,9 @@ export function normalizeScriptPayload(raw, {
   const warnings = [];
   let finalGlossary;
   if (isV3) {
-    finalGlossary = glossary.slice(0, 8);
-    if (finalGlossary.length < 3) {
-      warnings.push(`听讲 v3 名词卡少于 3 张（实际 ${finalGlossary.length} 张）`);
+    finalGlossary = glossary.slice(0, 6);
+    if (finalGlossary.length < 2) {
+      warnings.push(`听讲 v3 名词卡少于 2 张（实际 ${finalGlossary.length} 张）`);
     }
   } else {
     finalGlossary = glossary.slice(0, 20);
@@ -1354,22 +1356,37 @@ export function buildStoryScriptPrompt({
     '【这一期的骨架】',
     skeleton,
     '',
-    '【每期都有的六段】（对应 4 到 6 个 chapters，章节标题写内容，不写「开场」「第一段」这种词）',
-    '1. 冷开场：第一句就是一个真实的场景或一个反常的事实。不问好，不报节目名，不说「今天我们来聊」。第一个 A 轮的 kind 是 "hook"。',
-    '2. 问题：用一句话说出今天只追的那个问题（kind "question"，全期恰好一处）。它必须在前 350 个字以内出现。',
+    '【每期都有的七步结构】（对应 4 到 5 个 chapters，章节标题写内容，不写「开场」「第一段」这种词）',
+    `1. 开头导语（kind "intro"，必须连续放在第一章最开头，1 到 3 轮，合计约 90 到 140 个汉字 ≈ 30 秒）：`,
+    '   - 像聪明朋友直接切入，不问好、不报节目名、不说「大家好」「欢迎收听」「本期节目」「今天我们来聊」。',
+    `   - 这 30 秒必须说清三件事：① 今天讲什么（必须明确说出本期属于「AI / 心理 / 管理 / 金融」里的「${domain || '对应方向'}」这一类，并用一句大白话点清主题；如果核心概念的名字听着像另一个学科，顺口一句话点破，别让听众听半天搞不清是在讲哪科）；② 为什么跟你有关（结合【听众】里的工作场景，如带团队、做决策、管项目或落地新工具，一句点透切身关系）；③ 听完这一期能带走什么判断标准或做法。`,
+    '   - 导语最后一轮标 pause "beat"，停一下再正式进故事。',
+    '2. 熟悉场景开场（kind "hook"，紧接导语之后，1 到 2 轮）：',
+    '   - 进论文故事之前，先放一个听众工作里一听就有画面的具体场景（必须用「假如」「想象一下」明确标出假设，不编造真实人物、案件或现状；比如带团队时新人不敢报错、项目出纰漏不敢声张），把听众拉进真实处境，再引出底稿里的反常事实。',
+    '3. 核心问题（kind "question"，全期恰好一处，必须在前 550 个汉字以内出现）：',
+    '   - 用一句大白话抛出今天只追的那一个问题。',
     '   - 如果底下「上一期」不是「无」：在说出本期问题之前，先用上一期的 recapQuestion 问他一句（kind "recap"，pause "long"），再用一两句给出答案。答案用 recapAnswer 的意思，可以换说法。',
-    '   - 可以有一处说这事为什么跟他有关（kind "profile"）。只许用【听众】里写明的事。',
-    '3. 第一段：故事往前走，机制露头。',
-    '4. 第二段：先说出直觉的答案，让他猜一次（kind "guess"，pause "long"，以问句结束），再推翻，把机制讲透。',
-    '5. 第三段：先用四五个短句把机制捋一遍（kind "midrecap"）。然后讲结局，和它管不到的地方（kind "limits"，至少一处，内容来自底稿 limits）。',
-    '6. 收尾：一句带得走的话（kind "takeaway"，用底稿 carry.oneLine 的意思）；一个留给他路上想的问题（kind "road"，以问句结束，用 carry.roadQuestion）。不要预告下一期，那句话由程序接。稿子里不许出现「下一期」「下期」「下回」。',
+    '4. 第一段（故事往前走，机制露头）：',
+    '   - 把论文嚼透，按听众一听就懂的水平讲成有声故事，不要念论文提纲。不要设计「替听众打岔、拦术语」的刻意角色。',
+    '5. 第二段（先猜再反转，把机制讲透）：',
+    '   - 先说出一般人的直觉答案，让他猜一次（kind "guess"，pause "long"，以问句结束），再用关键证据推翻，讲透底层机制。',
+    '6. 第三段（捋顺机制与证据边界）：',
+    '   - 先用三四个短句把机制捋一遍（kind "midrecap"）。然后讲结局，和它管不到的地方（kind "limits"，至少一处，内容来自底稿 limits，必须翻译成大白话，不念统计黑话）。',
+    '   - 重要：除最后一章外，前面每一章的最后（最后 1 到 2 轮内）必须有一轮 kind "chapter_wrap"（不超过 75 字），用一句大白话收住「这一章说明了什么」，让通勤听众随时知道主线走到哪儿了。',
+    '7. 收尾（最后一章）：',
+    '   - 结合听众场景给一两处落地推论（kind "inference"，可配 1 处 kind "profile"）；一句带得走的话（kind "takeaway"，用底稿 carry.oneLine 的意思）；一个留给他路上想的问题（kind "road"，以问句结束，用 carry.roadQuestion）。不要预告下一期，那句话由程序接。稿子里不许出现「下一期」「下期」「下回」。',
     '',
-    '【怎么写得让人听得下去】',
-    '- 说话，不念稿。短句。平均一句不超过 16 个字，任何一句不超过 32 个字。一个 A 轮不超过 130 个字，讲完一个意思就换一轮。',
-    '- 先讲清楚东西，再告诉他它叫什么。全期起名字的术语不超过 4 个，只从底稿 terms 里挑。',
-    '- 一个机制只配一个比方，用到底，后面反复回到它。底稿 sourceMetaphors 里的比方优先用，并且只有这些才能说「论文把它比作」「论文举了个例子」。',
+    '【怎么写得让人一听就懂、不枯燥、好朗读】',
+    '- 控制新概念数量：全期真正起名字的新概念严格控制在 2 到 3 个（glossary 2 到 4 张，优先 2 到 3 张），只从底稿 terms 里挑。无关的旁支概念全部舍弃，绝不往耳朵里硬塞一堆名词。',
+    '- 术语首次出现即大白话讲清：每个核心概念第一次出现时，先用生活画面或一两句大白话讲清「它是什么意思、不是什么」，再自然说出它的名字，绝不直接抛术语就往下走。',
+    '- 彻底消灭论文统计黑话和数字流水账：严禁直接念「回归模型」「中介作用」「中介效应」「组内相关系数」「趋同度」「信度偏低」「区分度不够」「显著正相关」「混合支持」「子样本」这类学术统计词，必须全部翻成听得懂的大白话；挑最关键的 1 到 2 个数字说清意义，不要连珠炮报回收率和样本细分账。',
+    '- 为朗读而写（自然断句与气口）：',
+    '  - 说话，不念稿。单句不超过 32 字，平均一句 10 到 17 字；一个 A 轮控制在 40 到 100 字（讲完一个小意思就换轮，少写塞满信息的超长块）。',
+    '  - 绝不为了凑短句把一句没说完的话用句号砸断（不要写「假如哪天你带团队。碰上有人报错。」→ 写「假如哪天你带团队，碰上有人报错，你会怎么处理？」）。',
+    '  - 绝不在「把」字句或紧贴的主谓之间乱插逗号（不要写「把用药错误，悄悄瞒在心里」→ 写「把用药错误悄悄瞒在心里」）。每个分句约 6 到 15 字，气口自然。',
+    '- 一个机制只配一个核心比方，用到底。底稿 sourceMetaphors 里的比方优先用，并且只有这些才能说「论文把它比作」「论文举了个例子」。',
     '- 你自己的比方：全期最多 2 处，这一轮 kind 标 "metaphor"，并在话里说明是你自己的（「我打个比方，这不是论文的话」）。比方优先从他熟的思维方式里找。',
-    '- 每一段结束留一个小扣子：一个还没回答的问题。它必须在本期后面真的被回答。',
+    '- 每一章收住后可留一个小悬念引出下一章，且必须在本期后面真的被回答。',
     '- 每个细节都要替机制干活。只是有趣、和机制无关的细节，删掉。',
     '- 在要他想一下的地方、揭晓之前、一段结束处，给这一轮标 pause "beat"（全期 4 到 12 处）。',
     '- 不引歌词诗句，不抖机灵，不说教，不喊口号。不用「震惊」「颠覆」「革命性」「众所周知」这类词。',
@@ -1380,7 +1397,7 @@ export function buildStoryScriptPrompt({
     '3. 不给任何真实的人写底稿里没有的心情、动作、对白、动机、场景。不写「他当时很沮丧」「她皱了皱眉」「会议室里一片沉默」。',
     '4. 你的推论和你自己的解释：只能用底稿 inferences 里的，或者是对某条事实的直接推演。这一轮 kind 标 "inference"，并且话里必须明说（「下面这句是我的推论，不是论文的结论」或「这是我替你想的，论文里没写」）。凡是底稿之外、没核实过出处的外部事实或所谓「通行的说法」，一律不许写进稿里——禁止用「没核对出处 / 未核实 / 没查证」给自己留免责声明，没核实就直接删掉。',
     '5. 底稿 sources 里有读取范围不是全文的来源、而你提到了它：用一轮（kind "scope"，不超过 90 字，不放在第一章）交代一句实话，例如「这一篇我只读到了摘要」「这几篇只知道有，没读到原文」。不要念标题、作者全名和年份清单。',
-    '6. 关于听众：只在 kind 为 "profile" 的轮次里说他的事，全期最多 2 处，只能在第一章或最后一章。只用【听众】里写明的。他没做的事不说成在做；不出现「你最近」「你正在」「你已经开始」；假设的情境用「假如」「要是哪天」。不提任何客户、案件、家人、城市、机构名称。',
+    '6. 关于听众：只在 kind 为 "intro"、"hook"（仅限第一章假设场景）或 "profile" 的轮次里结合他的职业场景；kind="profile" 全期最多 2 处，只能在第一章或最后一章。只用【听众】里写明的。他没做的事不说成在做；不出现「你最近」「你正在」「你已经开始」；假设的情境用「假如」「想象一下」「要是哪天」。不提任何客户、案件、家人、城市、机构名称。',
     '7. 不念网址、DOI、英文长标题、Markdown 符号、编号列表。外国人名用通行的中文译名；没有通行译名的，说「一位某国的研究者」。',
     ...(domainRule ? [domainRule] : []),
     '',
@@ -1397,7 +1414,8 @@ export function buildStoryScriptPrompt({
     '      "title": "不超过 14 字",',
     '      "summary": "不超过 30 字",',
     '      "turns": [',
-    '        {"speaker": "A", "text": "", "kind": "hook", "factIds": ["f1"], "pause": "beat"},',
+    '        {"speaker": "A", "text": "今天这期讲管理，聊一个……", "kind": "intro", "pause": "beat"},',
+    '        {"speaker": "A", "text": "假如你在团队里……", "kind": "hook", "factIds": ["f1"], "pause": "beat"},',
     '        {"speaker": "B", "text": "与 quotes[].zh 完全一致", "quoteId": "q1"}',
     '      ]',
     '    }',
@@ -1405,10 +1423,10 @@ export function buildStoryScriptPrompt({
     '  "glossary": [{"term": "", "en": "", "definition": ""}],',
     '  "carry": {"oneLine": "", "recapQuestion": "", "recapAnswer": "", "roadQuestion": ""}',
     '}',
-    '- kind 只能是：hook、profile、recap、question、guess、metaphor、midrecap、limits、scope、inference、takeaway、road，或者不写。',
+    '- kind 只能是：intro、hook、profile、recap、question、guess、metaphor、chapter_wrap、midrecap、limits、scope、inference、takeaway、road，或者不写。',
     '- pause 只能是 "beat"、"long"，或者不写。',
     '- 全部 turns 的汉字总数在 2,800 到 3,800 之间。',
-    '- glossary 3 到 6 条，取自底稿 terms。',
+    '- glossary 2 到 4 条（推荐 2 到 3 条），取自底稿 terms。',
     '- 不要输出 sources、readScope、时间戳。',
     '',
     '=== 底稿 ===',
