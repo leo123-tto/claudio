@@ -4,7 +4,7 @@
 // 必填环境变量：PUBLIC_HUB_BASE、PUBLIC_HUB_KEY（claudio-invite scope）、PUBLIC_VAULT_KEY、CLAUDIO_DATA_DIR
 // 好友互荐：PUBLIC_FRIENDS（0 = 关）PUBLIC_PLAZA（0 = 关广场）PUBLIC_OWNER_NAME（老板在好友圈里的默认名字，默认「站长」）FRIENDS_INTERNAL（老板个人版用的内部口，如 127.0.0.1:8092；不设不开）
 // 可选：PORT(8091) HOST(127.0.0.1) NCM_BASE NCM_SHARED_URL（老板实例的搜索名额服务，盒子上是 http://127.0.0.1:8099）PUBLIC_LLM_BASE PUBLIC_LLM_MODEL PUBLIC_ENGINE_METRICS
-//      PUBLIC_BORROW_OWNER（0 = 未绑定时不用运营者配置的默认音源）PUBLIC_MAX_LISTENERS PUBLIC_FREE_CHART（没绑定的人放哪个榜单里的免费歌，默认热歌榜）PUBLIC_COOKIE_SECURE PUBLIC_APPLY_ORIGINS PUBLIC_TURNSTILE_SECRET(_FILE) PUBLIC_TURNSTILE_SITEKEY PUBLIC_TTS（0 = 不念口播）
+//      PUBLIC_BORROW_OWNER（0 = 未绑定时不用运营者配置的默认音源）PUBLIC_MAX_LISTENERS PUBLIC_FREE_CHART（没绑定的人放哪个榜单里的免费歌，默认热歌榜）PUBLIC_COOKIE_SECURE PUBLIC_APPLY_ORIGINS PUBLIC_TURNSTILE_SECRET(_FILE) PUBLIC_TURNSTILE_SITEKEY PUBLIC_TTS（0 = 不念口播）PUBLIC_DRAMAS（0 = 关有声剧）PUBLIC_DRAMAS_DIR（只读剧目目录，不设则默认关闭）
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -18,6 +18,7 @@ import { startOwnerServer } from './friends-routes.js';
 import { createNcmClient } from './ncm-public.js';
 import { createOwnerChannel, createRemotePodcastClient } from '../ncm-shared.js';
 import { createPodcastStore } from '../podcasts.js';
+import { createDramaStore } from '../dramas.js';
 import { createPodcastStats } from './podcast-stats.js';
 import { createVoicePack } from '../voice-pack.js';
 
@@ -87,6 +88,18 @@ const podcasts = env.PUBLIC_PODCASTS === '0'
     : (env.NCM_SHARED_URL ? createRemotePodcastClient(env.NCM_SHARED_URL) : null);
 const podcastStats = podcasts ? createPodcastStats({ file: path.join(dataDir, 'podcasts-stats.json'), salt: vaultKey }) : null;
 
+// 有声剧（公用版按成员开关授权开放）：只读挂独立剧目目录 PUBLIC_DRAMAS_DIR，绝不碰个人版 data/；
+// 未配目录或 PUBLIC_DRAMAS=0 时保持关闭（全部 /api/dramas* 回 404 不存在）；访问审计写到公用版 data/drama-access.log。
+const dramas = env.PUBLIC_DRAMAS === '0'
+  ? null
+  : env.PUBLIC_DRAMAS_DIR
+    ? createDramaStore({
+      dir: path.resolve(env.PUBLIC_DRAMAS_DIR),
+      auditFile: path.join(dataDir, 'drama-access.log'),
+      log: (line) => log('drama', line),
+    })
+    : null;
+
 const { app, recommendFriend } = createPublicApp({
   hub,
   ncm,
@@ -110,6 +123,7 @@ const { app, recommendFriend } = createPublicApp({
   ownerName,
   plaza: env.PUBLIC_PLAZA !== '0',
   podcasts,
+  dramas,
   podcastStats,
   log,
 });

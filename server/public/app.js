@@ -356,9 +356,10 @@ export function createPublicApp({
   }
 
   // 「只听剧」属拒绝型标记，必须默认拒绝（fail-closed）：无论有声剧模块是否挂载，只要 drama_only 为真值（true / 1 / "true" 等）就绝不能触碰电台、听讲与默认音源；
-  // 放行型标记 hasDramaAccess 仍严格要求布尔 true，防止外部序列化漂移误开权限
+  // 放行型标记 hasDramaAccess 严格只认布尔 m.drama === true（hub 侧设 drama_only=true 时已强制落库 drama=true），缺失或非布尔一律拒访
   const isDramaOnly = (m) => Boolean(m?.drama_only);
-  const hasDramaAccess = (m) => Boolean(dramas && (m?.drama === true || m?.drama_only === true));
+  const hasDramaAccess = (m) => Boolean(dramas && m && typeof m === 'object' && m.drama === true);
+  const dramaScopeOf = (id) => crypto.createHash('sha256').update(`drama-scope:${String(id || '')}`).digest('hex').slice(0, 12);
 
   // 只听剧成员绝不触碰电台、听讲与网易云（统一回 404 不存在）
   function authRadio(req, res, next) {
@@ -429,7 +430,7 @@ export function createPublicApp({
       adult: dramaOnly ? false : (Boolean(extension) && mem.adult === true),
       adultLabel: dramaOnly ? null : (extension?.label || null),
       talk: effectiveTalk(mem.talk, now()),
-      ...(drama ? { drama: true, dramaOnly } : (dramaOnly ? { dramaOnly: true } : {})),
+      ...(drama ? { drama: true, dramaOnly, dramaScope: dramaScopeOf(m.id) } : (dramaOnly ? { dramaOnly: true } : {})),
     };
   };
 
@@ -554,18 +555,21 @@ export function createPublicApp({
   if (friends) mountFriendRoutes(app, { auth: authRadio, friends, recommend: recommendFriend, members, failLimiter, clientIp, words: friendWords, ownerName, plaza });
   if (friends) mountSharedPlay();
 
-  // ---- 有声剧（默认关闭；即使挂载，未登录或无权限一律回 404 不存在，不泄露剧名）----
+  // ---- 有声剧（按 hub 成员开关授权；凭据缺失、hub 不通、开关缺失或未开一律回 404 不存在，不泄露剧名）----
   if (dramas) {
     mountDramaRoutes(app, {
       store: dramas,
       mode: 'public',
+      maxStreams: 4,
+      getClientIp: clientIp,
       authorize: async (req) => {
         const token = parseCookies(req.headers.cookie)[COOKIE];
         if (!token) return null;
         try {
-          const out = await hub.verify(token);
-          if (!hasDramaAccess(out.member)) return null;
-          return { id: out.member.id, name: out.member.name, member: out.member };
+          const out = await hub.verify(token, { fresh: true });
+          const m = out?.member;
+          if (!m || typeof m.id !== 'string' || !m.id || !hasDramaAccess(m)) return null;
+          return { id: m.id, name: m.name || '', member: m };
         } catch {
           return null;
         }
@@ -575,8 +579,12 @@ export function createPublicApp({
         if (!mid) return null;
         return {
           read: () => {
-            const mem = members.memory(mid);
-            return mem.dramaProgress && typeof mem.dramaProgress === 'object' ? mem.dramaProgress : {};
+            try {
+              const mem = members.memory(mid);
+              return mem.dramaProgress && typeof mem.dramaProgress === 'object' ? mem.dramaProgress : {};
+            } catch {
+              return {};
+            }
           },
           write: (all) => {
             const mem = members.memory(mid);
@@ -585,6 +593,10 @@ export function createPublicApp({
         };
       },
       log: (line) => log('drama', line),
+    });
+    app.use('/api/dramas', (_req, res) => {
+      res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+      res.status(404).json({ ok: false, error: 'not_found', message: '不存在' });
     });
   } else {
     app.use('/api/dramas', (_req, res) => {

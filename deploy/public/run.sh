@@ -13,10 +13,11 @@ mkdir -p "$BASE/data"
 docker build -t claudio-public:latest "$BASE/app/deploy/public"
 docker rm -f claudio-public 2>/dev/null || true
 # Turnstile secret 老板自己填在 ~/.config/claudio-public/turnstile.secret（600），有就只读挂进去
+# 有声剧剧目目录放在 ~/stacks/claudio-public/dramas（只放已定稿剧目子目录，不含个人版 progress.json），有就只读挂到 /dramas
 TURNSTILE="$HOME/.config/claudio-public/turnstile.secret"
-EXTRA=""
-[ -f "$TURNSTILE" ] && EXTRA="-v $TURNSTILE:/run/secrets/turnstile.secret:ro -e PUBLIC_TURNSTILE_SECRET_FILE=/run/secrets/turnstile.secret"
-docker run -d --name claudio-public \
+DRAMAS_DIR="${PUBLIC_DRAMAS_HOST_DIR:-$BASE/dramas}"
+set -- \
+  --name claudio-public \
   --restart unless-stopped \
   --network host \
   --memory 384m --memory-swap 384m \
@@ -28,6 +29,7 @@ docker run -d --name claudio-public \
   -e TZ=Asia/Shanghai \
   -v "$BASE/app:/app:ro" \
   -v "$BASE/data:/data" \
-  -v "$NODE_DIR:/opt/node:ro" \
-  $EXTRA \
-  claudio-public:latest
+  -v "$NODE_DIR:/opt/node:ro"
+[ -f "$TURNSTILE" ] && set -- "$@" -v "$TURNSTILE:/run/secrets/turnstile.secret:ro" -e PUBLIC_TURNSTILE_SECRET_FILE=/run/secrets/turnstile.secret
+[ -d "$DRAMAS_DIR" ] && set -- "$@" -v "$DRAMAS_DIR:/dramas:ro" -e PUBLIC_DRAMAS_DIR=/dramas
+docker run -d "$@" claudio-public:latest

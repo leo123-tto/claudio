@@ -327,12 +327,13 @@ function buildResumeSummary(chapters, dramaProgress) {
 
 export function createDramaStore({
   dir = config.paths.dramas,
+  auditFile = '',
   auditLog = true,
   now = () => new Date(),
   log = (line) => console.log(line),
 } = {}) {
   const progressFile = path.join(dir, 'progress.json');
-  const auditFile = path.join(dir, 'access.log');
+  const auditPath = auditFile ? path.resolve(auditFile) : path.join(dir, 'access.log');
   const recentAudit = new Map();
 
   function dramaDirOf(dramaId) {
@@ -737,8 +738,8 @@ export function createDramaStore({
     try { log(line); } catch { /* ignore */ }
     if (auditLog) {
       try {
-        fs.mkdirSync(dir, { recursive: true });
-        fs.appendFileSync(auditFile, `${line}\n`, { mode: 0o600 });
+        fs.mkdirSync(path.dirname(auditPath), { recursive: true });
+        fs.appendFileSync(auditPath, `${line}\n`, { mode: 0o600 });
       } catch { /* ignore */ }
     }
     return true;
@@ -759,6 +760,7 @@ export function mountDramaRoutes(app, {
   mode = 'personal',
   authorize = null,
   getProgressAdapter = null,
+  getClientIp = (req) => req.ip || req.socket?.remoteAddress || '-',
   maxStreams = mode === 'personal' ? 8 : 4,
   log = (line) => console.log(line),
 } = {}) {
@@ -794,7 +796,9 @@ export function mountDramaRoutes(app, {
 
   function readProgressMap(req) {
     const adapter = progressAdapterFor(req);
-    return adapter ? adapter.read() : null;
+    if (adapter) return adapter.read();
+    // 非个人版绝不回退读服务器目录里的 progress.json（防串到老板个人进度）
+    return mode === 'personal' ? null : {};
   }
 
   async function streamMedia(req, res, asset, { auditKind, dramaId, itemId }) {
@@ -830,7 +834,7 @@ export function mountDramaRoutes(app, {
         kind: auditKind,
         itemId,
         range: req.headers.range ? String(req.headers.range) : 'full',
-        ip: req.ip || req.socket?.remoteAddress || '-',
+        ip: String((typeof getClientIp === 'function' ? getClientIp(req) : '') || req.ip || req.socket?.remoteAddress || '-'),
       });
 
       res.status(range.partial ? 206 : 200);
@@ -866,9 +870,9 @@ export function mountDramaRoutes(app, {
 
   function sendImage(res, asset) {
     res.setHeader('Content-Type', asset.contentType);
-    res.setHeader('Cache-Control', 'private, max-age=3600');
+    res.setHeader('Cache-Control', 'private, no-cache');
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    return res.sendFile(asset.filePath);
+    return res.sendFile(asset.filePath, { cacheControl: false, etag: true, lastModified: true });
   }
 
   app.get('/api/dramas', gate, (req, res) => {
@@ -956,6 +960,7 @@ export function mountDramaRoutes(app, {
 
   app.post('/api/dramas/:dramaId/chapters/:chapterId/progress', gate, (req, res) => {
     const adapter = progressAdapterFor(req);
+    if (mode !== 'personal' && !adapter) return stealthNotFound(res);
     const saved = store.saveProgress(
       req.params.dramaId,
       req.params.chapterId,

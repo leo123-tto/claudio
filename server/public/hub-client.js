@@ -51,15 +51,22 @@ export function createHubClient({ base, key, fetchFn = fetch, verifyTtlMs = 5000
       verifyCache.delete(tokenKey(deviceToken));
       return call('POST', '/claudio/v1/device/logout', { device_token: deviceToken });
     },
-    // 每个请求都核一次设备；只缓存几秒，停用 / 踢设备基本立即生效
-    async verify(deviceToken) {
+    // 每个请求都核一次设备；默认缓存几秒，传 { fresh: true } 时绕过缓存直查 hub（供有声剧等即时收回权限路径使用）
+    async verify(deviceToken, { fresh = false } = {}) {
       const k = tokenKey(deviceToken);
-      const hit = verifyCache.get(k);
-      if (hit && hit.until > now()) return hit.value;
-      const value = await call('POST', '/claudio/v1/device/verify', { device_token: deviceToken });
-      verifyCache.set(k, { value, until: now() + verifyTtlMs });
-      if (verifyCache.size > 2000) verifyCache.delete(verifyCache.keys().next().value);
-      return value;
+      if (!fresh) {
+        const hit = verifyCache.get(k);
+        if (hit && hit.until > now()) return hit.value;
+      }
+      try {
+        const value = await call('POST', '/claudio/v1/device/verify', { device_token: deviceToken });
+        verifyCache.set(k, { value, until: now() + verifyTtlMs });
+        if (verifyCache.size > 2000) verifyCache.delete(verifyCache.keys().next().value);
+        return value;
+      } catch (error) {
+        if (fresh) verifyCache.delete(k);
+        throw error;
+      }
     },
     forget(deviceToken) { verifyCache.delete(tokenKey(deviceToken)); },
     consume: (memberId, kind) => call('POST', '/claudio/v1/consume', { member_id: memberId, kind }),

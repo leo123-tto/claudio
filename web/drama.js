@@ -182,18 +182,23 @@ export function groupDramasByUniverse(list) {
   }));
 }
 
-function readLocalAll() {
+function storageKeyFor(base, scope = '') {
+  const clean = String(scope || '').trim();
+  return clean ? `${base}:${clean}` : base;
+}
+
+function readLocalAll(scope = '') {
   try {
-    const raw = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}');
+    const raw = JSON.parse(localStorage.getItem(storageKeyFor(STORAGE_KEY, scope)) || '{}');
     return raw && typeof raw === 'object' ? raw : {};
   } catch {
     return {};
   }
 }
 
-function writeLocalChapter(dramaId, chapterId, entry, rate) {
+function writeLocalChapter(dramaId, chapterId, entry, rate, scope = '') {
   try {
-    const all = readLocalAll();
+    const all = readLocalAll(scope);
     const prev = all[dramaId] && typeof all[dramaId] === 'object' ? all[dramaId] : { chapters: {} };
     all[dramaId] = {
       ...prev,
@@ -202,27 +207,28 @@ function writeLocalChapter(dramaId, chapterId, entry, rate) {
       chapters: { ...(prev.chapters || {}), [chapterId]: entry },
       updatedAt: new Date().toISOString(),
     };
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(all));
+    localStorage.setItem(storageKeyFor(STORAGE_KEY, scope), JSON.stringify(all));
   } catch { /* ignore */ }
 }
 
-function readLastSnapshot() {
+function readLastSnapshot(scope = '') {
   try {
-    const raw = JSON.parse(localStorage.getItem(SNAPSHOT_KEY) || 'null');
+    const raw = JSON.parse(localStorage.getItem(storageKeyFor(SNAPSHOT_KEY, scope)) || 'null');
     return raw && typeof raw === 'object' && raw.dramaId && raw.chapterId ? raw : null;
   } catch {
     return null;
   }
 }
 
-function writeLastSnapshot(drama, chapter, posSec, finished) {
+function writeLastSnapshot(drama, chapter, posSec, finished, scope = '') {
   if (!drama?.id || !chapter?.id) return;
   try {
+    const key = storageKeyFor(SNAPSHOT_KEY, scope);
     if (finished) {
-      localStorage.removeItem(SNAPSHOT_KEY);
+      localStorage.removeItem(key);
       return;
     }
-    localStorage.setItem(SNAPSHOT_KEY, JSON.stringify({
+    localStorage.setItem(key, JSON.stringify({
       dramaId: drama.id,
       dramaTitle: drama.title || '',
       chapterId: chapter.id,
@@ -252,9 +258,15 @@ function isWideSplitViewport() {
     || globalThis.matchMedia?.('(min-width: 560px) and (min-aspect-ratio: 5/4) and (max-height: 440px)').matches);
 }
 
-export function initDrama({ standalone = false } = {}) {
+export function initDrama({ standalone = false, scope = '' } = {}) {
   const btn = document.getElementById('dramaBtn');
   if (!standalone && !btn) return null;
+
+  let storageScope = String(scope || '').trim();
+  const getLocalAll = () => readLocalAll(storageScope);
+  const saveLocalChapter = (dramaId, chapterId, entry, rate) => writeLocalChapter(dramaId, chapterId, entry, rate, storageScope);
+  const getLastSnapshot = () => readLastSnapshot(storageScope);
+  const saveLastSnapshot = (d, ch, posSec, finished) => writeLastSnapshot(d, ch, posSec, finished, storageScope);
 
   if (standalone) {
     document.body.classList.add('mode-drama-only');
@@ -306,7 +318,7 @@ export function initDrama({ standalone = false } = {}) {
   let statusMsg = '';
   let loadingError = '';
   let listLoaded = false;
-  let coldSnapshot = standalone ? null : readLastSnapshot();
+  let coldSnapshot = standalone ? null : getLastSnapshot();
   let playGen = 0;
   let selectGen = 0;
   let trailerGen = 0;
@@ -700,10 +712,10 @@ export function initDrama({ standalone = false } = {}) {
     const inDrama = drama.chapters?.find((c) => c.id === chapter.id);
     if (inDrama) inDrama.progress = entry;
     drama.playbackRate = playbackRate;
-    writeLocalChapter(drama.id, chapter.id, entry, playbackRate);
+    saveLocalChapter(drama.id, chapter.id, entry, playbackRate);
     if (!standalone) {
-      writeLastSnapshot(drama, chapter, pos, isFinished);
-      coldSnapshot = isFinished ? null : readLastSnapshot();
+      saveLastSnapshot(drama, chapter, pos, isFinished);
+      coldSnapshot = isFinished ? null : getLastSnapshot();
     }
 
     const url = `/api/dramas/${encodeURIComponent(drama.id)}/chapters/${encodeURIComponent(chapter.id)}/progress`;
@@ -1056,7 +1068,7 @@ export function initDrama({ standalone = false } = {}) {
     if (!res.ok) throw new Error('打不开这部有声剧');
     const data = await res.json();
     const d = data.drama;
-    const localDrama = readLocalAll()[d.id] || {};
+    const localDrama = getLocalAll()[d.id] || {};
     const localChapters = localDrama.chapters || {};
     d.chapters = (d.chapters || []).map((ch) => (
       ch.status === 'published'
@@ -1112,7 +1124,7 @@ export function initDrama({ standalone = false } = {}) {
       hasPlayedCurrent = false;
       hasSeekedCurrent = false;
       pendingStartAt = 0;
-      const localDrama = readLocalAll()[targetDrama.id] || {};
+      const localDrama = getLocalAll()[targetDrama.id] || {};
       if (RATES.includes(Number(targetDrama.playbackRate))) playbackRate = Number(targetDrama.playbackRate);
       else if (RATES.includes(Number(localDrama.playbackRate))) playbackRate = Number(localDrama.playbackRate);
     }
@@ -1124,7 +1136,7 @@ export function initDrama({ standalone = false } = {}) {
     const published = drama.chapters.filter((c) => c.status === 'published');
     if (!published.length) return null;
     if (chapter && published.some((c) => c.id === chapter.id)) return chapter;
-    const localLast = readLocalAll()[drama.id]?.lastChapterId;
+    const localLast = getLocalAll()[drama.id]?.lastChapterId;
     const preferId = drama.resume?.chapterId || localLast || '';
     let target = published.find((c) => c.id === preferId)
       || published.find((c) => c.progress && !c.progress.finished && c.progress.positionSec >= 10)
@@ -1193,8 +1205,8 @@ export function initDrama({ standalone = false } = {}) {
     else audio.addEventListener('loadedmetadata', applyStart, { once: true });
 
     if (!standalone && !nextCh.progress?.finished && startAt >= 15) {
-      writeLastSnapshot(drama, nextCh, startAt, false);
-      coldSnapshot = readLastSnapshot();
+      saveLastSnapshot(drama, nextCh, startAt, false);
+      coldSnapshot = getLastSnapshot();
     }
 
     if (standalone) {
@@ -2233,19 +2245,39 @@ export function initDrama({ standalone = false } = {}) {
     }
 
     if (standaloneView === 'player' && chapter) {
+      const wide = isWideSplitViewport();
+      const castChars = (chapter.cast || [])
+        .map((cid) => (drama.characters || []).find((c) => c.id === cid && c.debuted))
+        .filter(Boolean);
+
       const page = document.createElement('div');
-      page.className = 'drama-page drama-player';
+      page.className = `drama-page drama-player${wide ? ' drama-standalone-player-split' : ''}`;
+
       const colA = document.createElement('div');
       colA.className = 'drama-col drama-col-a';
       const top = document.createElement('header');
-      top.className = 'drama-top';
+      top.className = 'drama-top drama-standalone-top';
       const back = document.createElement('button');
       back.type = 'button';
       back.className = 'back-btn drama-back';
       back.innerHTML = `${backArrowSvg()}<span>${drama.title}</span>`;
       back.addEventListener('click', () => { standaloneView = 'home'; renderStandalone(); });
       top.append(back);
-      colA.append(top);
+      if (!wide && castChars.length) {
+        const whoAvatars = document.createElement('button');
+        whoAvatars.type = 'button';
+        whoAvatars.className = 'drama-who-avatars';
+        whoAvatars.setAttribute('aria-label', '本章人物');
+        for (const c of castChars.slice(0, 5)) {
+          const img = document.createElement('img');
+          img.src = c.avatarUrl;
+          img.alt = c.name;
+          img.draggable = false;
+          whoAvatars.append(img);
+        }
+        whoAvatars.addEventListener('click', () => openCharacterFromPlayer(castChars[0]?.id));
+        top.append(whoAvatars);
+      }
 
       const h1 = document.createElement('h1');
       h1.className = 'drama-ch-heading serif';
@@ -2260,9 +2292,50 @@ export function initDrama({ standalone = false } = {}) {
       const scroll = document.createElement('div');
       scroll.className = 'drama-scroll';
       if (finishedCard) scroll.append(finishedCard);
-      scroll.append(buildSceneList({ showSubtitle: isWideSplitViewport() }));
-      colA.append(h1, plate, scroll, dock);
-      page.append(colA);
+      scroll.append(buildSceneList({ showSubtitle: wide }));
+
+      if (wide) {
+        if (castChars.length) {
+          const castSec = document.createElement('div');
+          castSec.className = 'drama-cast-named';
+          const secLbl = document.createElement('p');
+          secLbl.className = 'drama-sec-lbl';
+          secLbl.textContent = '本章人物';
+          const row = document.createElement('div');
+          row.className = 'drama-who-named';
+          for (const c of castChars) {
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.className = 'drama-who-chip';
+            const img = document.createElement('img');
+            img.src = c.avatarUrl;
+            img.alt = '';
+            img.draggable = false;
+            const sp = document.createElement('span');
+            sp.textContent = c.name;
+            b.append(img, sp);
+            b.addEventListener('click', () => openCharacterFromPlayer(c.id));
+            row.append(b);
+          }
+          castSec.append(secLbl, row);
+          scroll.append(castSec);
+        }
+        const leftBody = document.createElement('div');
+        leftBody.className = 'drama-standalone-left';
+        leftBody.append(plate, h1);
+        colA.append(top, leftBody, dock);
+        const colB = document.createElement('div');
+        colB.className = 'drama-col drama-col-b';
+        colB.append(scroll);
+        page.append(colA, colB);
+      } else {
+        const headerBlock = document.createElement('div');
+        headerBlock.className = 'drama-standalone-player-head';
+        headerBlock.append(h1, plate);
+        colA.append(top, headerBlock, scroll, dock);
+        page.append(colA);
+      }
+
       stage.replaceChildren(page);
       if (statusMsg) setStatus(statusMsg, { showRetry: hasAudioError });
       paintPlayerState();
@@ -2315,9 +2388,9 @@ export function initDrama({ standalone = false } = {}) {
 
     const page = document.createElement('div');
     page.className = 'drama-page drama-standalone-home';
+    const top = document.createElement('header');
+    top.className = 'drama-top drama-standalone-top';
     if (dramas.length > 1) {
-      const top = document.createElement('header');
-      top.className = 'drama-top';
       const back = document.createElement('button');
       back.type = 'button';
       back.className = 'back-btn drama-back';
@@ -2330,33 +2403,46 @@ export function initDrama({ standalone = false } = {}) {
         renderStandalone();
       });
       top.append(back);
-      page.append(top);
+    } else {
+      const spacer = document.createElement('span');
+      spacer.className = 'drama-top-spacer';
+      top.append(spacer);
     }
-    const scroll = document.createElement('div');
-    scroll.className = 'drama-scroll';
-    const h1 = document.createElement('h1');
-    h1.className = 'drama-h1 serif';
-    h1.textContent = drama.title;
-    scroll.append(h1);
-    if (drama.author) {
-      const by = document.createElement('p');
-      by.className = 'drama-by';
-      by.textContent = drama.author;
-      scroll.append(by);
-    }
-    const seg = document.createElement('div');
-    seg.className = 'seg drama-seg';
+    const nav = document.createElement('nav');
+    nav.className = 'drama-top-tabs';
+    nav.setAttribute('aria-label', '有声剧板块');
     for (const [id, lbl] of [['home', '剧集'], ['cast', '人物']]) {
       const b = document.createElement('button');
       b.type = 'button';
-      b.setAttribute('aria-checked', String(standaloneView === id));
+      b.className = 'drama-top-tab';
+      b.setAttribute('aria-current', standaloneView === id ? 'page' : 'false');
       b.textContent = lbl;
-      b.addEventListener('click', () => { stopVoiceClip({ reset: true }); standaloneView = id; renderStandalone(); });
-      seg.append(b);
+      b.addEventListener('click', () => {
+        if (standaloneView === id) return;
+        stopVoiceClip({ reset: true });
+        stopAllTrailers();
+        standaloneView = id;
+        renderStandalone();
+      });
+      nav.append(b);
     }
-    scroll.append(seg);
+    top.append(nav);
+    page.append(top);
+
+    const scroll = document.createElement('div');
+    scroll.className = 'drama-scroll';
 
     if (standaloneView === 'cast') {
+      const h1 = document.createElement('h1');
+      h1.className = 'drama-h1 serif';
+      h1.textContent = drama.title;
+      scroll.append(h1);
+      if (drama.author) {
+        const by = document.createElement('p');
+        by.className = 'drama-by';
+        by.textContent = drama.author;
+        scroll.append(by);
+      }
       const debuted = (drama.characters || []).filter((c) => c.debuted);
       if (!selectedCharId || !debuted.some((c) => c.id === selectedCharId)) selectedCharId = debuted[0]?.id || '';
       const selected = debuted.find((c) => c.id === selectedCharId) || null;
@@ -2386,13 +2472,79 @@ export function initDrama({ standalone = false } = {}) {
       return;
     }
 
+    const inner = document.createElement('div');
+    inner.className = 'drama-cold-inner drama-standalone-grid';
+
+    const head = document.createElement('div');
+    head.className = 'drama-cold-head';
+    if (drama.eyebrow) {
+      const eye = document.createElement('p');
+      eye.className = 'drama-eyebrow';
+      eye.textContent = drama.eyebrow;
+      head.append(eye);
+    }
+    const h1 = document.createElement('h1');
+    h1.className = 'drama-h1 serif';
+    h1.textContent = drama.title;
+    head.append(h1);
+    if (drama.author) {
+      const by = document.createElement('p');
+      by.className = 'drama-by';
+      by.textContent = drama.author;
+      head.append(by);
+    }
+
+    const firstCh = pickResumeChapter();
+    if (firstCh) {
+      const pos = Number(firstCh.progress?.positionSec) || 0;
+      const dur = Number(firstCh.durationSec) || 0;
+      const hasProg = !firstCh.progress?.finished && pos >= 10;
+      const primary = document.createElement('div');
+      primary.className = 'drama-primary';
+
+      const cta = document.createElement('button');
+      cta.type = 'button';
+      cta.className = 'drama-cta-btn';
+      cta.id = 'dramaPrimaryBtn';
+      cta.innerHTML = `<svg class="ico"><use href="#i-play"/></svg><span>${hasProg ? '接着听' : '开始听'}</span>`;
+      cta.addEventListener('click', () => {
+        selectChapter(firstCh.id, { autoOpenPlayer: true, autoPlay: true, fromStart: false });
+      });
+
+      const where = document.createElement('div');
+      where.className = 'drama-where';
+      const em = document.createElement('em');
+      em.textContent = `${firstCh.label} ${firstCh.title}`;
+      const durLine = document.createElement('span');
+      durLine.className = 'drama-where-sub';
+      durLine.textContent = hasProg && dur > pos
+        ? `还剩 ${formatRemainingMinutes(dur - pos)}`
+        : formatDurationMinutes(dur);
+      where.append(em, durLine);
+
+      primary.append(cta, where);
+      head.append(primary);
+    }
+
     const plate = makePhotoPlate({
       imgUrl: drama.cover.wideUrl,
       objectPosition: drama.cover.objectPosition,
       showTrailer: true,
-      extraClass: 'drama-catalog-plate',
+      extraClass: 'drama-cold-plate',
     });
-    scroll.append(plate, buildChapterList({ autoPlayOnClick: true }));
+
+    const listWrap = document.createElement('div');
+    listWrap.className = 'drama-cold-list';
+    listWrap.append(buildChapterList({ autoPlayOnClick: true }));
+    if (drama.footerNote) {
+      const foot = document.createElement('p');
+      foot.className = 'drama-foot';
+      foot.textContent = drama.footerNote;
+      listWrap.append(foot);
+    }
+
+    inner.append(head, plate, listWrap);
+    scroll.append(inner);
     page.append(scroll);
     stage.replaceChildren(page);
   }
@@ -2414,7 +2566,7 @@ export function initDrama({ standalone = false } = {}) {
     }
 
     if (drama && !dramaId && !chapterId && !forceRefresh) {
-      if (!standalone && !chapter && hasDramaStarted(drama, chapter, readLocalAll()[drama.id])) {
+      if (!standalone && !chapter && hasDramaStarted(drama, chapter, getLocalAll()[drama.id])) {
         const target = pickResumeChapter();
         if (target) {
           await selectChapter(target.id, { autoOpenPlayer: true, autoPlay: false });
@@ -2450,7 +2602,7 @@ export function initDrama({ standalone = false } = {}) {
           return;
         }
         if (!standalone) {
-          const localDrama = readLocalAll()[drama.id] || null;
+          const localDrama = getLocalAll()[drama.id] || null;
           if (hasDramaStarted(drama, chapter, localDrama)) {
             const target = pickResumeChapter();
             if (target) {
@@ -2641,6 +2793,46 @@ export function initDrama({ standalone = false } = {}) {
     },
   };
 
+  function reset({ clearLocal = false } = {}) {
+    playGen += 1;
+    selectGen += 1;
+    if (!audio.paused) audio.pause();
+    audio.removeAttribute('src');
+    try { audio.load(); } catch { /* ignore */ }
+    stopVoiceClip({ reset: true });
+    stopAllTrailers();
+    if (clearLocal) {
+      try {
+        localStorage.removeItem(storageKeyFor(STORAGE_KEY, storageScope));
+        localStorage.removeItem(storageKeyFor(SNAPSHOT_KEY, storageScope));
+      } catch { /* ignore */ }
+    }
+    dramas = [];
+    drama = null;
+    catalogDrama = null;
+    chapter = null;
+    selectedCharId = '';
+    listLoaded = false;
+    loadingError = '';
+    hasPlayedCurrent = false;
+    hasSeekedCurrent = false;
+    pendingStartAt = 0;
+    pausedAt = 0;
+    coldSnapshot = standalone ? null : getLastSnapshot();
+    if (mediaSessionOwned) {
+      mediaSessionOwned = false;
+      clearMediaSession();
+    }
+    syncGlobalPlayState();
+  }
+
+  function setScope(nextScope = '') {
+    const clean = String(nextScope || '').trim();
+    if (clean === storageScope) return;
+    storageScope = clean;
+    reset({ clearLocal: false });
+  }
+
   return {
     open: activate,
     activate,
@@ -2655,6 +2847,8 @@ export function initDrama({ standalone = false } = {}) {
     seekTo,
     getCurrentSec: currentPlaybackSec,
     getDurationSec: currentDurationSec,
+    setScope,
+    reset,
     controller,
   };
 }

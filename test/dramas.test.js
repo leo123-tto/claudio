@@ -19,6 +19,7 @@ import {
 } from '../server/dramas.js';
 import { createPublicApp } from '../server/public/app.js';
 import { createMemberStore } from '../server/public/members.js';
+import { createHubClient, HubError } from '../server/public/hub-client.js';
 import { createPodcastStore } from '../server/podcasts.js';
 import { computeResumePosition } from '../web/scrubber.js';
 import {
@@ -359,7 +360,7 @@ test('公用版防呆：一期默认完全隐身 404；二期只听剧成员仅�
 
     const tokenMap = new Map([
       ['tok-normal', { device_id: 'dev1', member: { id: 'mem_00000001', name: '普通朋友', remaining: 50, daily_total: 50, devices: 1, max_devices: 3, expires: '2027-01-01' } }],
-      ['tok-drama-only', { device_id: 'dev2', member: { id: 'mem_00000002', name: '只听剧朋友', drama_only: true, remaining: 0, daily_total: 0, devices: 1, max_devices: 3, expires: '2027-01-01' } }],
+      ['tok-drama-only', { device_id: 'dev2', member: { id: 'mem_00000002', name: '只听剧朋友', drama: true, drama_only: true, remaining: 0, daily_total: 0, devices: 1, max_devices: 3, expires: '2027-01-01' } }],
       ['tok-drama-only-num', { device_id: 'dev4', member: { id: 'mem_00000004', name: '数字只听剧', drama_only: 1, remaining: 50, daily_total: 50, devices: 1, max_devices: 3, expires: '2027-01-01' } }],
       ['tok-drama-only-str', { device_id: 'dev5', member: { id: 'mem_00000005', name: '字串只听剧', drama_only: 'true', remaining: 50, daily_total: 50, devices: 1, max_devices: 3, expires: '2027-01-01' } }],
       ['tok-both', { device_id: 'dev3', member: { id: 'mem_00000003', name: '全开朋友', drama: true, remaining: 50, daily_total: 50, devices: 1, max_devices: 3, expires: '2027-01-01' } }],
@@ -718,5 +719,326 @@ test('公开导出闸门：排除 dramas/ 目录，拦截音视频/非白名单 
     );
   } finally {
     fs.rmSync(work, { recursive: true, force: true });
+  }
+});
+
+test('公用版开放有声剧：fail-closed、独立进度与审计文件、并发限速 4、零触发 5090 TTS、空基础黑名单拦截', async () => {
+  const dir = makeTempDir('claudio-drama-pub-');
+  try {
+    const dramasDir = path.join(dir, 'dramas');
+    const membersDir = path.join(dir, 'members');
+    const auditFile = path.join(dir, 'public-data', 'drama-access.log');
+    seedSyntheticDrama(dramasDir, { publishChapter2: true });
+    // 放一份个人版进度文件在 dramasDir，确认公用版读写绝不触碰它
+    const personalProgPath = path.join(dramasDir, 'progress.json');
+    const personalProgInit = `${JSON.stringify({ 'sample-drama': { lastChapterId: 'ch02', furthestChapter: 2, playbackRate: 1.25, chapters: { ch01: { positionSec: 555, finished: true, durationSec: 600, updatedAt: '2026-12-15T00:00:00Z' } } } }, null, 2)}\n`;
+    fs.writeFileSync(personalProgPath, personalProgInit);
+
+    const members = createMemberStore({ root: membersDir, vaultKey: Buffer.alloc(32, 0x22) });
+    let hubDown = false;
+    const tokenMap = new Map([
+      ['tok-zhang', { device_id: 'dev-z', member: { id: 'mem_10000001', name: '张三', drama: true, drama_only: false, remaining: 50, daily_total: 50, devices: 1, max_devices: 3, expires: '2027-01-01' } }],
+      ['tok-li', { device_id: 'dev-l', member: { id: 'mem_10000002', name: '李四', drama: false, drama_only: false, remaining: 50, daily_total: 50, devices: 1, max_devices: 3, expires: '2027-01-01' } }],
+      ['tok-wang', { device_id: 'dev-w', member: { id: 'mem_10000003', name: '王五', drama: true, drama_only: true, remaining: 0, daily_total: 0, devices: 1, max_devices: 3, expires: '2027-01-01' } }],
+      ['tok-missing-flag', { device_id: 'dev-m', member: { id: 'mem_10000004', name: '缺字段', remaining: 50, daily_total: 50, devices: 1, max_devices: 3, expires: '2027-01-01' } }],
+      ['tok-explicit-false-only', { device_id: 'dev-f', member: { id: 'mem_10000005', name: '显式关剧只听剧', drama: false, drama_only: true, remaining: 0, daily_total: 0, devices: 1, max_devices: 3, expires: '2027-01-01' } }],
+    ]);
+    const hub = {
+      verify: async (tok) => {
+        if (hubDown) throw new HubError(503, 'hub_unreachable', '后台暂时连不上');
+        const hit = tokenMap.get(tok);
+        if (!hit) throw new HubError(403, 'invalid');
+        return hit;
+      },
+      forget: () => {},
+      states: async () => ({ members: [] }),
+    };
+
+    const ttsCalls = [];
+    const fakeFetch = async (url) => {
+      ttsCalls.push(String(url));
+      return new Response(JSON.stringify({ ok: true, ttsIdleReady: false }), { status: 200, headers: { 'content-type': 'application/json' } });
+    };
+    const fakeNcm = { borrowsOwner: true };
+    const fakeBrain = { ask: async () => ({ say: '', intent: 'chat', play: [] }), gate: { full: false } };
+    const dramaStore = createDramaStore({ dir: dramasDir, auditFile, auditLog: true, log: () => {} });
+    const { app } = createPublicApp({
+      hub,
+      ncm: fakeNcm,
+      brain: fakeBrain,
+      members,
+      dramas: dramaStore,
+      ttsUrl: 'http://127.0.0.1:18099',
+      ttsWake: true,
+      fetchFn: fakeFetch,
+      webRoot: path.resolve('web'),
+      cookieSecure: false,
+    });
+    const srv = await listenApp(app);
+    try {
+      // 1) 缺字段 / 显式关闭 / 显式 drama:false+drama_only:true / 未登录 / 未知子路径：一律 404「不存在」
+      for (const headers of [
+        {},
+        { Cookie: 'dj_dev=tok-li' },
+        { Cookie: 'dj_dev=tok-missing-flag' },
+        { Cookie: 'dj_dev=tok-explicit-false-only' },
+        { Cookie: 'dj_dev=tok-nonexistent' },
+      ]) {
+        const r = await fetch(`${srv.base}/api/dramas`, { headers });
+        assert.equal(r.status, 404);
+        assert.equal(r.headers.get('x-robots-tag'), 'noindex, nofollow');
+        assert.equal((await r.json()).message, '不存在');
+      }
+      assert.equal((await fetch(`${srv.base}/api/dramas/unknown/extra/path`, { headers: { Cookie: 'dj_dev=tok-zhang' } })).status, 404);
+
+      // 2) hub 不通时 fail-closed（即使之前授权过的张三也一律 404）
+      hubDown = true;
+      assert.equal((await fetch(`${srv.base}/api/dramas`, { headers: { Cookie: 'dj_dev=tok-zhang' } })).status, 404);
+      assert.equal((await fetch(`${srv.base}/api/dramas/sample-drama`, { headers: { Cookie: 'dj_dev=tok-wang' } })).status, 404);
+      hubDown = false;
+
+      // 3) 张三（有开关）与王五（只听剧）：可看、可播、可保存各自进度；互不串且不碰个人版 progress.json
+      const bootZhang = await (await fetch(`${srv.base}/api/boot`, { headers: { Cookie: 'dj_dev=tok-zhang' } })).json();
+      assert.equal(bootZhang.features.drama, undefined);
+      assert.equal(bootZhang.me.drama, true);
+      assert.equal(bootZhang.me.dramaOnly, false);
+      assert.match(bootZhang.me.dramaScope, /^[0-9a-f]{12}$/);
+
+      const bootLi = await (await fetch(`${srv.base}/api/boot`, { headers: { Cookie: 'dj_dev=tok-li' } })).json();
+      assert.equal(bootLi.me.drama, undefined);
+      assert.equal(bootLi.me.dramaScope, undefined);
+
+      const bootWang = await (await fetch(`${srv.base}/api/boot`, { headers: { Cookie: 'dj_dev=tok-wang' } })).json();
+      assert.equal(bootWang.me.drama, true);
+      assert.equal(bootWang.me.dramaOnly, true);
+      assert.notEqual(bootWang.me.dramaScope, bootZhang.me.dramaScope);
+
+      // 张三初看进度为 0（没读到个人版 555s）
+      const z0 = await (await fetch(`${srv.base}/api/dramas/sample-drama`, { headers: { Cookie: 'dj_dev=tok-zhang' } })).json();
+      assert.equal(z0.drama.chapters[0].progress.positionSec, 0);
+      // 张三存 180s、王五存 42s
+      assert.equal((await fetch(`${srv.base}/api/dramas/sample-drama/chapters/ch01/progress`, {
+        method: 'POST', headers: { Cookie: 'dj_dev=tok-zhang', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ positionSec: 180, playbackRate: 1.25 }),
+      })).status, 200);
+      assert.equal((await fetch(`${srv.base}/api/dramas/sample-drama/chapters/ch01/progress`, {
+        method: 'POST', headers: { Cookie: 'dj_dev=tok-wang', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ positionSec: 42, playbackRate: 1 }),
+      })).status, 200);
+
+      const z1 = await (await fetch(`${srv.base}/api/dramas/sample-drama`, { headers: { Cookie: 'dj_dev=tok-zhang' } })).json();
+      const w1 = await (await fetch(`${srv.base}/api/dramas/sample-drama`, { headers: { Cookie: 'dj_dev=tok-wang' } })).json();
+      assert.equal(z1.drama.chapters[0].progress.positionSec, 180);
+      assert.equal(w1.drama.chapters[0].progress.positionSec, 42);
+      // 个人版 progress.json 逐字节未变
+      assert.equal(fs.readFileSync(personalProgPath, 'utf8'), personalProgInit);
+
+      // 4) 播放章节音频、封面、预告、角色原声：审计日志写到独立 auditFile，绝不写进 dramasDir/access.log
+      assert.equal((await fetch(`${srv.base}/api/dramas/sample-drama/chapters/ch01/audio`, {
+        headers: { Cookie: 'dj_dev=tok-zhang', Range: 'bytes=0-63' },
+      })).status, 206);
+      assert.equal((await fetch(`${srv.base}/api/dramas/sample-drama/cover/wide`, { headers: { Cookie: 'dj_dev=tok-wang' } })).status, 200);
+      assert.equal((await fetch(`${srv.base}/api/dramas/sample-drama/characters/char-a/voice/intro`, {
+        headers: { Cookie: 'dj_dev=tok-wang', Range: 'bytes=0-31' },
+      })).status, 206);
+      assert.equal(fs.existsSync(path.join(dramasDir, 'access.log')), false);
+      assert.equal(fs.existsSync(auditFile), true);
+      assert.match(fs.readFileSync(auditFile, 'utf8'), /mem_10000001\(张三\)/);
+
+      // 5) 公用版单成员并发流上限为 4：第 5 路同时打开大音频返回 429
+      // 写入较大音频文件触发 throttle，确保前 4 路仍在传输中
+      const bigAudio = path.join(dramasDir, 'sample-drama', 'audio', 'ch01.mp3');
+      fs.writeFileSync(bigAudio, Buffer.alloc(4 * 1024 * 1024, 0x33));
+      const openReqs = [];
+      const openRes = [];
+      try {
+        for (let i = 0; i < 4; i += 1) {
+          const req = http.get(`${srv.base}/api/dramas/sample-drama/chapters/ch01/audio`, {
+            headers: { Cookie: 'dj_dev=tok-zhang' },
+          });
+          openReqs.push(req);
+          const res = await new Promise((resolve, reject) => {
+            req.once('response', resolve);
+            req.once('error', reject);
+          });
+          assert.equal(res.statusCode, 200);
+          openRes.push(res);
+        }
+        const fifth = await fetch(`${srv.base}/api/dramas/sample-drama/chapters/ch01/audio`, {
+          headers: { Cookie: 'dj_dev=tok-zhang' },
+        });
+        assert.equal(fifth.status, 429);
+      } finally {
+        for (const r of openRes) r.destroy();
+        for (const q of openReqs) q.destroy();
+      }
+
+      // 6) 有声剧全程绝不触发 5090 TTS / /tts/status / /tts/wake
+      assert.deepEqual(ttsCalls, []);
+    } finally {
+      await srv.close();
+    }
+
+    // 7) 导出闸门补充验证：基础黑名单为空也必须 exit 2
+    const exportScript = path.resolve(import.meta.dirname, '../publish/export.sh');
+    if (fs.existsSync(exportScript)) {
+      const emptyDeny = path.join(dir, 'empty-deny.txt');
+      const okDramaDeny = path.join(dir, 'ok-drama-deny.txt');
+      fs.writeFileSync(emptyDeny, '# 仅注释\n\n');
+      fs.writeFileSync(okDramaDeny, 'SECRET_X\n');
+      assert.throws(
+        () => execFileSync('bash', [exportScript, path.join(dir, 'out-empty-base-deny'), 'HEAD'], {
+          cwd: path.resolve(import.meta.dirname, '..'),
+          env: { ...process.env, PUBLISH_DENYLIST: emptyDeny, PUBLISH_DRAMA_DENYLIST: okDramaDeny },
+          stdio: 'pipe',
+        }),
+        (err) => err.status === 2 && /黑名单为空/.test(String(err.stderr || '')),
+      );
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('公用版有声剧复查加固：真实 createHubClient 零窗口撤权、严格布尔 drama、CF-Connecting-IP 审计与图片 no-cache+304', async () => {
+  const dir = makeTempDir('claudio-drama-hardening-');
+  try {
+    const dramasDir = path.join(dir, 'dramas');
+    const membersDir = path.join(dir, 'members');
+    const auditFile = path.join(dir, 'drama-access.log');
+    fs.mkdirSync(dramasDir, { recursive: true });
+    fs.mkdirSync(membersDir, { recursive: true });
+    seedSyntheticDrama(dramasDir);
+
+    const store = createDramaStore({ dir: dramasDir, auditFile, log: () => {} });
+    const members = createMemberStore({ root: membersDir, vaultKey: Buffer.alloc(32, 0x33) });
+
+    let hubDown = false;
+    let verifyHits = 0;
+    const hubState = new Map([
+      ['tok-live', { device_id: 'dev-live', member: { id: 'mem_20000001', name: '张三', drama: true, drama_only: false, remaining: 50, daily_total: 50, devices: 1, max_devices: 3, expires: '2027-01-01' } }],
+      ['tok-missing-drama', { device_id: 'dev-m1', member: { id: 'mem_20000002', name: '缺键只听剧', drama_only: true, remaining: 0, daily_total: 0, devices: 1, max_devices: 3, expires: '2027-01-01' } }],
+      ['tok-str-drama', { device_id: 'dev-m2', member: { id: 'mem_20000003', name: '字串开关', drama: 'true', drama_only: true, remaining: 0, daily_total: 0, devices: 1, max_devices: 3, expires: '2027-01-01' } }],
+      ['tok-null-drama', { device_id: 'dev-m3', member: { id: 'mem_20000004', name: '空值开关', drama: null, drama_only: true, remaining: 0, daily_total: 0, devices: 1, max_devices: 3, expires: '2027-01-01' } }],
+      ['tok-num-drama', { device_id: 'dev-m4', member: { id: 'mem_20000005', name: '数字开关', drama: 1, drama_only: true, remaining: 0, daily_total: 0, devices: 1, max_devices: 3, expires: '2027-01-01' } }],
+    ]);
+
+    // 固定时钟（now 不推进）：验证在默认 5000ms verify 缓存窗口内，关开关后下一次有声剧请求即 404
+    const frozenNow = () => 1_700_000_000_000;
+    const hub = createHubClient({
+      base: 'http://hub.local',
+      key: 'svc-key',
+      verifyTtlMs: 5000,
+      now: frozenNow,
+      fetchFn: async (url, init) => {
+        if (hubDown) throw new Error('ECONNREFUSED');
+        const pathname = new URL(url).pathname;
+        if (pathname === '/claudio/v1/device/verify') {
+          verifyHits += 1;
+          const body = JSON.parse(String(init?.body || '{}'));
+          const hit = hubState.get(body.device_token);
+          if (!hit) {
+            return new Response(JSON.stringify({ error: { type: 'invalid_device', message: 'invalid' } }), { status: 403 });
+          }
+          return new Response(JSON.stringify(hit), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        return new Response(JSON.stringify({ members: [] }), { status: 200 });
+      },
+    });
+
+    const pub = createPublicApp({
+      hub,
+      ncm: { borrowsOwner: false, resolve: async () => null, songUrl: async () => null, qrStart: async () => ({ key: 'k', img: '' }), levels: async () => null },
+      brain: { ask: async () => ({ say: '', intent: 'chat', play: [] }) },
+      members,
+      dramas: store,
+      webRoot: path.resolve('web'),
+      cookieSecure: false,
+      now: frozenNow,
+    });
+    const srv = await listenApp(pub.app);
+    try {
+      // 1) 正常开通成员：剧目 JSON / 音频（含 CF-Connecting-IP 审计）/ 图片（private, no-cache + ETag 304）
+      assert.equal((await fetch(`${srv.base}/api/dramas`, { headers: { Cookie: 'dj_dev=tok-live' } })).status, 200);
+      const audioRes = await fetch(`${srv.base}/api/dramas/sample-drama/chapters/ch01/audio`, {
+        headers: { Cookie: 'dj_dev=tok-live', Range: 'bytes=0-63', 'CF-Connecting-IP': '203.0.113.42' },
+      });
+      assert.equal(audioRes.status, 206);
+      assert.match(fs.readFileSync(auditFile, 'utf8'), /ip=203\.0\.113\.42/);
+
+      const img1 = await fetch(`${srv.base}/api/dramas/sample-drama/cover/wide`, { headers: { Cookie: 'dj_dev=tok-live' } });
+      assert.equal(img1.status, 200);
+      assert.equal(img1.headers.get('cache-control'), 'private, no-cache');
+      const etag = img1.headers.get('etag');
+      assert.ok(etag, 'cover image should include ETag');
+
+      const img304 = await new Promise((resolve, reject) => {
+        const u = new URL(`${srv.base}/api/dramas/sample-drama/cover/wide`);
+        http.get({
+          host: u.hostname,
+          port: u.port,
+          path: u.pathname,
+          headers: { Cookie: 'dj_dev=tok-live', 'If-None-Match': etag },
+        }, (res) => {
+          res.resume();
+          resolve(res);
+        }).on('error', reject);
+      });
+      assert.equal(img304.statusCode, 304);
+      assert.equal(img304.headers['cache-control'], 'private, no-cache');
+
+      // 2) 零窗口即时撤权：now 一毫秒都不推进（仍在 5 秒缓存窗口内），关掉 drama 开关，下一次请求立刻 404
+      const hitsBeforeRevoke = verifyHits;
+      hubState.get('tok-live').member.drama = false;
+      for (const reqSpec of [
+        { path: '/api/dramas' },
+        { path: '/api/dramas/sample-drama' },
+        { path: '/api/dramas/sample-drama/chapters/ch01/audio', headers: { Range: 'bytes=0-31' } },
+        { path: '/api/dramas/sample-drama/trailer/landscape', headers: { Range: 'bytes=0-31' } },
+      ]) {
+        const res = await fetch(`${srv.base}${reqSpec.path}`, {
+          headers: { Cookie: 'dj_dev=tok-live', ...(reqSpec.headers || {}) },
+        });
+        assert.equal(res.status, 404, `${reqSpec.path} should fail-closed immediately after drama=false`);
+        assert.equal((await res.json()).message, '不存在');
+      }
+      // 携带 If-None-Match 的图片条件请求，关开关后也必须先过 gate 立刻 404（绝不回 304）
+      const imgRevoked = await new Promise((resolve, reject) => {
+        const u = new URL(`${srv.base}/api/dramas/sample-drama/cover/wide`);
+        http.get({
+          host: u.hostname,
+          port: u.port,
+          path: u.pathname,
+          headers: { Cookie: 'dj_dev=tok-live', 'If-None-Match': etag },
+        }, (res) => {
+          let body = '';
+          res.on('data', (c) => { body += c; });
+          res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(body) }));
+        }).on('error', reject);
+      });
+      assert.equal(imgRevoked.status, 404);
+      assert.equal(imgRevoked.body.message, '不存在');
+      assert.equal(verifyHits, hitsBeforeRevoke + 5, 'each drama request must bypass verifyCache via fresh:true');
+
+      // 3) hub 突发不可达：即便刚校验通过（0ms 缓存内），下一次有声剧请求也立刻 404
+      hubState.get('tok-live').member.drama = true;
+      assert.equal((await fetch(`${srv.base}/api/dramas`, { headers: { Cookie: 'dj_dev=tok-live' } })).status, 200);
+      hubDown = true;
+      assert.equal((await fetch(`${srv.base}/api/dramas`, { headers: { Cookie: 'dj_dev=tok-live' } })).status, 404);
+      hubDown = false;
+
+      // 4) hasDramaAccess 严格只认布尔 drama === true：即使 drama_only: true，缺失或非布尔 drama 一律拒访（同时电台仍 404）
+      for (const tok of ['tok-missing-drama', 'tok-str-drama', 'tok-null-drama', 'tok-num-drama']) {
+        assert.equal((await fetch(`${srv.base}/api/dramas`, { headers: { Cookie: `dj_dev=${tok}` } })).status, 404);
+        assert.equal((await fetch(`${srv.base}/api/chat`, { method: 'POST', headers: { Cookie: `dj_dev=${tok}`, 'Content-Type': 'application/json' }, body: '{}' })).status, 404);
+        const me = await (await fetch(`${srv.base}/api/me`, { headers: { Cookie: `dj_dev=${tok}` } })).json();
+        assert.equal(me.drama, undefined);
+        assert.equal(me.dramaOnly, true);
+      }
+    } finally {
+      await srv.close();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

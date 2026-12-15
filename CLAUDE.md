@@ -159,11 +159,11 @@ claudio/
 │  ├─ podcast-tts.js         # 听讲配音拼接：默认与成片强制走自建 Fish Drama 3（`enforceLocal5090` 禁成片走云端 TTS）、合成入口前统一校验 `ttsText` 不过回退 `text`、严格音色白名单、双声部采样参数、接入 podcast-prosody 意群切分与静音重试、五档停顿表（GAPS / gapAfter）、引文声开关、scriptSha256、DJ 让路、独立 runDir、可选接入 podcast-sound 混音（素材库/混音/对照导出各自兜底退回纯人声）并回填章节与逐轮时间戳
 │  ├─ podcast-budget.js      # 独立费用与配额护栏（加文件锁 budget.lock）：Deep Research 每周最多 2 次、月度上限、逐期写 podcasts/cost.log
 │  ├─ podcast-input.js       # 手动模式公开输入白名单（只收 podcasts/inbox/ 内 realpath 真实文件或经 DNS + 逐跳重定向私网 IP 校验的公开网址）
-│  ├─ dramas.js              # 有声剧：数据目录 dramas/ 读取（按「宇宙 → 作品 → 章节」分层，不进仓库）、路径安全与 manifest 校验、防剧透内容分层、Range 206 + 4 倍码率限速（威慑级防下载，并发默认个人版 8 / 公用版 4）与访问审计、进度持久化；个人版依赖内网/反代访问边界（`CLAUDIO_DRAMA_ONLY=1` 仅界面预览，不做路由隔离），非个人版未传 `authorize` 默认拒绝挂载，公用版未授权及 `drama_only` 成员访问电台/听讲/默认音源一律 404「不存在」
+│  ├─ dramas.js              # 有声剧：数据目录 dramas/ 读取（按「宇宙 → 作品 → 章节」分层，不进仓库）、路径安全与 manifest 校验、防剧透内容分层、Range 206 + 4 倍码率限速（威慑级防下载，并发默认个人版 8 / 公用版 4）与可独立配置的访问审计文件（`auditFile`）、进度持久化；个人版依赖内网/反代访问边界（`CLAUDIO_DRAMA_ONLY=1` 仅界面预览，不做路由隔离），非个人版未传 `authorize` 默认拒绝挂载、进度绝不回退读/写目录 `progress.json`；公用版只读挂独立目录 `PUBLIC_DRAMAS_DIR`（未设或 `PUBLIC_DRAMAS=0` 关闭），按 hub `drama` / `drama_only` 严格 fail-closed 授权（未授权及 `drama_only` 访问电台/听讲/默认音源一律 404「不存在」）
 │  ├─ familiarity.js         # 隐性关系进度：第一次听 / 熟客 / 老友 / 只对你，只升不降，界面不出现数字；注入的只是「怎么说话」
 │  ├─ scheduler.js           # 节律调度（默认关；.env SCHEDULER_ENABLED=1 才开）
 │  ├─ state.js               # messages / plays / favs 持久化（cache/state.json）
-│  └─ public/                # 公用版（CLAUDIO_MODE=public，单独容器）：设备核验走 hub（docs/hub-api.md）、每人加密存网易云 cookie 和临时记忆；`GET /api/boot` 合并首屏、`brain.js` 稳定前缀 + SSE 流式、`podcast-stats.js` 匿名听讲里程碑聚合、`PUBLIC_BORROW_DAILY_LIMIT`（默认 8）限未绑定借用搜歌
+│  └─ public/                # 公用版（CLAUDIO_MODE=public，单独容器）：设备核验走 hub（docs/hub-api.md）、每人加密存网易云 cookie 和临时记忆；`GET /api/boot` 合并首屏、`brain.js` 稳定前缀 + SSE 流式、`podcast-stats.js` 匿名听讲里程碑聚合、`PUBLIC_BORROW_DAILY_LIMIT`（默认 8）限未绑定借用搜歌；有声剧经独立只读目录 `PUBLIC_DRAMAS_DIR`（`PUBLIC_DRAMAS=0` 一键关）按 hub `drama` / `drama_only` 开关 fail-closed 开放、成员进度独立写入各自 `memory.json`（`dramaProgress`）且审计写 `data/drama-access.log`，绝不触碰个人版或自建 TTS
 │                            #   好友互荐和广场：friends.js（好友码、推荐、上限、屏蔽、过期、每天 3 次插队、广场，一份加密文件 friends.enc）、friends-routes.js（/api/friends/*、/api/plaza/* 和个人版用的只听本机的内部口 /owner/*）
 ├─ user/                     # 让 Claudio 属于你的几个文件
 │  ├─ taste.md               # 听歌口味 ✅ 注入 prompt
@@ -223,7 +223,7 @@ claudio/
    ├─ side.js                # 个人版「队列 / 最近听过 / 统计」：≥1440 宽是右侧常驻栏，窄屏是顶栏历史键的面板；最近听过只存本机 localStorage（claudio-recent）；统计页签读 /api/stats 和 /api/taste/tags
    ├─ viewport.js            # 开合 / 分屏适配（iPhone Duo 等，两版共用）：矮屏里对话条不占行、输入框左边一枚气泡键点开；口播小卡进矮屏默认收成一行
    ├─ podcasts.js / podcasts.css # 每周听讲页内面板（两版共用）：期列表、下一期预告、播放/多档倍速/进度记忆（隔 3 分钟回来自动退 10 秒）、收起迷你播放条、提要/章节跳转/原文时间戳/中英名词卡/期刊出处；适配折叠屏内外屏与明暗双色
-   ├─ drama.js / drama.css   # 有声剧页内面板（入口与「笔记本」「听讲」并列，同时支持只听剧独立模式）：剧目首页（预告片弹层 + 接着听 + 章节清单）、播放页（按场跳转、1.0×/1.25× 倍速、定时含「本章结束」、安静完播屏不自动连播、锁屏 Media Session）、人物页（防剧透小传 + 预录自我介绍与剧中原声试听）；与电台、听讲三方互斥出声并共用迷你条；适配折叠屏内外屏与明暗双色
+   ├─ drama.js / drama.css   # 有声剧一级页与目录二级页（入口在顶栏「有声剧」，同时支持只听剧独立模式并按成员 `scope` 隔离本地缓存）：冷态剧目首页（预告片就地播放/放大 + 开始听/接着听 + 章节清单）、播放页（按场跳转、1.0×/1.25× 倍速、定时含「本章结束」、安静完播屏不自动连播、锁屏 Media Session）、人物页（防剧透小传 + 预录自我介绍与剧中原声试听）；与电台、听讲三方互斥出声；适配折叠屏内外屏与明暗双色
    ├─ scrubber.js            # 进度条精细拖动与续播回退引擎（两版共用）：按住拖动气泡、纵向精细调速、取消区还原、章节/场景吸附与隔 3 分钟自动回退 10 秒
    ├─ window-mode.js         # 沉浸歌词（顶栏按钮 / F 进，Esc / 轻点空白退）：能网页全屏就全屏，iPhone Safari 等不给就页面内铺满；闲置隐藏控件
    └─ styles.css
@@ -360,10 +360,10 @@ MVP 4 条 → 全功能 6 条：
 | GET | `/api/podcasts/:id/audio` | 单期听讲音频流（默认 64k AAC `.m4a` `audio/mp4` + faststart，兼容旧 `.mp3` `audio/mpeg`；支持 Range 拖动；公用版需鉴权并复用 `/media` 同套并发与带宽限流） | ✅ |
 | POST | `/api/podcasts/:id/beacon` | 公用版匿名听讲里程碑打点（仅 `play_start` / `50%` / `90%`，加盐哈希去重聚合，不落个人明细、不扣额度；`authRadio` 保护，`drama_only` 回 404） | ✅ |
 | POST | `/api/podcasts/:id/progress` | 保存听讲播放进度、倍速与是否听完（只个人版，写 `podcasts/progress.json`；公用版 404） | ✅ |
-| GET | `/api/dramas`、`/api/dramas/:dramaId` | 有声剧目录与详情（按可见章号防剧透过滤章节与人物）；个人版靠内网边界开放，公用版未挂载或未授权一律回 404「不存在」 | ✅ |
-| GET / HEAD | `/api/dramas/:dramaId/chapters/:chId/audio`、`/characters/:charId/voice/:voiceId`、`/trailer/:variant` | 有声剧音频、角色预录声音与预告片流（Range 206、4 倍码率限速、`private, no-cache`、访问审计） | ✅ |
-| GET | `/api/dramas/:dramaId/cover/:slot`、`/chapters/:chId/cover`、`/characters/:charId/avatar` | 有声剧封面与人物头像（经权限与路径校验，无静态直链） | ✅ |
-| POST | `/api/dramas/:dramaId/chapters/:chId/progress` | 保存有声剧章节播放进度与倍速（1.0× / 1.25×） | ✅ |
+| GET | `/api/dramas`、`/api/dramas/:dramaId` | 有声剧目录与详情（按可见章号防剧透过滤章节与人物）；个人版靠内网边界开放，公用版经只读 `PUBLIC_DRAMAS_DIR` 实时直查 hub（`verify(..., { fresh: true })`）严格校验布尔 `drama === true`，凭据缺失/hub 不通/未授权一律回 404「不存在」 | ✅ |
+| GET / HEAD | `/api/dramas/:dramaId/chapters/:chId/audio`、`/characters/:charId/voice/:voiceId`、`/trailer/:variant` | 有声剧音频、角色预录声音与预告片流（Range 206、4 倍码率限速、`private, no-cache`、访问审计记录真实客户端 IP；并发个人版 8 / 公用版 4） | ✅ |
+| GET | `/api/dramas/:dramaId/cover/:slot`、`/chapters/:chId/cover`、`/characters/:charId/avatar` | 有声剧封面与人物头像（经权限与路径校验、`private, no-cache` 保留 ETag 304，无静态直链） | ✅ |
+| POST | `/api/dramas/:dramaId/chapters/:chId/progress` | 保存有声剧章节播放进度与倍速（1.0× / 1.25×；个人版写 `dramas/progress.json`，公用版按成员写入各自 `memory.json` 的 `dramaProgress`、随停用删除清除） | ✅ |
 | GET | `/api/taste` | 读用户口味档案（标签偏好见 `/api/taste/tags`） | 未实现 |
 | GET | `/api/plan/today` | 今日节目编排 | 未实现 |
 

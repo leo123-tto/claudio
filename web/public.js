@@ -162,39 +162,59 @@ async function checkClaim() {
   return false;
 }
 
-async function enterApp() {
-  // 只听剧成员：直接落到有声剧独立界面，不展示电台、听讲，也不触碰网易云
-  if (me?.dramaOnly) {
+function syncDramaAccess() {
+  if (!me) return false;
+  if (me.dramaOnly) {
+    // 若当前会话原本是普通电台模式（含之前未开有声剧、尚未加载 claudioDrama 的成员）、运行中被管理员切为只听剧，停声并整页重进以彻底卸掉电台外壳
+    if ((publicSide || globalThis.claudioDrama || !$('app')?.classList.contains('hidden')) && !document.body.classList.contains('mode-drama-only')) {
+      stopAllAudioForGate();
+      location.reload();
+      return true;
+    }
     for (const id of ['loading', 'gate', 'app']) $(id).classList.add('hidden');
     if (!globalThis.claudioSleep) {
       import('./sleep.js?v=68').then(({ initSleep }) => {
         globalThis.claudioSleep = initSleep({ mode: 'public' });
       }).catch(() => {});
     }
-    if (!globalThis.claudioDrama) {
-      const { initDrama } = await import('./drama.js?v=68');
-      globalThis.claudioDrama = initDrama({ standalone: true });
-    } else {
-      globalThis.claudioDrama.open();
-    }
-    return;
-  }
-  if (me?.drama) {
-    $('dramaBtn')?.classList.remove('hidden');
+    const scope = me.dramaScope || '';
     if (!globalThis.claudioDrama) {
       import('./drama.js?v=68').then(({ initDrama }) => {
-        globalThis.claudioDrama = initDrama({ standalone: false });
+        globalThis.claudioDrama = initDrama({ standalone: true, scope });
+      }).catch(() => {});
+    } else {
+      globalThis.claudioDrama.setScope?.(scope);
+      globalThis.claudioDrama.open();
+    }
+    return true;
+  }
+  if (me.drama) {
+    $('dramaBtn')?.classList.remove('hidden');
+    const scope = me.dramaScope || '';
+    if (!globalThis.claudioDrama) {
+      import('./drama.js?v=68').then(({ initDrama }) => {
+        globalThis.claudioDrama = initDrama({ standalone: false, scope });
         applyVolume();
       }).catch(() => {});
+    } else {
+      globalThis.claudioDrama.setScope?.(scope);
     }
   } else {
     $('dramaBtn')?.classList.add('hidden');
+    globalThis.claudioDrama?.pauseCurrent?.({ silent: true });
+    globalThis.claudioDrama?.stopTrailer?.();
     globalThis.claudioDrama?.close?.({ silentTab: true });
     document.body.classList.remove('drama-cold');
     if (globalThis.claudioShell?.getTab?.() === 'drama' || document.body?.dataset?.tab === 'drama') {
       globalThis.claudioShell?.setTab?.('music');
     }
   }
+  return false;
+}
+
+async function enterApp() {
+  // 只听剧成员：直接落到有声剧独立界面，不展示电台、听讲，也不触碰网易云
+  if (syncDramaAccess()) return;
   renderMe();
   show('app');
   if (!publicSide) {
@@ -1533,6 +1553,7 @@ $('accountBtn').addEventListener('click', () => {
       adult: adultDirty,
       memory: memMutSeq !== snapMem,
     });
+    if (syncDramaAccess()) return;
     renderMe();
   }).catch(() => {});
 });
@@ -1649,6 +1670,7 @@ $('memBtn').addEventListener('click', async () => {
 $('logoutBtn').addEventListener('click', async () => {
   if (!confirm('这台设备退出后要重新配对才能用，确定吗？')) return;
   stopAllAudioForGate();
+  globalThis.claudioDrama?.reset?.({ clearLocal: true });
   me = null;
   queue = [];
   current = null;
